@@ -204,6 +204,26 @@ la capa MTP/UDP; NO define ids de comando. Los ids viven en
   salida después del streaming); manejo de `TOSERVER_EDIT_NODE` (validar →
   aplicar → difundir; denegaciones silenciosas + log); `mods_dir` en la
   config; hot reload con `ModWatcher`; mod de ejemplo en `mods/example/`.
+- Fase 5: `ServerConfig::from_settings` (bind_addr/flags/dirs desde
+  `lsettings::Settings`); gates `lighting_enabled` (`propagate_light` en
+  bloques generados y en `apply_node`), `chat_enabled`
+  (`TOSERVER_CHAT_MESSAGE` validado ≤512 B + `sender` corregido al
+  autenticado + difusión; chat de mods por cable con sender = nombre del
+  mod), `save_enabled` (`persistence.rs`: `load_world` al arrancar con
+  fusión posición a posición, `save_world` al apagar antes del shutdown de
+  mods). `main.rs` carga `luanti.toml` con `load_or_default` y loguea los
+  flags activos.
+
+### `lclient` — implementado en fases 4-5
+
+- Cliente headless (el renderizador GPU es fase 6): `Client::connect`
+  completa el handshake (INIT → HELLO validado → AUTH_ACCEPT → INIT2);
+  `read_message`/`apply_message` pueblan un `Map` local con `BLOCKDATA`
+  (bulk 2/1) y aplican `ADDNODE`/`REMOVENODE`; `send_edit` y `send_chat`
+  emiten `TOSERVER_EDIT_NODE`/`TOSERVER_CHAT_MESSAGE`.
+- `ServerMessage` (enum decodificado) + `CHAT_MAX_CONTENT_BYTES` (512;
+  pre-chequeo UTF-8 del cliente — la validación autoritativa es del
+  servidor). Framing propio (prefijo u16 BE) sin depender de `lserver`.
 
 ### `lsettings` — implementado en fase 5
 

@@ -5,16 +5,16 @@ reescribir su motor en Rust.
 
 [![CI](https://github.com/manuelburguitox-design/luanti/actions/workflows/ci.yml/badge.svg)](https://github.com/manuelburguitox-design/luanti/actions/workflows/ci.yml)
 
-> **Estado: fases 1-4 completas, fase 5 en curso.** El motor C++ original
-> fue eliminado de la raíz (ver [`NOTES.md`](NOTES.md)); el código original
-> vive upstream y en el historial de este fork. El motor en Rust ya tiene
-> mapa de voxels, protocolo de red, servidor dedicado con generación de
-> mundo **paralela multihilo** (rayon, todos los núcleos), node timers,
-> iluminación solar, cliente headless y **API de mods sandboxed en Luau**
-> (cola de comandos, capacidades por mod, hot reload, puerta a WASM).
-> **Fase 5 (en curso):** sistema de ajustes (`luanti.toml`, todo opt-in),
-> iluminación completa, chat por cable y persistencia del mapa — todas
-> gateadas por configuración. Renderizador GPU: fase 6.
+> **Estado: fases 1-5 completas.** El motor C++ original fue eliminado de
+> la raíz (ver [`NOTES.md`](NOTES.md)); el código original vive upstream y
+> en el historial de este fork. El motor en Rust ya tiene mapa de voxels,
+> protocolo de red, servidor dedicado con generación de mundo **paralela
+> multihilo** (rayon, todos los núcleos), node timers, cliente headless y
+> **API de mods sandboxed en Luau** (cola de comandos, capacidades por mod,
+> hot reload, puerta a WASM). **Fase 5:** sistema de ajustes (`luanti.toml`,
+> **toda funcionalidad nueva es opt-in**), iluminación completa, chat por
+> cable y persistencia del mapa — todas gateadas por configuración.
+> Renderizador GPU: fase 6.
 
 ## Estructura
 
@@ -65,6 +65,14 @@ sus archivos. Los scripts solo dan órdenes (`host.command`/`host.query`);
 Rust las valida (capacidades) y ejecuta — los mods no acceden a disco ni
 red del dispositivo. Ver `mods/example/` y la sección `lmods` de
 `NOTES.md`.
+
+### Configuración
+
+El servidor lee `luanti.toml` al arrancar (archivo ausente o malformado →
+defaults; el arranque nunca falla). Copia `luanti.example.toml` y ajusta:
+**toda funcionalidad nueva viene apagada por defecto** (política del
+proyecto — ver `lsettings` en `NOTES.md`): iluminación completa, chat por
+cable y persistencia del mapa son opt-in.
 
 ## Contribuir
 

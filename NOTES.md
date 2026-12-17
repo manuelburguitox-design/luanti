@@ -683,7 +683,7 @@ iguales).
   conecta, recibe los bloques del spawn, espera el ADDNODE del timer del
   mod y asiért la piedra en su mundo local.
 
-## 2026-12-17 — Fase 5 (en curso): sistema de ajustes + features gateadas
+## 2026-12-17 — Fase 5 (completada): sistema de ajustes + features gateadas
 
 Petición nueva del propietario: **todo lo que se añada va a los ajustes** —
 nada por defecto forzado; los usuarios activan y desactivan cada feature a
@@ -721,6 +721,42 @@ no compila): los agentes NO corren `cargo build/test/clippy/check` —
 escriben código y `cargo fmt` únicamente; el orquestador verifica en las
 ramas `wip/*` con GitHub Actions y corrige con base en los logs de CI.
 
+### `lserver` + `lclient` — fase 5, ola 2 (2026-12-17)
+
+Integración del servidor de los 4 mecanismos de la ola 1 + chat del
+cliente. **Verificación oficial: GitHub Actions, rama `wip/fase5-ola2`
+(rondas r1-r3, run final 50150742918, success)** — cloud-first: el
+teléfono no compila; los fixes salieron de los logs de CI (`E0505` con
+`drop(guard)` antes de mover el `Arc`, doc lints redundantes, y el
+`player_name` de los tests de chat — el mock esperaba el default pero los
+clientes usaban `"tester"`).
+
+- **Settings**: `ServerConfig::from_settings` (parsea `bind_addr`
+  "ip:puerto" con fallback + warn; copia flags y directorios); `main.rs`
+  carga `luanti.toml` con `load_or_default` (el arranque nunca falla) y
+  loguea los flags activos.
+- **Gate `lighting.enabled`**: `llight::propagate_light` en bloques recién
+  generados (rayon entre bloques) y en `apply_node` (ediciones de clientes
+  y mods); los bloques reutilizados conservan su `param1` (idempotencia
+  documentada).
+- **Gate `chat.enabled`**: `TOSERVER_CHAT_MESSAGE` validado (≤512 bytes
+  UTF-8; `sender` corregido al jugador autenticado — con auth NONE el
+  nombre de conexión es la única credencial, decisión documentada) y
+  difundido a todos (`TOCLIENT_CHAT_MESSAGE`); los `Chat` de mods viajan
+  por cable con `sender` = nombre del mod; flag apagado → loguea e ignora
+  (no cierra la conexión).
+- **Gate `world.save_enabled`**: `persistence.rs` — `load_world` al
+  arrancar (fusión posición a posición en el `Map`; `world_dir` ausente →
+  mundo nuevo, el arranque nunca falla por persistencia) y `save_world` al
+  apagar ANTES del shutdown de mods (orden documentado: el guardado queda
+  protegido de cuelgues de scripts; coste aceptado: las ediciones de
+  `on_shutdown` no se persisten).
+- **`lclient`**: `ServerMessage::Chat` + `send_chat` (pre-chequeo de 512
+  bytes UTF-8, `CHAT_MAX_CONTENT_BYTES` público, `sender` = `player_name`
+  de la conexión).
+- Tests: 6 full-stack nuevos (`settings_integration.rs`, TcpStream crudo)
+  + 8 en `lclient` (5 unit + 3 integración con mock).
+
 ## Plan de migración (fases)
 
 - [x] Fase 0: backups, vaciado del repo viejo y fork.
@@ -734,7 +770,7 @@ ramas `wip/*` con GitHub Actions y corrige con base en los logs de CI.
       se adelantó a la fase 2.) Cliente/renderizador: fase 4.
 - [ ] Fase 4: API de mods (Luau sandboxed, cola de comandos, capacidades,
       hot reload, puerta WASM) + cliente headless + edición de nodos.
-- [ ] Fase 5: sistema de ajustes (`lsettings`, todo opt-in por defecto),
+- [x] Fase 5: sistema de ajustes (`lsettings`, todo opt-in por defecto),
       iluminación completa gateada, chat por cable, persistencia del mapa
       (`lpersist`).
 - [ ] Fase 6: renderizador GPU (wgpu), backend WASM de mods, compatibilidad
