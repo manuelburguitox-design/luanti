@@ -390,6 +390,33 @@ Node timers (`NodeTimers`):
   (docs-only, dentro del crate).
 - Filtro de calidad: 46 tests + 3 doctests, clippy 0 warnings, fmt OK.
 
+### Crate `llight` — fase 3 (2026-12-17)
+
+Luz solar mínima paralela (crate nuevo):
+
+- `SunlightMask`: 4096 bits (`[u64; 64]`), un bit por nodo, indexada por
+  `lmap::MapBlock::node_index` (fuente de verdad única; fórmula citada de
+  `src/mapblock.h` upstream). Fuera de rango: `is_set` → false,
+  `set`/`clear` → no-op (la máscara representa un solo bloque; API
+  infalible sin `Result`).
+- `compute_sunlight` en 3 fases: (1) bitmap serial de opacos con
+  sort+dedup+binary_search (`is_opaque` por contenido DISTINTO, no por
+  nodo); (2) `par_iter` de rayon sobre las 256 columnas verticales (un
+  bloque 16³ tiene 16×16 columnas; el contrato decía "16" y el agente lo
+  corrigió), cada una devuelve un `u16` (`collect` preserva orden); (3)
+  combinación serial en orden fijo. Sin races (cero estado mutable
+  compartido) y determinista (testeado: paralelo == secuencial en 8
+  bloques).
+- Semántica citada de `src/voxelalgorithms.cpp` upstream
+  (`update_lighting_nodes`): la columna desciende hasta el primer nodo
+  que no propaga luz solar. Subset documentado: no considera el bloque de
+  encima (voladizos en otros bloques no sombrean); la iluminación
+  completa (param1, propagación, día/noche) se difiere.
+- `is_opaque_from_contents`: opaco = registrado y `solid`; no registrado →
+  opaco (default seguro que cubre `IGNORE`). Subset documentado (upstream
+  usa `sunlight_propagates`).
+- Filtro de calidad: 17 tests + 2 doctests, clippy 0 warnings, fmt OK.
+
 ## Plan de migración (fases)
 
 - [x] Fase 0: backups, vaciado del repo viejo y fork.
