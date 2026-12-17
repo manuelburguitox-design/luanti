@@ -1,0 +1,17 @@
+[package]
+name = "lserver"
+description = "Servidor dedicado del motor Luanti en Rust: listener TCP, handshake de conexión y mapa del mundo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lcore = { path = "../lcore" }
+lmap = { path = "../lmap" }
+lnet = { path = "../lnet" }
+# La feature `signal` la agrega este crate (no la raíz) para el manejo de
+# Ctrl-C del binario; las demás vienen del workspace.
+tokio = { workspace = true, features = ["signal"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
