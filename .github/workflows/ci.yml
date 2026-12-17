@@ -1,6 +1,9 @@
 # CI de la migración a Rust: formateo, lints estrictos, build y tests.
-# El entorno de desarrollo local (Termux) no compila el motor completo;
+# El entorno de desarrollo local (Termux) compila lento y con poca RAM;
 # este workflow es el verificador oficial de cada push (ver NOTES.md).
+# Corre en TODAS las ramas: usa ramas wip/* para verificar integraciones
+# pesadas antes de mergear a master; la concurrency cancela los runs
+# obsoletos de cada ref para iterar rápido.
 name: CI
 
 on:
@@ -8,6 +11,11 @@ on:
     branches: ["**"]
   pull_request:
   workflow_dispatch:
+
+# Un run por ref: pushes nuevos cancelan los runs obsoletos en curso.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
