@@ -1,13 +1,16 @@
-//! Test de integración del servidor dedicado.
+//! Test de integración del servidor dedicado (fase 3).
 //!
 //! Levanta un `Server` en `127.0.0.1:0` (puerto efímero), conecta por TCP y
-//! verifica el handshake de la fase 2: compuerta de versión
+//! verifica el handshake de la fase 3: compuerta de versión
 //! (`TOCLIENT_ACCESS_DENIED` con `SERVER_ACCESSDENIED_WRONG_VERSION`),
-//! respuesta `TOCLIENT_HELLO` (sucesor del obsoleto `TOCLIENT_INIT`, ver
-//! [`lnet::commands`]) y streaming del área de spawn con
+//! respuesta `TOCLIENT_HELLO` (auth `AUTH_MECHANISM_NONE` solamente),
+//! `TOCLIENT_AUTH_ACCEPT` con los campos del subset documentado, espera del
+//! `TOSERVER_INIT2` (ACK según upstream) y streaming del área de spawn con
 //! `TOCLIENT_BLOCKDATA` (bulk decodificable con `lmap::deserialize_bulk`).
-//! Todos los esperas de red llevan `tokio::time::timeout` para que el test
-//! nunca se cuelgue.
+//! También verifica que comando desconocido, payload inválido (INIT y
+//! INIT2), basura tras `AUTH_ACCEPT` o frame malformado cierran la conexión
+//! sin tumbar el servidor. Todos los esperas de red llevan
+//! `tokio::time::timeout` para que el test nunca se cuelgue.
 //!
 //! Los `unwrap`/`expect` son aceptables aquí (tests): si fallan, el test
 //! debe fallar ruidosamente, no colgarse ni pasar desapercibido.
@@ -16,12 +19,13 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lcore::{NodeId, V3S};
+use lcore::{NodeId, V3F, V3S};
 use lmap::{ContentDefinitions, MapBlock};
 use lnet::{
-    decode_frame, decode_message, encode_frame, ToClientAccessDenied, ToClientBlockData,
-    ToClientHello, ToServerInit, SERVER_ACCESSDENIED_WRONG_VERSION, TOCLIENT_ACCESS_DENIED,
-    TOCLIENT_BLOCKDATA, TOCLIENT_HELLO, TOSERVER_INIT,
+    decode_frame, decode_message, encode_frame, ToClientAccessDenied, ToClientAuthAccept,
+    ToClientBlockData, ToClientHello, ToServerInit, ToServerInit2, AUTH_MECHANISM_NONE,
+    SERVER_ACCESSDENIED_WRONG_VERSION, TOCLIENT_ACCESS_DENIED, TOCLIENT_AUTH_ACCEPT,
+    TOCLIENT_BLOCKDATA, TOCLIENT_HELLO, TOSERVER_INIT, TOSERVER_INIT2,
 };
 use lserver::{Server, ServerConfig};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -94,9 +98,18 @@ impl TestServer {
     }
 
     /// Apagado gracioso: señaliza, espera la tarea con timeout y exige
-    /// salida limpia (sin pánico y sin error).
+    /// salida limpia (sin pánico y sin error). El loop de tick de mundo se
+    /// detiene con el mismo shutdown (ver `Server::run`).
+    ///
+    /// Reproduce [`lserver::Server::shutdown`] desde la manija `Arc<Notify>`:
+    /// `notify_one` guarda un permiso si `run` aún no espera (carrera
+    /// shutdown-before-run) y `notify_waiters` despierta a los waiters ya
+    /// registrados —el bucle de aceptación de `run` Y el loop de tick, que
+    /// comparten el `Notify` (con un solo `notify_one` sólo uno despertaría
+    /// y el otro quedaría colgado).
     async fn stop(mut self) {
         self.shutdown.notify_one();
+        self.shutdown.notify_waiters();
         let joined = timeout(IO_TIMEOUT, self.task.join_next())
             .await
             .expect("timeout apagando el servidor");
@@ -151,7 +164,17 @@ where
     frame
 }
 
-/// Handshake feliz: TOSERVER_INIT → TOCLIENT_HELLO.
+/// Espera un cierre (EOF) de la conexión, con timeout.
+async fn expect_close<R: AsyncRead + Unpin>(read: &mut R) {
+    let mut buf = [0u8; 16];
+    let n = timeout(IO_TIMEOUT, read.read(&mut buf))
+        .await
+        .expect("timeout esperando cierre")
+        .expect("lectura");
+    assert_eq!(n, 0, "se esperaba EOF (conexión cerrada por el server)");
+}
+
+/// Handshake feliz hasta HELLO: TOSERVER_INIT → TOCLIENT_HELLO.
 #[tokio::test]
 async fn init_handshake_returns_toclient_hello() {
     let server = TestServer::spawn().await;
@@ -178,12 +201,132 @@ async fn init_handshake_returns_toclient_hello() {
         decode_message(&payload).expect("payload TOCLIENT_HELLO no decodificable");
     // Fase 2: la compuerta de versión negocia min(client.max, server.max)
     // = min(7, 8) = 7; el servidor despliega su serialización 1, sin
-    // compresión ni métodos de auth, y ecoea el nombre del jugador.
+    // compresión, ecoea el nombre del jugador y anuncia SOLAMENTE
+    // AUTH_MECHANISM_NONE (subset fase 3; SRP/legacy diferidos).
     assert_eq!(hello.proto_version, init.max_proto_version);
     assert_eq!(hello.serialization_ver, 1);
     assert_eq!(hello.legacy_player_name_casing, init.player_name);
     assert_eq!(hello.compression_mode, 0);
-    assert_eq!(hello.auth_methods, 0);
+    assert_eq!(hello.auth_methods, AUTH_MECHANISM_NONE);
+
+    drop(write);
+    drop(read);
+    server.stop().await;
+}
+
+/// Handshake completo de integración (evolución del test de fase 2):
+/// INIT → HELLO → AUTH_ACCEPT → mandar INIT2 → ≥1 BLOCKDATA. El bulk del
+/// primer bloque se decodifica con `lmap::deserialize_bulk`; su capa local
+/// `y = 0` es bedrock (bloque de spawn, `by = 0`) y todos sus contenidos
+/// están registrados en `server.contents()`.
+#[tokio::test]
+async fn handshake_streams_spawn_blocks() {
+    let server = TestServer::spawn().await;
+    // Registro de contenidos del servidor, capturado antes de moverlo.
+    let contents = Arc::clone(&server.contents);
+    let stream = connect(server.addr).await;
+    let (mut read, mut write) = stream.into_split();
+
+    // Etapa 1: TOSERVER_INIT → TOCLIENT_HELLO (va antes de cualquier
+    // generación).
+    let init = sample_init();
+    send_frame(
+        &mut write,
+        &encode_frame(TOSERVER_INIT, &init).expect("encode"),
+    )
+    .await;
+    let reply = recv_frame(&mut read).await;
+    let (cmd, payload) = decode_frame(&reply).expect("respuesta malformada");
+    assert_eq!(cmd, TOCLIENT_HELLO, "HELLO debe ser el primer frame");
+    let hello: ToClientHello = decode_message(&payload).expect("HELLO no decodificable");
+    assert_eq!(hello.proto_version, init.max_proto_version);
+    assert_eq!(
+        hello.auth_methods, AUTH_MECHANISM_NONE,
+        "subset fase 3: solo NONE"
+    );
+
+    // Etapa 2: TOCLIENT_AUTH_ACCEPT con los campos del subset documentado
+    // (position V3F::ZERO, map_seed = config.seed = 0, intervalo
+    // recomendado 0.1, sudo NONE).
+    let reply = recv_frame(&mut read).await;
+    let (cmd, payload) = decode_frame(&reply).expect("respuesta malformada");
+    assert_eq!(
+        cmd, TOCLIENT_AUTH_ACCEPT,
+        "AUTH_ACCEPT debe seguir al HELLO"
+    );
+    let accept: ToClientAuthAccept =
+        decode_message(&payload).expect("AUTH_ACCEPT no decodificable");
+    assert_eq!(accept.position, V3F::ZERO);
+    assert_eq!(accept.map_seed, 0, "map_seed = config.seed (0 por defecto)");
+    assert_eq!(
+        accept.recommended_send_interval,
+        lserver::config::DEFAULT_RECOMMENDED_SEND_INTERVAL
+    );
+    assert_eq!(accept.sudo_auth_methods, AUTH_MECHANISM_NONE);
+
+    // Etapa 3: TOSERVER_INIT2 (ACK según upstream: "After this, the server
+    // can send data") → el servidor streamea el área de spawn.
+    send_frame(
+        &mut write,
+        &encode_frame(
+            TOSERVER_INIT2,
+            &ToServerInit2 {
+                lang: Some("es".to_owned()),
+            },
+        )
+        .expect("encode"),
+    )
+    .await;
+
+    let reply = recv_frame(&mut read).await;
+    let (cmd, payload) = decode_frame(&reply).expect("respuesta malformada");
+    assert_eq!(
+        cmd, TOCLIENT_BLOCKDATA,
+        "tras INIT2 debe llegar al menos un bloque"
+    );
+    let block_data: ToClientBlockData =
+        decode_message(&payload).expect("BLOCKDATA no decodificable");
+
+    // Primer bloque del orden determinista: by = 0, dentro del área de
+    // spawn (radio por defecto 2).
+    assert_eq!(block_data.pos.y, 0, "el primer bloque enviado es by = 0");
+    assert!(
+        block_data.pos.x.unsigned_abs() <= 2,
+        "bx dentro del área de spawn"
+    );
+    assert!(
+        block_data.pos.z.unsigned_abs() <= 2,
+        "bz dentro del área de spawn"
+    );
+
+    // El bulk se decodifica con lmap a los anchos del contrato (2, 1).
+    let mut block = MapBlock::new();
+    block
+        .deserialize_bulk(&block_data.data, 2, 1)
+        .expect("bulk no decodificable");
+
+    // Bloque de spawn: toda la capa local y = 0 es bedrock.
+    for x in 0..16i16 {
+        for z in 0..16i16 {
+            let node = block
+                .get_node(V3S::new(x, 0, z))
+                .expect("coordenada local válida");
+            assert_eq!(
+                node.content(),
+                lworldgen::ID_BEDROCK,
+                "el bloque de spawn debe ser bedrock en local ({x}, 0, {z})"
+            );
+        }
+    }
+
+    // Todos los contenidos del bloque están registrados en server.contents().
+    for node in block.nodes() {
+        let id = NodeId(node.param0);
+        assert!(
+            contents.contains(id),
+            "contenido {id} del bloque enviado no está registrado"
+        );
+    }
 
     drop(write);
     drop(read);
@@ -201,12 +344,7 @@ async fn unknown_command_closes_connection() {
     send_frame(&mut write, &encode_frame(0xFFFF, &()).expect("encode")).await;
 
     // La respuesta debe ser EOF inmediato (conexión cerrada por el server).
-    let mut buf = [0u8; 16];
-    let n = timeout(IO_TIMEOUT, read.read(&mut buf))
-        .await
-        .expect("timeout esperando cierre")
-        .expect("lectura");
-    assert_eq!(n, 0, "se esperaba EOF tras comando desconocido");
+    expect_close(&mut read).await;
 
     drop(write);
     drop(read);
@@ -243,12 +381,7 @@ async fn invalid_init_payload_closes_connection() {
     )
     .await;
 
-    let mut buf = [0u8; 16];
-    let n = timeout(IO_TIMEOUT, read.read(&mut buf))
-        .await
-        .expect("timeout esperando cierre")
-        .expect("lectura");
-    assert_eq!(n, 0, "se esperaba EOF tras payload inválido");
+    expect_close(&mut read).await;
     drop(write);
     drop(read);
 
@@ -263,6 +396,103 @@ async fn invalid_init_payload_closes_connection() {
     let reply = recv_frame(&mut read2).await;
     let (cmd, _) = decode_frame(&reply).expect("respuesta malformada");
     assert_eq!(cmd, TOCLIENT_HELLO);
+    drop(write2);
+    drop(read2);
+
+    server.stop().await;
+}
+
+/// Payload de `TOSERVER_INIT2` inválido (etapa de ACK): la conexión muere
+/// sola y el servidor continúa aceptando clientes.
+#[tokio::test]
+async fn invalid_init2_payload_closes_connection() {
+    let server = TestServer::spawn().await;
+    let stream = connect(server.addr).await;
+    let (mut read, mut write) = stream.into_split();
+
+    // Handshake hasta AUTH_ACCEPT.
+    send_frame(
+        &mut write,
+        &encode_frame(TOSERVER_INIT, &sample_init()).expect("encode"),
+    )
+    .await;
+    let reply = recv_frame(&mut read).await;
+    assert_eq!(decode_frame(&reply).expect("malformada").0, TOCLIENT_HELLO);
+    let reply = recv_frame(&mut read).await;
+    assert_eq!(
+        decode_frame(&reply).expect("malformada").0,
+        TOCLIENT_AUTH_ACCEPT
+    );
+
+    // Basura con id correcto de INIT2 pero payload que no decodifica como
+    // ToServerInit2 (un String serializado no es un Option<String>).
+    send_frame(
+        &mut write,
+        &encode_frame(TOSERVER_INIT2, &"payload basura").expect("encode"),
+    )
+    .await;
+
+    expect_close(&mut read).await;
+    drop(write);
+    drop(read);
+
+    // El servidor sigue vivo.
+    let stream2 = connect(server.addr).await;
+    let (mut read2, mut write2) = stream2.into_split();
+    send_frame(
+        &mut write2,
+        &encode_frame(TOSERVER_INIT, &sample_init()).expect("encode"),
+    )
+    .await;
+    let reply = recv_frame(&mut read2).await;
+    let (cmd, _) = decode_frame(&reply).expect("respuesta malformada");
+    assert_eq!(cmd, TOCLIENT_HELLO);
+    drop(write2);
+    drop(read2);
+
+    server.stop().await;
+}
+
+/// Cliente que manda basura (comando desconocido) tras `AUTH_ACCEPT` y
+/// antes del `INIT2`: el servidor cierra la conexión y sigue vivo.
+#[tokio::test]
+async fn garbage_after_auth_accept_closes_connection() {
+    let server = TestServer::spawn().await;
+    let stream = connect(server.addr).await;
+    let (mut read, mut write) = stream.into_split();
+
+    // Handshake hasta AUTH_ACCEPT.
+    send_frame(
+        &mut write,
+        &encode_frame(TOSERVER_INIT, &sample_init()).expect("encode"),
+    )
+    .await;
+    let reply = recv_frame(&mut read).await;
+    assert_eq!(decode_frame(&reply).expect("malformada").0, TOCLIENT_HELLO);
+    let reply = recv_frame(&mut read).await;
+    assert_eq!(
+        decode_frame(&reply).expect("malformada").0,
+        TOCLIENT_AUTH_ACCEPT
+    );
+
+    // Basura: comando desconocido en la etapa de INIT2 (el servidor sólo
+    // espera TOSERVER_INIT2 aquí).
+    send_frame(&mut write, &encode_frame(0xFFFF, &()).expect("encode")).await;
+
+    expect_close(&mut read).await;
+    drop(write);
+    drop(read);
+
+    // El servidor sigue vivo: un cliente nuevo completa el handshake.
+    let stream2 = connect(server.addr).await;
+    let (mut read2, mut write2) = stream2.into_split();
+    send_frame(
+        &mut write2,
+        &encode_frame(TOSERVER_INIT, &sample_init()).expect("encode"),
+    )
+    .await;
+    let reply = recv_frame(&mut read2).await;
+    assert_eq!(decode_frame(&reply).expect("malformada").0, TOCLIENT_HELLO);
     drop(write2);
     drop(read2);
 
@@ -339,97 +569,9 @@ async fn version_gate_denies_out_of_range_client() {
 
     // El servidor cierra la conexión después de negar.
     drop(write);
-    let mut buf = [0u8; 16];
-    let n = timeout(IO_TIMEOUT, read.read(&mut buf))
-        .await
-        .expect("timeout esperando cierre")
-        .expect("lectura");
-    assert_eq!(n, 0, "se esperaba cierre tras ACCESS_DENIED");
+    expect_close(&mut read).await;
     drop(read);
 
-    server.stop().await;
-}
-
-/// Handshake bueno (fase 2): el primer frame es `TOCLIENT_HELLO` y después
-/// llega al menos un `TOCLIENT_BLOCKDATA`. El bulk del primer bloque se
-/// decodifica con `lmap::deserialize_bulk`; su capa local `y = 0` es
-/// bedrock (bloque de spawn, `by = 0`) y todos sus contenidos están
-/// registrados en `server.contents()`.
-#[tokio::test]
-async fn handshake_streams_spawn_blocks() {
-    let server = TestServer::spawn().await;
-    // Registro de contenidos del servidor, capturado antes de moverlo.
-    let contents = Arc::clone(&server.contents);
-    let stream = connect(server.addr).await;
-    let (mut read, mut write) = stream.into_split();
-
-    let init = sample_init();
-    send_frame(
-        &mut write,
-        &encode_frame(TOSERVER_INIT, &init).expect("encode"),
-    )
-    .await;
-
-    // Primer frame: TOCLIENT_HELLO (va antes de cualquier generación).
-    let reply = recv_frame(&mut read).await;
-    let (cmd, payload) = decode_frame(&reply).expect("respuesta malformada");
-    assert_eq!(cmd, TOCLIENT_HELLO, "HELLO debe ser el primer frame");
-    let hello: ToClientHello = decode_message(&payload).expect("HELLO no decodificable");
-    assert_eq!(hello.proto_version, init.max_proto_version);
-
-    // Segundo frame: al menos un TOCLIENT_BLOCKDATA.
-    let reply = recv_frame(&mut read).await;
-    let (cmd, payload) = decode_frame(&reply).expect("respuesta malformada");
-    assert_eq!(
-        cmd, TOCLIENT_BLOCKDATA,
-        "tras HELLO debe llegar al menos un bloque"
-    );
-    let block_data: ToClientBlockData =
-        decode_message(&payload).expect("BLOCKDATA no decodificable");
-
-    // Primer bloque del orden determinista: by = 0, dentro del área de
-    // spawn (radio por defecto 2).
-    assert_eq!(block_data.pos.y, 0, "el primer bloque enviado es by = 0");
-    assert!(
-        block_data.pos.x.unsigned_abs() <= 2,
-        "bx dentro del área de spawn"
-    );
-    assert!(
-        block_data.pos.z.unsigned_abs() <= 2,
-        "bz dentro del área de spawn"
-    );
-
-    // El bulk se decodifica con lmap a los anchos del contrato (2, 1).
-    let mut block = MapBlock::new();
-    block
-        .deserialize_bulk(&block_data.data, 2, 1)
-        .expect("bulk no decodificable");
-
-    // Bloque de spawn: toda la capa local y = 0 es bedrock.
-    for x in 0..16i16 {
-        for z in 0..16i16 {
-            let node = block
-                .get_node(V3S::new(x, 0, z))
-                .expect("coordenada local válida");
-            assert_eq!(
-                node.content(),
-                lworldgen::ID_BEDROCK,
-                "el bloque de spawn debe ser bedrock en local ({x}, 0, {z})"
-            );
-        }
-    }
-
-    // Todos los contenidos del bloque están registrados en server.contents().
-    for node in block.nodes() {
-        let id = NodeId(node.param0);
-        assert!(
-            contents.contains(id),
-            "contenido {id} del bloque enviado no está registrado"
-        );
-    }
-
-    drop(write);
-    drop(read);
     server.stop().await;
 }
 

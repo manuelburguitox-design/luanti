@@ -137,9 +137,11 @@ name = "lserver"
 version = "0.1.0"
 dependencies = [
  "lcore",
+ "llight",
  "lmap",
  "lnet",
  "lworldgen",
+ "rayon",
  "tokio",
  "tracing",
  "tracing-subscriber",

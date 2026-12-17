@@ -2,9 +2,11 @@
 //!
 //! Este crate implementa el servidor dedicado: un listener TCP sobre tokio
 //! que posee el mundo (`lmap::Map` + `lmap::ContentDefinitions` + el
-//! generador de terreno `lworldgen`) y atiende conexiones de clientes.
+//! generador de terreno `lworldgen` + los node timers `lmap::NodeTimers` +
+//! el almacenamiento lateral de luz solar `llight`) y atiende conexiones de
+//! clientes.
 //!
-//! ## Protocolo de conexión (fase 2)
+//! ## Protocolo de conexión (fase 3)
 //!
 //! Sobre TCP viajan los *frames* de `lnet`: `u16` big-endian (id de comando)
 //! seguido del payload `bincode` (ver [`lnet::encode_frame`]). Para delimitar
@@ -13,8 +15,9 @@
 //! (ver `doc/protocol.txt` y `src/network/connection.h` upstream). Ver el
 //! módulo [`framing`].
 //!
-//! Handshake con compuerta de versión (subset documentado en
-//! [`ServerConfig`]; el `INIT2` completo con auth se difiere a la fase 3):
+//! Handshake con compuerta de versión y auth `NONE` (subset documentado en
+//! [`ServerConfig`]; SRP y legacy password se difieren según `NOTES.md`
+//! fase 3):
 //!
 //! 1. `TOSERVER_INIT` con versión de serialización más nueva que la del
 //!    servidor, o sin intersección de rangos de protocolo de red →
@@ -22,16 +25,49 @@
 //!    y cierre de la conexión.
 //! 2. Si no → `TOCLIENT_HELLO` (sucesor del obsoleto `TOCLIENT_INIT`; ver
 //!    [`lnet::commands`]) con
-//!    `proto_version = min(client.max, server.max)` y, antes de cualquier
-//!    generación, streaming del área de spawn con `TOCLIENT_BLOCKDATA` en
-//!    orden determinista cuando `ServerConfig::gen_radius > 0` (los
-//!    bloques se generan con `lworldgen` a partir de `ServerConfig::seed` y
-//!    se reutilizan entre conexiones: el mundo es compartido).
+//!    `proto_version = min(client.max, server.max)` y `auth_methods =
+//!    AUTH_MECHANISM_NONE` solamente, seguido de `TOCLIENT_AUTH_ACCEPT`
+//!    (aceptación de auth inmediata: `position = V3F::ZERO`, `map_seed =
+//!    config.seed`, `recommended_send_interval` documentada, `sudo_auth_methods
+//!    = AUTH_MECHANISM_NONE`).
+//! 3. El servidor **espera** el `TOSERVER_INIT2` del cliente (ACK según
+//!    upstream: "Sent as an ACK for TOCLIENT_AUTH_ACCEPT. After this, the
+//!    server can send data") y **solo tras recibirlo** streamea el área de
+//!    spawn con `TOCLIENT_BLOCKDATA` en orden canónico determinista
+//!    (generación paralela con rayon —[`lworldgen::TerrainGenerator::generate_blocks_parallel`]—,
+//!    luz solar lateral con [`llight`] y bloques reutilizados entre
+//!    conexiones) cuando `ServerConfig::gen_radius > 0` (ver [`streaming`]).
+//! 4. Tras el handshake el subset no define más comandos: cualquier frame
+//!    posterior cierra la conexión.
 //!
 //! Ante un frame malformado, un payload inválido, un id de comando
 //! desconocido o un error de decoding, la conexión se cierra limpiamente: el
 //! error se loguea con `tracing` y la tarea muere sola. El servidor
 //! **nunca** hace pánico por datos de un cliente.
+//!
+//! ## Multihilo (fase 3)
+//!
+//! El trabajo pesado de CPU usa **todos los núcleos lógicos** del
+//! dispositivo (petición del propietario, `NOTES.md` fase 3):
+//!
+//! * Generación del área de spawn: rayon
+//!   ([`lworldgen::TerrainGenerator::generate_blocks_parallel`], pool global
+//!   de hilos; ver [`streaming`]).
+//! * Luz solar por bloque del área: rayon entre bloques + las 256 columnas
+//!   internas de cada bloque ([`llight`]; ver [`lighting`]). El formato de
+//!   cable NO cambia: la iluminación aún no se manda al cliente.
+//! * Tareas async (aceptación de conexiones, handshake, streaming, loop de
+//!   tick de node timers a 10 Hz): el runtime multi-hilo de tokio las reparte
+//!   entre sus workers (ver [`Server::run`] y [`timers`]).
+//!
+//! ## Node timers (fase 3)
+//!
+//! El servidor posee un [`lmap::NodeTimers`] y un loop de tick
+//! ([`timers::world_tick_loop`]) que avanza su reloj con `tokio::time::interval`
+//! (10 Hz) y loguea las posiciones expiradas (aún no hay acción de
+//! gameplay). API pública testeable con reloj inyectable:
+//! [`Server::schedule_node_timer`] y [`Server::tick_node_timers`]. El loop
+//! se detiene con el shutdown de [`Server::run`].
 //!
 //! ## Ejemplo
 //!
@@ -47,12 +83,31 @@
 //! }
 //! ```
 
+/// Configuración del servidor ([`ServerConfig`] y sus constantes).
 pub mod config;
+/// Delimitación de frames de `lnet` sobre el stream TCP ([`framing`]).
 pub mod framing;
+/// Servidor dedicado ([`Server`], [`Server::run`] y el manejo de conexiones).
 pub mod server;
 
-/// Streaming del área de spawn (módulo interno de la fase 2).
+/// Streaming del área de spawn: lote paralelo (rayon) + `TOCLIENT_BLOCKDATA`
+/// en orden canónico (módulo interno de las fases 2-3).
 pub(crate) mod streaming;
 
+/// Iluminación solar paralela del área de spawn (módulo interno de la
+/// fase 3).
+pub(crate) mod lighting;
+
+/// Node timers del mundo y loop de tick de 10 Hz (módulo interno de la
+/// fase 3).
+pub(crate) mod timers;
+
+/// Re-export de la configuración del servidor (ver [`config`]).
 pub use config::ServerConfig;
+/// Re-export del servidor dedicado (ver [`server`]).
 pub use server::Server;
+
+/// Re-export de la máscara de luz solar de [`llight`]: el accessor público
+/// [`Server::sunlight`] la devuelve por valor y conviene que quien solo
+/// dependa de `lserver` pueda nombrar el tipo sin añadir `llight`.
+pub use llight::SunlightMask;

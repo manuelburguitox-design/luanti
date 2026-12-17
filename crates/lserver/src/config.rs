@@ -41,6 +41,27 @@ pub const DEFAULT_GEN_RADIUS: u16 = 2;
 /// (`lworldgen`).
 pub const DEFAULT_SEED: u64 = 0;
 
+/// Intervalo de envío recomendado que anuncia `TOCLIENT_AUTH_ACCEPT`
+/// (fase 3).
+///
+/// Upstream escribe el ajuste `dedicated_server_step` (el writer es
+/// `Server::acceptAuth` en `src/server.cpp`, master:
+/// `g_settings->getFloat("dedicated_server_step")`). Este subset fija `0.1`
+/// segundos — el mismo periodo que el loop de tick del mundo
+/// ([`DEFAULT_WORLD_TICK_INTERVAL`], 10 Hz)— y lo documenta como constante
+/// fija (no hay archivo de ajustes en la migración).
+pub const DEFAULT_RECOMMENDED_SEND_INTERVAL: f32 = 0.1;
+
+/// Periodo del loop de tick de mundo (node timers, fase 3): 100 ms = 10 Hz.
+///
+/// El loop (ver [`crate::timers::world_tick_loop`], lanzado por
+/// [`crate::Server::run`]) avanza el reloj de [`lmap::NodeTimers`] por el
+/// delta real transcurrido en cada tick de `tokio::time::interval` con este
+/// periodo. Coincide con [`DEFAULT_RECOMMENDED_SEND_INTERVAL`], igual que
+/// upstream usa `dedicated_server_step` para el intervalo recomendado de
+/// envío.
+pub const DEFAULT_WORLD_TICK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Configuración del servidor dedicado.
 ///
 /// Por defecto escucha en `127.0.0.1:30000` (puerto de Luanti, sólo local)
@@ -50,11 +71,9 @@ pub const DEFAULT_SEED: u64 = 0;
 /// efímero en tests) y los constructores `with_*` para ajustar el resto;
 /// todos son encadenables.
 ///
-/// # Compuerta de versión (fase 2)
+/// # Compuerta de versión + handshake INIT2/auth (fases 2 y 3)
 ///
-/// Al recibir `TOSERVER_INIT` (subset documentado aquí; el handshake
-/// `INIT2` completo con auth se difiere a la fase 3 según `NOTES.md`) el
-/// servidor aplica, en orden:
+/// Al recibir `TOSERVER_INIT` el servidor aplica, en orden:
 ///
 /// 1. Si `client.serialization_ver > serialization_ver`, rechaza con
 ///    `TOCLIENT_ACCESS_DENIED` código `SERVER_ACCESSDENIED_WRONG_VERSION`
@@ -67,8 +86,17 @@ pub const DEFAULT_SEED: u64 = 0;
 ///    Un rango de cliente invertido (`min > max`) cae aquí sin pánico.
 /// 3. Si no, responde `TOCLIENT_HELLO` con
 ///    `proto_version = min(client.max_proto_version, proto_max)` (la cima
-///    de la intersección) y, antes de cualquier generación, continúa con
-///    el streaming del área de spawn si [`ServerConfig::gen_radius`] > 0.
+///    de la intersección) y `auth_methods = AUTH_MECHANISM_NONE`
+///    solamente (subset fase 3: SRP y legacy password se difieren según
+///    `NOTES.md`), seguido de `TOCLIENT_AUTH_ACCEPT` (aceptación de auth
+///    inmediata; ver [`crate::Server`] y `build_auth_accept`).
+/// 4. Espera el `TOSERVER_INIT2` del cliente (ACK de `TOCLIENT_AUTH_ACCEPT`
+///    según upstream) y, solo tras recibirlo, streamea el área de spawn con
+///    `TOCLIENT_BLOCKDATA` si [`ServerConfig::gen_radius`] > 0 (generación
+///    paralela con rayon; ver [`crate::streaming`]).
+///
+/// Tras el handshake el subset no define más comandos: cualquier frame
+/// posterior cierra la conexión (logueada, nunca pánico).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerConfig {
     /// Dirección IP y puerto a los que se bindea el listener TCP.

@@ -1,8 +1,11 @@
 //! Punto de entrada del servidor dedicado `lserver`.
 //!
 //! Binario delgado: instala `tracing-subscriber` con filtro de entorno
-//! (`RUST_LOG`), bindea el listener por defecto (`127.0.0.1:30000`), loguea
-//! el puerto real asignado y espera Ctrl-C para un apagado gracioso.
+//! (`RUST_LOG`), loguea los núcleos de cómputo en uso (fase 3: el pool de
+//! rayon se dimensiona por defecto a los núcleos lógicos y el runtime
+//! multi-hilo de tokio reparte las tareas async entre sus workers), bindea
+//! el listener por defecto (`127.0.0.1:30000`), loguea el puerto real
+//! asignado y espera Ctrl-C para un apagado gracioso.
 //!
 //! El apagado gracioso real lo hace [`lserver::Server::run`]: al recibir
 //! Ctrl-C se señaliza su shutdown y se espera a que termine su bucle (esta
@@ -14,11 +17,36 @@ use lserver::{Server, ServerConfig};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
+/// Loguea los núcleos de cómputo en uso al arrancar (fase 3).
+///
+/// El propietario pidió ver que se usan todos los núcleos ("rendimiento
+/// brutal"): el pool global de `rayon` se dimensiona por defecto a los
+/// núcleos lógicos del dispositivo (lo usan la generación de terreno y la
+/// iluminación, ambas paralelas), y el runtime multi-hilo de tokio reparte
+/// las tareas async (conexiones, handshake, streaming, tick de mundo) entre
+/// sus workers — tantos como núcleos lógicos por defecto. `unwrap_or(1)`
+/// aquí es aceptable (código del binario): si el SO no informa el
+/// paralelismo, se loguea 1 y el servidor funciona igual.
+fn log_compute_cores() {
+    let logical_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    info!(
+        rayon_threads = rayon::current_num_threads(),
+        logical_cores,
+        tokio_workers = logical_cores,
+        "núcleos de cómputo: rayon (generación/iluminación) y tokio (tareas async) \
+         usan todos los núcleos lógicos"
+    );
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .init();
+
+    log_compute_cores();
 
     let mut server = Server::new(ServerConfig::default());
     // En el binario se permite propagar el fallo de bind como salida con

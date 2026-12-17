@@ -12,6 +12,11 @@ lmap = { path = "../lmap" }
 lnet = { path = "../lnet" }
 # Generación de mundo (crate hermano de la fase 2; ver NOTES.md).
 lworldgen = { path = "../lworldgen" }
+# Iluminación solar paralela (crate hermano de la fase 3; ver NOTES.md).
+llight = { path = "../llight" }
+# Paralelismo de datos (fase 3): el servidor paraleliza la iluminación entre
+# bloques sobre el mismo pool global de rayon que usan lworldgen/llight.
+rayon = { workspace = true }
 # La feature `signal` la agrega este crate (no la raíz) para el manejo de
 # Ctrl-C del binario; las demás vienen del workspace.
 tokio = { workspace = true, features = ["signal"] }
