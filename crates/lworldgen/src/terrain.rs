@@ -38,6 +38,7 @@
 use lcore::{NodeId, MAP_BLOCK_SIZE, V3S};
 use lmap::{ContentDefinition, ContentDefinitions, DrawType, MapBlock, MapNode};
 use noise::{Fbm, MultiFractal, NoiseFn, Perlin};
+use rayon::prelude::*;
 
 use crate::settings::{
     WorldGenSettings, BEDROCK_MAX_WORLD_Y, DIRT_THICKNESS, FBM_FREQUENCY, FBM_LACUNARITY,
@@ -277,6 +278,38 @@ impl TerrainGenerator {
             }
         }
         block
+    }
+
+    /// Genera los MapBlocks de `positions` **en paralelo** con rayon,
+    /// conservando el orden de entrada: `result[i]` corresponde a
+    /// `positions[i]`.
+    ///
+    /// # Modelo de multihilo
+    ///
+    /// El trabajo se reparte por el **pool global de hilos de rayon**
+    /// (por defecto, un hilo por núcleo lógico del dispositivo), usando
+    /// `par_iter().map(..).collect()`: al ser un iterador indexado, rayon
+    /// garantiza que el `Vec` devuelto preserve el orden de `positions`
+    /// independientemente del orden de ejecución de los hilos.
+    ///
+    /// # Determinismo
+    ///
+    /// El resultado es **idéntico** (nodo a nodo) a llamar
+    /// [`TerrainGenerator::generate_block`] secuencialmente por posición:
+    /// `generate_block` es una función pura de `(pos, settings)` — solo lee
+    /// el estado inmutable del generador (el fBm y su tabla de permutación
+    /// se construyen en [`TerrainGenerator::new`] y nunca se mutan)— y
+    /// [`TerrainGenerator`] es `Send + Sync` (verificado estáticamente en
+    /// los tests), así que la misma semilla produce el mismo mundo
+    /// cualquiera que sea el número de hilos ni el planificador.
+    ///
+    /// `positions` vacía produce un `Vec` vacío. No entra en pánico con
+    /// coordenadas `i16` extremas (igual que [`TerrainGenerator::generate_block`]).
+    pub fn generate_blocks_parallel(&self, positions: &[V3S]) -> Vec<MapBlock> {
+        positions
+            .par_iter()
+            .map(|&pos| self.generate_block(pos))
+            .collect()
     }
 
     /// Altura mundial del terreno (fBm mapeado a
@@ -624,5 +657,108 @@ mod tests {
         };
         let g = TerrainGenerator::new(&settings);
         assert_eq!(g.settings(), &settings);
+    }
+
+    /// Aserción estática: `T` debe ser `Send + Sync` para poder compartirse
+    /// entre los hilos del pool de rayon. Solo se comprueba en compilación.
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn terrain_generator_is_send_and_sync() {
+        // Verificación estática (compila o no): `TerrainGenerator` solo
+        // contiene datos propios — `WorldGenSettings` (Copy) y
+        // `Fbm<Perlin>` de noise 0.9, cuyas fuentes (`Perlin` con su
+        // `PermutationTable` de `[u8; 256]`) no tienen mutabilidad
+        // interior ni punteros; Send/Sync son auto-traits que se derivan
+        // estructuralmente, así que el generador es compartible entre
+        // hilos sin locks ni clonación por hilo.
+        assert_send_sync::<TerrainGenerator>();
+        assert_send_sync::<&TerrainGenerator>();
+    }
+
+    /// Conjunto fijo de posiciones para comparar paralelo vs secuencial:
+    /// área 3×3 (x, z en -1..=1) en tres niveles de bloque (y = 0, 1, 3,
+    /// que cubren bedrock, piedra y la franja de tierra/superficie), más
+    /// las esquinas extremas de las coordenadas `i16`.
+    fn fixed_positions() -> Vec<V3S> {
+        let mut positions = Vec::new();
+        for by in [0i16, 1, 3] {
+            for bx in -1..=1i16 {
+                for bz in -1..=1i16 {
+                    positions.push(V3S::new(bx, by, bz));
+                }
+            }
+        }
+        positions.push(V3S::new(i16::MIN, i16::MIN, i16::MIN));
+        positions.push(V3S::new(i16::MAX, i16::MAX, i16::MAX));
+        positions.push(V3S::new(i16::MIN, 0, i16::MAX));
+        positions.push(V3S::new(i16::MAX, -1, i16::MIN));
+        positions
+    }
+
+    #[test]
+    fn parallel_matches_sequential_block_by_block() {
+        let g = gen(424242);
+        let positions = fixed_positions();
+        let sequential: Vec<MapBlock> =
+            positions.iter().map(|&pos| g.generate_block(pos)).collect();
+        let parallel = g.generate_blocks_parallel(&positions);
+        assert_eq!(
+            parallel.len(),
+            positions.len(),
+            "el lote paralelo debe devolver un bloque por posición"
+        );
+        // Comparación nodo a nodo, bloque a bloque, en el MISMO orden de
+        // entrada (MapBlock no es PartialEq; se comparan sus `nodes()`).
+        for (i, (seq, par)) in sequential.iter().zip(parallel.iter()).enumerate() {
+            assert_eq!(
+                seq.nodes(),
+                par.nodes(),
+                "el bloque {i} ({:?}) difiere entre secuencial y paralelo",
+                positions[i]
+            );
+        }
+        // Lote vacío → resultado vacío (caso borde).
+        assert!(g.generate_blocks_parallel(&[]).is_empty());
+    }
+
+    /// Mide el tiempo real secuencial vs paralelo con `std::time::Instant`
+    /// e imprime ambos tiempos y el ratio de speedup. El test además
+    /// asiére la corrección (paralelo == secuencial) en el mismo lote.
+    ///
+    /// Se corre con: `cargo test -p lworldgen -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_parallel_vs_sequential() {
+        use std::time::Instant;
+
+        let g = gen(20261217);
+        // 256 bloques: área 16×16 en el nivel y = 0 (alrededor del spawn).
+        let positions: Vec<V3S> = (0..16i16)
+            .flat_map(|bx| (0..16i16).map(move |bz| V3S::new(bx, 0, bz)))
+            .collect();
+        assert_eq!(positions.len(), 256);
+
+        let start = Instant::now();
+        let sequential: Vec<MapBlock> =
+            positions.iter().map(|&pos| g.generate_block(pos)).collect();
+        let seq_elapsed = start.elapsed();
+
+        let start = Instant::now();
+        let parallel = g.generate_blocks_parallel(&positions);
+        let par_elapsed = start.elapsed();
+
+        // Corrección: mismo resultado, bloque a bloque.
+        assert_eq!(parallel.len(), sequential.len());
+        for (i, (seq, par)) in sequential.iter().zip(parallel.iter()).enumerate() {
+            assert_eq!(seq.nodes(), par.nodes(), "el bloque {i} difiere");
+        }
+
+        let seq_ms = seq_elapsed.as_secs_f64() * 1000.0;
+        let par_ms = par_elapsed.as_secs_f64() * 1000.0;
+        println!("256 bloques, semilla 20261217:");
+        println!("  secuencial: {seq_ms:.2} ms");
+        println!("  paralelo:   {par_ms:.2} ms");
+        println!("  speedup:    {:.2}x", seq_ms / par_ms);
     }
 }

@@ -18,6 +18,21 @@
 //! del mar) está documentado en la cabecera de [`terrain`]. La generación
 //! es determinista: la misma semilla produce siempre el mismo mundo.
 //!
+//! # Modelo de multihilo (fase 3)
+//!
+//! El trabajo pesado de generación se hace en paralelo con la crate
+//! `rayon`: [`TerrainGenerator::generate_blocks_parallel`] reparte los
+//! bloques por el **pool global de hilos de rayon**, dimensionado por
+//! defecto a los **núcleos lógicos** del dispositivo (8 en el dispositivo
+//! de desarrollo). Los resultados conservan el **orden de entrada**
+//! (`result[i]` ↔ `positions[i]`, garantizado por rayon para iteradores
+//! indexados) y el **determinismo**: `generate_block` es una función pura
+//! de `(pos, settings)` y [`TerrainGenerator`] es `Send + Sync` (todo su
+//! estado es inmutable tras la construcción: el fBm de `noise` 0.9 y su
+//! tabla de permutación), así que la misma semilla produce el mismo mundo
+//! cualquiera que sea el número de hilos ni el planificador. No se clona
+//! el generador por hilo ni usa locks: los hilos comparten `&self`.
+//!
 //! Fase 2 de la migración (ver `NOTES.md` y el contrato en `AGENTS.md`);
 //! biomas, decoraciones y cuevas quedan para fases posteriores.
 //!

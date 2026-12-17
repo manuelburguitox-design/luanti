@@ -10,3 +10,4 @@ repository.workspace = true
 lcore = { path = "../lcore" }
 lmap = { path = "../lmap" }
 noise = { workspace = true }
+rayon = { workspace = true }
