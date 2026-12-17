@@ -368,6 +368,28 @@ propietario):
   `--ignored --nocapture`).
 - Filtro de calidad: 17 tests + 1 doctest, clippy 0 warnings, fmt OK.
 
+### Crate `lmap` — fase 3 (2026-12-17)
+
+Node timers (`NodeTimers`):
+
+- **Semántica verificada contra upstream** (`src/nodetimer.h`/
+  `nodetimer.cpp`): expiración en `time + delay` (upstream
+  `trigger_time = m_time + (timeout - elapsed)`), disparo cuando
+  `expiracion <= time` (upstream usa `<=`, no `<`), salida temprana con la
+  primera clave del mapa ordenado (eco de `m_next_trigger_time`), delay
+  negativo rechazado (el `deSerialize` upstream ignora `timeout <= 0`).
+- **`Expiry`**: newtype privado sobre `f32` con `Ord` vía `total_cmp`
+  (`f32` no implementa `Ord` por el `NaN` y `BTreeMap` lo exige; el
+  contrato sugería `BTreeMap<f32, _>` y no compila tal cual).
+- **`advance()` separado de `step()`**: replica el `m_time += dtime` del
+  `step(dtime)` upstream, separado del disparo (el contrato exigía forma
+  de avanzar el reloj para poder testear).
+- Diferencia documentada: varios timers por posición permitidos (upstream
+  admite como máximo uno por posición).
+- Drive-by: fix de un link rustdoc roto preexistente en `serialization.rs`
+  (docs-only, dentro del crate).
+- Filtro de calidad: 46 tests + 3 doctests, clippy 0 warnings, fmt OK.
+
 ## Plan de migración (fases)
 
 - [x] Fase 0: backups, vaciado del repo viejo y fork.

@@ -12,6 +12,9 @@
 //!   con [`Map::sorted_positions`] para iteración determinista.
 //! * [`ContentDefinitions`]: registro `NodeId` → [`ContentDefinition`], con
 //!   [`DrawType`]s como los `NDT_*` (antes `ND_*`) de Luanti.
+//! * [`NodeTimers`] (módulo [`timers`]): timers temporizados por posición
+//!   de nodo, subset del `NodeTimerList` upstream (`src/nodetimer.h`) con
+//!   reloj de mundo en segundos (`f32`).
 //!
 //! La fuente de verdad de la semántica es el motor C++ original
 //! (`luanti-org/luanti` upstream); los doc comments citan los archivos
@@ -20,8 +23,9 @@
 //! `AGENTS.md`.
 //!
 //! Pendiente para fases posteriores (ver `NOTES.md`): metadatos de nodos,
-//! iluminación, node timers y persistencia del mapa. La serialización bulk
-//! de bloques ya está implementada (módulo [`serialization`]).
+//! iluminación y persistencia del mapa. La serialización bulk de bloques
+//! (módulo [`serialization`]) y los node timers ([`NodeTimers`], fase 3) ya
+//! están implementados.
 //!
 //! Ejemplo de uso básico:
 //!
@@ -52,8 +56,10 @@ pub mod content;
 pub mod error;
 pub mod map;
 pub mod serialization;
+pub mod timers;
 
 pub use block::{MapBlock, MapNode};
 pub use content::{ContentDefinition, ContentDefinitions, DrawType};
 pub use error::{Error, Result};
 pub use map::Map;
+pub use timers::NodeTimers;

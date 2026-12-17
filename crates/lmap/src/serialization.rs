@@ -133,9 +133,9 @@ impl MapBlock {
     /// Serializa el bloque al formato bulk de cable.
     ///
     /// El formato, su endián y su correspondencia con upstream están
-    /// documentados en el módulo [`serialization`]; resumen: tres secciones
-    /// consecutivas (contenidos de los 4096 nodos, `param1` de todos,
-    /// `param2` de todos), enteros big-endian y longitud total
+    /// documentados en el módulo [`crate::serialization`]; resumen: tres
+    /// secciones consecutivas (contenidos de los 4096 nodos, `param1` de
+    /// todos, `param2` de todos), enteros big-endian y longitud total
     /// `4096 * (content_width + 2 * params_width)` bytes.
     ///
     /// Los anchos deben estar en `1..=2`; el formato de cable de Luanti para
