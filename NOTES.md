@@ -417,6 +417,64 @@ Luz solar mínima paralela (crate nuevo):
   usa `sunlight_propagates`).
 - Filtro de calidad: 17 tests + 2 doctests, clippy 0 warnings, fmt OK.
 
+### Crate `lserver` — fase 3 (2026-12-17)
+
+Integración de la ola 1 (streaming paralelo, INIT2/auth, node timers,
+iluminación):
+
+- **Flujo de handshake real** (verificado upstream por el agente de lnet):
+  `TOSERVER_INIT` → compuerta de versión → `TOCLIENT_HELLO` (auth `NONE`
+  solamente) → `TOCLIENT_AUTH_ACCEPT` → espera del `TOSERVER_INIT2` del
+  cliente (ACK: "After this, the server can send data") → streaming.
+  Payload inválido, comando desconocido, frame malformado o EOF en
+  cualquier etapa: loguea y cierra, nunca pánico.
+- **Streaming paralelo**: `generate_spawn_blocks` en 4 fases (qué bloques
+  existen → `generate_blocks_parallel` fuera del lock → inserción
+  idempotente con doble comprobación → luz solar). El orden de envío es el
+  canónico (el `collect` de rayon preserva orden). Costo de memoria
+  documentado: ≈ `4r² × 4 × 16 KiB` (radio 2 ⇒ ≤100 bloques ≈ 1.6 MiB).
+- **Node timers**: `Inner.timers: Mutex<NodeTimers>` + `world_tick_loop`
+  (10 Hz, delta real medido, `AtomicBool` como red de seguridad
+  anti-carrera) + API pública con reloj inyectable
+  (`schedule_node_timer`/`tick_node_timers`).
+- **Iluminación paralela**: `compute_sunlight_for_batch` (rayon entre
+  bloques, mismo pool; idempotente entre conexiones) con almacenamiento
+  lateral en `Inner.sunlight`; accessor `Server::sunlight`. El formato de
+  cable NO cambia (subset documentado).
+- **Bug real detectado por los tests**: `shutdown()` con varios waiters
+  (run + loop de tick) necesitaba `notify_one` + `notify_waiters` —
+  `notify_one` despierta a UN solo waiter y `run()` quedaba colgado.
+  Corregido y documentado.
+- `main.rs` loguea los núcleos de cómputo al arrancar: `rayon_threads=8
+  logical_cores=8 tokio_workers=8`.
+- Filtro de calidad: 49 tests unitarios + 9 integración + 1 doctest,
+  clippy 0 warnings, fmt OK.
+
+## 2026-12-17 — Integración de la fase 3
+
+- Workspace verificado end-to-end por el integrador: `cargo fmt --all
+  --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo build --workspace` y `cargo test --workspace` → **185 tests en
+  verde** (177 unitarios/integración + 8 doctests): lcore 9, llight 17+2,
+  lmap 46+3, lnet 30+1, lserver 49+9+1, lworldgen 17+1.
+- **Multihilo (petición del propietario)**: pool global de rayon (8 hilos)
+  para terreno e iluminación entre bloques; tokio multi-thread (8 workers)
+  para las tareas async; el binario loguea los núcleos al arrancar.
+  Benchmark de generación: ~6× de speedup en 8 núcleos.
+- **Handshake end-to-end con terreno**: el test de integración conecta por
+  TCP, hace el flujo completo (INIT → HELLO → AUTH_ACCEPT → INIT2), recibe
+  `TOCLIENT_BLOCKDATA` con terreno generado en paralelo, decodifica el bulk
+  y asiért bedrock y contenidos registrados.
+- `AGENTS.md` §5 actualizado con la API de la fase 3 (INIT2 de `lnet`,
+  `NodeTimers` de `lmap`, crate `llight`, integración de `lserver`) y
+  `rayon` al stack de §2.
+- `Cargo.lock` estabilizado y commiteado (llight + rayon en lserver).
+- Desviaciones de la fase 3 (documentadas en las secciones de cada crate):
+  `TOCLIENT_AUTH_REJECT` no existe upstream (rechazo vía `ACCESS_DENIED`);
+  256 columnas por bloque (no 16); newtype `Expiry` (`f32` no es `Ord`);
+  `serialize_bulk -> Result`; `shutdown` con `notify_waiters`; INIT2 con
+  payload vacío aceptado (espejo del handler upstream).
+
 ## Plan de migración (fases)
 
 - [x] Fase 0: backups, vaciado del repo viejo y fork.
@@ -425,7 +483,7 @@ Luz solar mínima paralela (crate nuevo):
 - [x] Fase 2: protocolo completo (compuerta de versión, `ACCESS_DENIED`,
       transferencia de MapBlocks, serialización bulk) + generación de mundo
       (`lworldgen`). Handshake `INIT2`/auth diferido a fase 3.
-- [ ] Fase 3: multihilo (rayon) en generación e iluminación, INIT2/auth,
+- [x] Fase 3: multihilo (rayon) en generación e iluminación, INIT2/auth,
       node timers, luz solar paralela (`llight`). (La generación de mundo
       se adelantó a la fase 2.) Cliente/renderizador: fase 4.
 - [ ] Fase 4: cliente (renderizador) y scripting/Lua.

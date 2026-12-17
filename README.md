@@ -5,9 +5,12 @@ reescribir su motor en Rust.
 
 [![CI](https://github.com/manuelburguitox-design/luanti/actions/workflows/ci.yml/badge.svg)](https://github.com/manuelburguitox-design/luanti/actions/workflows/ci.yml)
 
-> **Estado: Fase 1 — fundación.** El motor C++ original fue eliminado de la
+> **Estado: fases 1-3 completas.** El motor C++ original fue eliminado de la
 > raíz (ver [`NOTES.md`](NOTES.md)); el código original vive upstream y en el
-> historial de este fork. El nuevo motor se construye en `crates/`.
+> historial de este fork. El motor en Rust ya tiene mapa de voxels,
+> protocolo de red, servidor dedicado con generación de mundo **paralela
+> multihilo** (rayon, todos los núcleos), node timers e iluminación solar.
+> Cliente/renderizador: fase 4.
 
 ## Estructura
 
@@ -16,8 +19,9 @@ reescribir su motor en Rust.
 | [`crates/lcore`](crates/lcore) | Tipos fundamentales: coordenadas (V3S/V3F), NodeId, errores |
 | `crates/lmap` | Mapa de voxels: MapBlocks esparcidos (16³), registro de contenidos |
 | `crates/lnet` | Protocolo de red: framing y mensajes (ids verificados contra upstream) |
-| `crates/lworldgen` | Generación de mundo: terreno determinista por semilla (noise fBm) |
-| `crates/lserver` | Servidor dedicado: TCP + async (tokio), compuerta de versión y streaming de bloques |
+| `crates/lworldgen` | Generación de mundo: terreno determinista por semilla (noise fBm), paralela con rayon |
+| `crates/llight` | Luz solar paralela: máscara de iluminación por bloque (rayon) |
+| `crates/lserver` | Servidor dedicado: TCP + async (tokio), compuerta de versión, streaming paralelo de bloques, node timers e iluminación solar |
 
 `doc/` conserva la documentación original de Luanti como referencia de diseño
 para la reescritura (en especial `doc/protocol.txt`).

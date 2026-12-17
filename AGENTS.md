@@ -4,8 +4,8 @@ Instrucciones para los agentes que implementan crates del motor. Leer entero
 antes de escribir código y cumplirlo estrictamente.
 
 > Nota: el contrato de la sección 5 refleja el estado tras la fase 1
-> (corregido conforme a la fuente upstream, §4) más la API de la fase 2.
-> Los cambios están documentados en `NOTES.md`.
+> (corregido conforme a la fuente upstream, §4) más la API de las fases 2
+> y 3. Los cambios están documentados en `NOTES.md`.
 
 ## 1. Ownership (ESTRICTO)
 
@@ -23,9 +23,9 @@ antes de escribir código y cumplirlo estrictamente.
 
 - Rust estable, edition 2021.
 - Dependencias del workspace: `thiserror`, `serde`, `bincode`, `tokio`,
-  `tracing`, `tracing-subscriber`, `noise`.
-- `lcore`, `lmap`, `lnet`, `lworldgen` son librerías; `lserver` es
-  librería + binario.
+  `tracing`, `tracing-subscriber`, `noise`, `rayon`.
+- `lcore`, `lmap`, `lnet`, `lworldgen`, `llight` son librerías; `lserver`
+  es librería + binario.
 
 ## 3. Filtro de calidad (obligatorio antes de dar tu crate por terminado)
 
@@ -91,6 +91,10 @@ la capa MTP/UDP; NO define ids de comando. Los ids viven en
   `serialization.rs`; formato big-endian verificado contra `mapnode.cpp` y
   `util/serialize.h` upstream; el cable de Luanti equivale a
   `serialize_bulk(2, 1)` = 16 KiB/bloque) y `Map::sorted_positions()`.
+- Fase 3: `NodeTimers` (módulo `timers.rs`): reloj de mundo `f32` +
+  `BTreeMap<Expiry, Vec<V3S>>` (Expiry = newtype con `total_cmp`; `f32` no
+  es `Ord`); `new/time/advance/add/remove/step/len/is_empty`; semántica de
+  `src/nodetimer.h` upstream (expiración con `<=`).
 
 ### `lworldgen` (deps: lcore, lmap, noise) — implementado en fase 2
 
@@ -125,8 +129,30 @@ la capa MTP/UDP; NO define ids de comando. Los ids viven en
   upstream exactos, sin guion bajo— con sus structs `ToClientBlockData {
   pos, data }` (data = bulk de `lmap`), `ToClientAddNode` y
   `ToClientRemoveNode`.
+- Fase 3 (INIT2/auth): `TOSERVER_INIT2` (0x11) y `TOCLIENT_AUTH_ACCEPT`
+  (0x03) con `ToServerInit2 { lang }` y `ToClientAuthAccept { position,
+  map_seed, recommended_send_interval, sudo_auth_methods }`; constantes
+  `AUTH_MECHANISM_*` (NONE=0, LEGACY_PASSWORD=1<<0, SRP=1<<1,
+  FIRST_SRP=1<<2). `TOCLIENT_AUTH_REJECT` NO existe upstream: el rechazo
+  es `TOCLIENT_ACCESS_DENIED` con código.
 
-### `lserver` (deps: lcore, lmap, lnet) — implementado en fase 1
+### `llight` (deps: lcore, lmap, rayon) — implementado en fase 3
+
+- `SunlightMask`: 4096 bits (`[u64; 64]`), indexada por
+  `lmap::MapBlock::node_index`; fuera de rango `is_set` → false y
+  `set`/`clear` no-op (API infalible sin `Result`, documentado).
+- `compute_sunlight(block, is_opaque) -> SunlightMask`: 3 fases (bitmap
+  serial de opacos memoizado con sort+dedup+binary_search; `par_iter` de
+  rayon sobre las 256 columnas verticales devolviendo `u16` por columna —
+  `collect` preserva orden; combinación serial determinista). Sin races.
+- `is_opaque_from_contents(defs) -> impl Fn(NodeId) -> bool + Send + Sync
+  + 'a`: opaco = registrado y `solid`; no registrado → opaco (default
+  seguro).
+- Subset documentado: no considera el bloque de encima (voladizos en
+  otros bloques no sombrean); la iluminación completa (param1,
+  propagación, día/noche) es fase posterior.
+
+### `lserver` (deps: lcore, lmap, lnet, lworldgen, llight) — implementado en fases 1-3
 
 - Struct `Server`: posee un `lmap::Map` y la `ServerConfig` (por defecto
   `127.0.0.1:30000`, puerto de Luanti; `with_port(0)` para tests).
@@ -150,6 +176,13 @@ la capa MTP/UDP; NO define ids de comando. Los ids viven en
   encadenables, streaming del área de spawn (`streaming.rs`: orden
   determinista, mundo compartido `Arc<Inner>`, `gen_radius = 0` desactiva
   el streaming), `contents()` (Arc del registro) y `map()` (MutexGuard).
+- Fase 3: handshake INIT2/auth por etapas (HELLO auth NONE →
+  `TOCLIENT_AUTH_ACCEPT` → espera de `TOSERVER_INIT2` → streaming),
+  streaming paralelo del spawn (`generate_spawn_blocks` con rayon), node
+  timers (`schedule_node_timer`/`tick_node_timers` + `world_tick_loop`
+  10 Hz) e iluminación solar paralela (`lighting.rs`, accessor
+  `sunlight`); `shutdown` despierta a todos los waiters (`notify_one` +
+  `notify_waiters`).
 
 ## 6. Reporte final
 
