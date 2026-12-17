@@ -1,7 +1,9 @@
 //! # lnet — protocolo de red
 //!
 //! Framing binario y mensajes tipados del protocolo de red del motor Luanti,
-//! en su reescritura en Rust (fase 1: subset del handshake).
+//! en su reescritura en Rust (fase 1: subset del handshake; fase 2:
+//! transferencia de bloques — [`ToClientBlockData`], [`ToClientAddNode`],
+//! [`ToClientRemoveNode`]).
 //!
 //! ## Formato sobre el cable
 //!

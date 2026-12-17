@@ -169,9 +169,10 @@ punta a punta):
    `MapNode::serializeBulk` upstream (contenidos de todos los nodos, luego
    `param1`, luego `param2`; anchos configurables). Paso hacia la
    compatibilidad de cable con el motor C++.
-3. **Mensajes de transferencia de bloques** (`lnet`): `TOCLIENT_BLOCKDATA`,
-   `TOCLIENT_ADD_NODE`, `TOCLIENT_REMOVE_NODE`, con ids verificados contra
-   `src/network/networkprotocol.h` upstream.
+3. **Mensajes de transferencia de bloques** (`lnet`): `TOCLIENT_BLOCKDATA`
+   (0x20), `TOCLIENT_ADDNODE` (0x21) y `TOCLIENT_REMOVENODE` (0x22) — los
+   nombres upstream exactos (sin guion bajo entre ADD/REMOVE y NODE),
+   verificados en `src/network/networkprotocol.h`.
 4. **Generación de mundo** (`lworldgen`, crate nuevo): terreno determinista
    por semilla con la crate `noise` (fBm): bedrock, stone, dirt, grass y
    agua hasta el nivel del mar.
@@ -180,6 +181,24 @@ punta a punta):
 
 Diferido a fase 3: handshake `INIT2` completo (negociación de auth),
 iluminación, node timers, cliente.
+
+### Crate `lnet` — fase 2 (2026-12-17)
+
+Mensajes de transferencia de bloques:
+
+- **Ids verificados upstream** (`networkprotocol.h`, tags 5.7.0 y master):
+  `TOCLIENT_BLOCKDATA=0x20`, `TOCLIENT_ADDNODE=0x21`,
+  `TOCLIENT_REMOVENODE=0x22`. El contrato original sugería los nombres
+  `TOCLIENT_ADD_NODE`/`TOCLIENT_REMOVE_NODE` (con guion bajo), que no
+  existen upstream; manda la fuente upstream (`AGENTS.md` §4).
+- `ToClientBlockData { pos, data }`: `data` son los nodos serializados en
+  bulk (bytes opacos; los produce `lmap`). `ToClientAddNode`/
+  `ToClientRemoveNode`: subset fase 2 que difiere del wire upstream
+  (documentado en el código: upstream manda posición absoluta +
+  `keep_metadata`; aquí los mapnode se expanden a params crudos para no
+  depender de `lmap`).
+- Filtro de calidad: 22 tests unitarios + 1 doctest, clippy 0 warnings,
+  fmt OK.
 
 ## Plan de migración (fases)
 

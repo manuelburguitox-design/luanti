@@ -1,4 +1,5 @@
-//! Ids de comando del protocolo de red de Luanti (subset fase 1).
+//! Ids de comando del protocolo de red de Luanti (fase 1: handshake;
+//! fase 2: transferencia de bloques).
 //!
 //! # Fuentes
 //!
@@ -55,6 +56,41 @@ pub const TOCLIENT_HELLO: u16 = 0x02;
 /// idéntico en `master`). Payload: [`crate::ToClientAccessDenied`].
 pub const TOCLIENT_ACCESS_DENIED: u16 = 0x0A;
 
+/// `TOCLIENT_BLOCKDATA` — transferencia de un MapBlock completo
+/// (servidor → cliente).
+///
+/// Id verificado en `src/network/networkprotocol.h` upstream, enum
+/// `ToClientCommand`: `TOCLIENT_BLOCKDATA = 0x20` (Luanti 5.7.0 y
+/// `master`, consultados el 2026-12-17; en 5.7.0 aparece comentado
+/// `//TODO: Multiple blocks`). Payload del wire upstream: `v3s16
+/// position` + `serialized MapBlock`. Payload: [`crate::ToClientBlockData`].
+pub const TOCLIENT_BLOCKDATA: u16 = 0x20;
+
+/// `TOCLIENT_ADDNODE` — actualización de un único nodo
+/// (servidor → cliente).
+///
+/// Id verificado en `src/network/networkprotocol.h` upstream, enum
+/// `ToClientCommand`: `TOCLIENT_ADDNODE = 0x21` (Luanti 5.7.0 y
+/// `master`, consultados el 2026-12-17). **Nota de nombre**: upstream lo
+/// llama `TOCLIENT_ADDNODE` (sin guion bajo entre "ADD" y "NODE");
+/// `NOTES.md` lo refería como `TOCLIENT_ADD_NODE`, pero manda la fuente
+/// upstream (`AGENTS.md` §4). Payload del wire upstream: `v3s16 position`,
+/// `serialized mapnode` y `u8 keep_metadata`. Payload:
+/// [`crate::ToClientAddNode`].
+pub const TOCLIENT_ADDNODE: u16 = 0x21;
+
+/// `TOCLIENT_REMOVENODE` — eliminación de un único nodo
+/// (servidor → cliente).
+///
+/// Id verificado en `src/network/networkprotocol.h` upstream, enum
+/// `ToClientCommand`: `TOCLIENT_REMOVENODE = 0x22` (Luanti 5.7.0 y
+/// `master`, consultados el 2026-12-17). **Nota de nombre**: upstream lo
+/// llama `TOCLIENT_REMOVENODE` (sin guion bajo entre "REMOVE" y "NODE");
+/// `NOTES.md` lo refería como `TOCLIENT_REMOVE_NODE`, pero manda la fuente
+/// upstream (`AGENTS.md` §4). Payload del wire upstream: `v3s16 position`.
+/// Payload: [`crate::ToClientRemoveNode`].
+pub const TOCLIENT_REMOVENODE: u16 = 0x22;
+
 /// Devuelve un nombre legible de `cmd` para debugging y logs.
 ///
 /// Cubre los ids definidos en este módulo; un id desconocido devuelve
@@ -65,6 +101,9 @@ pub fn command_name(cmd: u16) -> &'static str {
     match cmd {
         TOSERVER_INIT => "TOSERVER_INIT/TOCLIENT_HELLO",
         TOCLIENT_ACCESS_DENIED => "TOCLIENT_ACCESS_DENIED",
+        TOCLIENT_BLOCKDATA => "TOCLIENT_BLOCKDATA",
+        TOCLIENT_ADDNODE => "TOCLIENT_ADDNODE",
+        TOCLIENT_REMOVENODE => "TOCLIENT_REMOVENODE",
         _ => "UNKNOWN",
     }
 }
@@ -82,12 +121,29 @@ mod tests {
     }
 
     #[test]
+    fn block_transfer_ids_match_upstream_networkprotocol_h() {
+        // Fuente: src/network/networkprotocol.h upstream, enum
+        // ToClientCommand (5.7.0 y master, consultados el 2026-12-17).
+        // Ojo: los nombres upstream son ADDNODE/REMOVENODE, sin guion bajo.
+        assert_eq!(TOCLIENT_BLOCKDATA, 0x20);
+        assert_eq!(TOCLIENT_ADDNODE, 0x21);
+        assert_eq!(TOCLIENT_REMOVENODE, 0x22);
+    }
+
+    #[test]
     fn command_name_covers_defined_ids() {
         assert_eq!(command_name(TOSERVER_INIT), "TOSERVER_INIT/TOCLIENT_HELLO");
         assert_eq!(
             command_name(TOCLIENT_ACCESS_DENIED),
             "TOCLIENT_ACCESS_DENIED"
         );
+    }
+
+    #[test]
+    fn command_name_covers_block_transfer_ids() {
+        assert_eq!(command_name(TOCLIENT_BLOCKDATA), "TOCLIENT_BLOCKDATA");
+        assert_eq!(command_name(TOCLIENT_ADDNODE), "TOCLIENT_ADDNODE");
+        assert_eq!(command_name(TOCLIENT_REMOVENODE), "TOCLIENT_REMOVENODE");
     }
 
     #[test]
