@@ -38,6 +38,49 @@ pub enum Error {
         z: i16,
     },
 
+    /// Los anchos del formato bulk no son válidos (0 o más de 2 bytes).
+    ///
+    /// upstream solo acepta `content_width` 1 o 2 y un ancho total de 2
+    /// bytes para los dos params (`MapNode::deSerializeBulk`,
+    /// `src/mapnode.cpp`); `param0` es `u16` y `param1`/`param2` son `u8`,
+    /// así que anchos mayores de 2 bytes no tienen sentido.
+    #[error(
+        "invalid bulk widths: content_width={content_width}, params_width={params_width} (both must be 1 or 2)"
+    )]
+    InvalidBulkWidth {
+        /// Ancho configurado para la sección de contenidos (bytes por nodo).
+        content_width: u8,
+        /// Ancho configurado para las secciones `param1`/`param2`
+        /// (bytes por nodo).
+        params_width: u8,
+    },
+
+    /// La longitud del buffer bulk no coincide con la esperada.
+    ///
+    /// La longitud esperada es `4096 * (content_width + 2 * params_width)`;
+    /// cualquier otra longitud implica datos truncados o sobrantes.
+    #[error("invalid bulk data length: expected {expected} bytes, got {got}")]
+    InvalidBulkLength {
+        /// Longitud esperada, en bytes.
+        expected: usize,
+        /// Longitud real del buffer recibido.
+        got: usize,
+    },
+
+    /// Un valor no cabe en el ancho configurado para su sección del formato
+    /// bulk (ver [`super::serialization`]).
+    #[error("node {node}: {field} value {value} does not fit in {width} byte(s)")]
+    BulkValueTooWide {
+        /// Índice del nodo en el orden `(z * 16 + y) * 16 + x`.
+        node: usize,
+        /// Sección del formato bulk: `"content"`, `"param1"` o `"param2"`.
+        field: &'static str,
+        /// Ancho configurado para esa sección, en bytes.
+        width: u8,
+        /// Valor decodificado (o a serializar) que excede el ancho.
+        value: u32,
+    },
+
     /// Error de los fundamentos del motor propagado desde `lcore`.
     #[error(transparent)]
     Core(#[from] lcore::Error),
@@ -76,5 +119,35 @@ mod tests {
         let mapped: Error = core.into();
         assert!(matches!(mapped, Error::Core(_)));
         assert_eq!(mapped.to_string(), "out of range: x");
+    }
+
+    #[test]
+    fn bulk_error_messages() {
+        assert_eq!(
+            Error::InvalidBulkWidth {
+                content_width: 0,
+                params_width: 1
+            }
+            .to_string(),
+            "invalid bulk widths: content_width=0, params_width=1 (both must be 1 or 2)"
+        );
+        assert_eq!(
+            Error::InvalidBulkLength {
+                expected: 16384,
+                got: 100
+            }
+            .to_string(),
+            "invalid bulk data length: expected 16384 bytes, got 100"
+        );
+        assert_eq!(
+            Error::BulkValueTooWide {
+                node: 5,
+                field: "content",
+                width: 1,
+                value: 300
+            }
+            .to_string(),
+            "node 5: content value 300 does not fit in 1 byte(s)"
+        );
     }
 }

@@ -183,6 +183,17 @@ impl MapBlock {
     pub fn nodes(&self) -> &[MapNode] {
         &self.nodes
     }
+
+    /// Sustituye todos los nodos del bloque.
+    ///
+    /// Uso interno del crate: [`crate::serialization`] aplica así una
+    /// decodificación bulk ya validada por completo (garantía de atomicidad
+    /// de `deserialize_bulk`: un fallo no deja el bloque a medias). Quien
+    /// llama debe pasar exactamente [`MAP_BLOCK_AREA`] nodos.
+    pub(crate) fn replace_nodes(&mut self, nodes: Vec<MapNode>) {
+        debug_assert_eq!(nodes.len(), MAP_BLOCK_AREA as usize);
+        self.nodes = nodes;
+    }
 }
 
 #[cfg(test)]

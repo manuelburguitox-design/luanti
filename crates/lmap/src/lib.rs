@@ -4,7 +4,12 @@
 //!
 //! * [`MapBlock`]: bloque cúbico de 16³ nodos con `param0`/`param1`/`param2`
 //!   como `MapNode` de Luanti, indexados `(z * 16 + y) * 16 + x`.
-//! * [`Map`]: almacenamiento esparso `HashMap<V3S, Arc<RwLock<MapBlock>>>`.
+//! * [`MapBlock::serialize_bulk`] / [`MapBlock::deserialize_bulk`]
+//!   (módulo [`serialization`]): serialización bulk de bloques espejo del
+//!   `MapNode::serializeBulk` upstream (`src/mapnode.cpp`), el formato de
+//!   cable de `TOCLIENT_BLOCKDATA`.
+//! * [`Map`]: almacenamiento esparso `HashMap<V3S, Arc<RwLock<MapBlock>>>`,
+//!   con [`Map::sorted_positions`] para iteración determinista.
 //! * [`ContentDefinitions`]: registro `NodeId` → [`ContentDefinition`], con
 //!   [`DrawType`]s como los `NDT_*` (antes `ND_*`) de Luanti.
 //!
@@ -14,9 +19,9 @@
 //! bitácora de la migración está en `NOTES.md` y el contrato de crates en
 //! `AGENTS.md`.
 //!
-//! Pendiente para fases posteriores (ver `NOTES.md`): serialización
-//! compatible con `doc/protocol.txt`, iluminación, node timers, metadatos y
-//! persistencia.
+//! Pendiente para fases posteriores (ver `NOTES.md`): metadatos de nodos,
+//! iluminación, node timers y persistencia del mapa. La serialización bulk
+//! de bloques ya está implementada (módulo [`serialization`]).
 //!
 //! Ejemplo de uso básico:
 //!
@@ -46,6 +51,7 @@ pub mod block;
 pub mod content;
 pub mod error;
 pub mod map;
+pub mod serialization;
 
 pub use block::{MapBlock, MapNode};
 pub use content::{ContentDefinition, ContentDefinitions, DrawType};

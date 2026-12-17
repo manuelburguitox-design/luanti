@@ -220,6 +220,31 @@ Generación de mundo determinista (crate nuevo):
   (`const assert!`): editar mal una constante deja de compilar el crate.
 - Filtro de calidad: 15 tests + 1 doctest, clippy 0 warnings, fmt OK.
 
+### Crate `lmap` — fase 2 (2026-12-17)
+
+Serialización bulk de MapBlocks (paso hacia la compatibilidad de cable):
+
+- **Formato verificado contra upstream** (`src/mapnode.cpp` +
+  `src/util/serialize.h`): tres secciones consecutivas (contenidos,
+  `param1`, `param2`) en el orden de índice `(z*16+y)*16+x`, enteros
+  big-endian (`writeU16` = `htobe16`). Longitud
+  `4096 * (content_width + 2*params_width)`.
+- **Correspondencia con el cable de Luanti**: el `serializeBulk(2, 2)`
+  upstream (`params_width` = total de ambos params) equivale a nuestro
+  `serialize_bulk(2, 1)` (ancho por param) = 16384 bytes/bloque — el
+  formato de `TOCLIENT_BLOCKDATA`. Documentado y testeado.
+- **`serialize_bulk` devuelve `Result`**: el contrato exigía "widths 0 →
+  error" y panificar está prohibido (`AGENTS.md` §3); lo mismo motiva
+  rechazar anchos > 2 (`param0: u16`, params `u8`; upstream también).
+- **Atomicidad**: `deserialize_bulk` decodifica a un buffer temporal y lo
+  aplica al final — un fallo deja el bloque intacto (testeado).
+- Errores nuevos: `InvalidBulkWidth`, `InvalidBulkLength`,
+  `BulkValueTooWide`. El truco legacy de 12 bits de upstream para
+  `content_width=1` NO se reproduce (documentado): valor demasiado grande
+  es error.
+- `Map::sorted_positions`: orden determinista para `lserver`.
+- Filtro de calidad: 34 tests + 2 doctests, clippy 0 warnings, fmt OK.
+
 ## Plan de migración (fases)
 
 - [x] Fase 0: backups, vaciado del repo viejo y fork.

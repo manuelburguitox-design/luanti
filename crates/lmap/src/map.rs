@@ -72,6 +72,31 @@ impl Map {
     pub fn block_count(&self) -> usize {
         self.blocks.len()
     }
+
+    /// Posiciones de los bloques cargados, en orden determinista.
+    ///
+    /// Devuelve la posición de cada bloque del mapa ordenada
+    /// lexigráficamente por `(x, y, z)` ascendente — el orden canónico de
+    /// [`V3S`], que deriva `Ord` sobre sus campos en ese orden. El resultado
+    /// no tiene duplicados (una entrada por bloque) y está vacío si el mapa
+    /// no tiene bloques.
+    ///
+    /// El orden no depende del orden de inserción ni del orden de iteración
+    /// interno del `HashMap`: la comparación es total sobre claves únicas,
+    /// así que dos llamadas sobre el mismo mapa devuelven exactamente la
+    /// misma secuencia. Esto permite a `lserver` iterar el mapa de forma
+    /// reproducible (p. ej. al transmitir bloques a un cliente).
+    ///
+    /// upstream Luanti también ordena los bloques por posición: `v3s16` es
+    /// `core::vector3d<s16>` y su `operator<` compara lexigráficamente los
+    /// componentes ("sort in order X, Y, Z", `irr/include/vector3d.h`), y se
+    /// usa como clave de contenedores ordenados (`std::map<v3s16,
+    /// MapBlock *>`, ver `setModifiedBlocks` en `src/map.h`).
+    pub fn sorted_positions(&self) -> Vec<V3S> {
+        let mut positions: Vec<V3S> = self.blocks.keys().copied().collect();
+        positions.sort_unstable();
+        positions
+    }
 }
 
 #[cfg(test)]
@@ -161,5 +186,72 @@ mod tests {
             Err(poisoned) => poisoned.into_inner(),
         };
         assert_eq!(guard.get_node(V3S::ZERO).unwrap(), MapNode::new(NodeId(3)));
+    }
+
+    #[test]
+    fn sorted_positions_lexicographic_deterministic() {
+        let mut map = Map::new();
+        assert!(map.sorted_positions().is_empty());
+
+        // Insertar en un orden distinto del orden esperado.
+        let positions = [
+            V3S::new(100, 100, 100),
+            V3S::new(0, 0, 0),
+            V3S::new(3, -1, 0),
+            V3S::new(-2, 5, 5),
+            V3S::new(1, 1, 1),
+            V3S::new(0, 0, -3),
+            V3S::new(0, -7, 0),
+        ];
+        for p in positions {
+            map.get_or_create_block(p);
+        }
+        // Duplicados: reinsertar una posición existente no añade nada más.
+        map.get_or_create_block(V3S::new(3, -1, 0));
+        assert_eq!(map.block_count(), positions.len());
+
+        let sorted = map.sorted_positions();
+        // Completo: una posición por bloque.
+        assert_eq!(sorted.len(), positions.len());
+        // Orden lexigráfico ascendente por (x, y, z), igual que el
+        // operator< de v3s16 upstream (irr/include/vector3d.h).
+        assert_eq!(
+            sorted,
+            vec![
+                V3S::new(-2, 5, 5),
+                V3S::new(0, -7, 0),
+                V3S::new(0, 0, -3),
+                V3S::new(0, 0, 0),
+                V3S::new(1, 1, 1),
+                V3S::new(3, -1, 0),
+                V3S::new(100, 100, 100),
+            ]
+        );
+        // Sin duplicados.
+        let mut deduped = sorted.clone();
+        deduped.dedup();
+        assert_eq!(deduped.len(), sorted.len());
+        // Determinista: llamadas repetidas dan el mismo orden.
+        assert_eq!(map.sorted_positions(), sorted);
+        // Todas las posiciones insertadas están presentes.
+        for p in positions {
+            assert!(sorted.contains(&p));
+        }
+    }
+
+    #[test]
+    fn sorted_positions_reflects_removals() {
+        let mut map = Map::new();
+        let a = V3S::new(0, 0, 0);
+        let b = V3S::new(1, 0, 0);
+        let c = V3S::new(-1, 0, 0);
+        map.get_or_create_block(a);
+        map.get_or_create_block(b);
+        map.get_or_create_block(c);
+        assert_eq!(map.sorted_positions(), vec![c, a, b]);
+        assert!(map.remove_block(a));
+        assert_eq!(map.sorted_positions(), vec![c, b]);
+        assert!(!map.remove_block(a));
+        assert_eq!(map.sorted_positions(), vec![c, b]);
     }
 }
