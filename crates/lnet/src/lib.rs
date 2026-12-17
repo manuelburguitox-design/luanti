@@ -5,7 +5,10 @@
 //! transferencia de bloques — [`ToClientBlockData`], [`ToClientAddNode`],
 //! [`ToClientRemoveNode`]; fase 3: aceptación de auth — [`ToServerInit2`],
 //! [`ToClientAuthAccept`], constantes `AUTH_MECHANISM_*`; upstream no define
-//! `TOCLIENT_AUTH_REJECT`, el rechazo viaja en [`ToClientAccessDenied`]).
+//! `TOCLIENT_AUTH_REJECT`, el rechazo viaja en [`ToClientAccessDenied`];
+//! fase 4: edición de nodos — [`ToServerEditNode`] con el comando de
+//! extensión propio [`TOSERVER_EDIT_NODE`]; upstream no define un comando
+//! simple de colocación/cavado, ver [`commands`] para la verificación).
 //!
 //! ## Formato sobre el cable
 //!

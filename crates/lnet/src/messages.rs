@@ -1,5 +1,6 @@
 //! Mensajes del protocolo de red: handshake (fase 1), transferencia de
-//! bloques (fase 2) y aceptación de auth con `INIT2` (fase 3).
+//! bloques (fase 2), aceptación de auth con `INIT2` (fase 3) y edición de
+//! nodos (fase 4, [`ToServerEditNode`], subset propio Rust↔Rust).
 //!
 //! Las structs reflejan los campos que el Luanti upstream escribe/lee para
 //! cada mensaje, verificados en `src/network/networkprotocol.h` y en los
@@ -316,6 +317,39 @@ pub struct ToClientRemoveNode {
     pub pos: lcore::V3S,
 }
 
+/// Payload de [`crate::TOSERVER_EDIT_NODE`] (cliente → servidor,
+/// id de extensión `0x8001`).
+///
+/// Petición de edición de un único nodo: "poner el contenido `content` en la
+/// posición absoluta `pos`". Subset propio Rust↔Rust de la fase 4: el
+/// protocolo upstream NO define un comando simple de colocación/cavado
+/// (ver [`crate::TOSERVER_EDIT_NODE`] para la verificación upstream completa
+/// y la justificación del rango de extensión propio).
+///
+/// Flujo esperado (integración fase 4 en `lserver`): el servidor resuelve
+/// `content` contra su registro de contenidos (`lmap::ContentDefinitions`),
+/// valida (contenido registrado, posición dentro de los límites del mundo,
+/// permisos del jugador), aplica el cambio al `Map` y difunde el resultado a
+/// los clientes con [`crate::TOCLIENT_ADDNODE`] (0x21) o
+/// [`crate::TOCLIENT_REMOVENODE`] (0x22) — mensajes de fase 2, reutilizados,
+/// sin duplicar.
+///
+/// Denegaciones: si el servidor rechaza la edición NO responde nada al
+/// cliente; la denegación se loguea en el servidor (decisión documentada en
+/// [`crate::TOSERVER_EDIT_NODE`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToServerEditNode {
+    /// Posición ABSOLUTA del nodo a editar (equivalente al `v3s16` de
+    /// Luanti; [`lcore::V3S`]). El servidor deriva de ella las coordenadas
+    /// del bloque que contiene el nodo.
+    pub pos: lcore::V3S,
+    /// Nombre del contenido a colocar (p. ej. `"default:dirt"`; `"air"`
+    /// para cavar). El servidor lo resuelve a su `NodeId` contra el registro
+    /// de contenidos y lo valida; un nombre desconocido se deniega
+    /// (silencioso para el cliente, logueado en el servidor).
+    pub content: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,6 +614,73 @@ mod tests {
         let frame = encode_frame(commands::TOCLIENT_BLOCKDATA, &msg).expect("encode");
         let (_, payload) = decode_frame(&frame).expect("decode frame");
         let err = decode_message::<ToClientBlockData>(&payload[..2]).expect_err("truncated");
+        assert!(matches!(err, lcore::Error::Protocol(_)));
+    }
+
+    fn sample_edit_node() -> ToServerEditNode {
+        ToServerEditNode {
+            pos: lcore::V3S::new(20, 35, 50),
+            content: "default:dirt".to_owned(),
+        }
+    }
+
+    #[test]
+    fn toserver_edit_node_round_trip() {
+        let msg = sample_edit_node();
+        let frame = encode_frame(commands::TOSERVER_EDIT_NODE, &msg).expect("encode");
+        let (cmd, payload) = decode_frame(&frame).expect("decode frame");
+        assert_eq!(cmd, commands::TOSERVER_EDIT_NODE);
+        let decoded: ToServerEditNode = decode_message(&payload).expect("decode");
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn toserver_edit_node_frame_header_is_extension_id_big_endian() {
+        // El id de extensión viaja en la cabecera big-endian (0x80 0x01),
+        // igual que cualquier otro comando (bit alto = extensión propia).
+        let frame =
+            encode_frame(commands::TOSERVER_EDIT_NODE, &sample_edit_node()).expect("encode");
+        assert_eq!(frame[0], 0x80);
+        assert_eq!(frame[1], 0x01);
+    }
+
+    #[test]
+    fn toserver_edit_node_round_trip_at_bounds() {
+        // Caso borde: coordenadas i16 en los extremos y contenido largo con
+        // unicode.
+        let msg = ToServerEditNode {
+            pos: lcore::V3S::new(i16::MIN, i16::MAX, 0),
+            content: "✨:tierra🌍".repeat(64),
+        };
+        let frame = encode_frame(commands::TOSERVER_EDIT_NODE, &msg).expect("encode");
+        let (cmd, payload) = decode_frame(&frame).expect("decode frame");
+        assert_eq!(cmd, commands::TOSERVER_EDIT_NODE);
+        let decoded: ToServerEditNode = decode_message(&payload).expect("decode");
+        assert_eq!(decoded, msg);
+
+        // Caso borde: contenido vacío (el servidor lo deniega, pero el
+        // mensaje debe viajar íntegro).
+        let empty = ToServerEditNode {
+            pos: lcore::V3S::ZERO,
+            content: String::new(),
+        };
+        let frame = encode_frame(commands::TOSERVER_EDIT_NODE, &empty).expect("encode");
+        let (_, payload) = decode_frame(&frame).expect("decode frame");
+        let decoded: ToServerEditNode = decode_message(&payload).expect("decode");
+        assert_eq!(decoded, empty);
+        assert!(decoded.content.is_empty());
+    }
+
+    #[test]
+    fn corrupted_edit_node_payload_is_rejected() {
+        // Caso borde: payload truncado y payload vacío del mensaje nuevo.
+        let frame =
+            encode_frame(commands::TOSERVER_EDIT_NODE, &sample_edit_node()).expect("encode");
+        let (_, payload) = decode_frame(&frame).expect("decode frame");
+        let err = decode_message::<ToServerEditNode>(&payload[..payload.len() - 1])
+            .expect_err("truncated");
+        assert!(matches!(err, lcore::Error::Protocol(_)));
+        let err = decode_message::<ToServerEditNode>(&[]).expect_err("empty");
         assert!(matches!(err, lcore::Error::Protocol(_)));
     }
 }

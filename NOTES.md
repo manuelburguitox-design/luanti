@@ -539,6 +539,33 @@ backend WASM de mods (trait listo), chat in-game.
 Dependencias nuevas del workspace: `luau` (0.739), `notify` (9; si fallara
 en Termux, fallback documentado: watcher por polling con std), `toml` (1).
 
+### Crate `lnet` — fase 4 (2026-12-17)
+
+Comandos de edición de nodos:
+
+- **Investigación upstream (confirmada por el integrador)**: no existe un
+  comando simple cliente→servidor de colocar/cavar nodo. Master usa
+  `TOSERVER_INTERACT` (0x39) acoplado al estado del jugador
+  (`PointedThing`, posición, item, fov), resuelto por los Lua del builtin
+  del servidor; los antiguos comandos directos `TOSERVER_ADDNODE`/
+  `TOSERVER_REMOVENODE` (5.7.0) están "Obsolete" y no existen en master.
+- **Rango de extensión propio**: `0x8000..=0xFFFF` con
+  `TOSERVER_EDIT_NODE = 0x8001`. Justificación: los ids upstream crecen
+  secuencialmente desde centinelas ≤ 0x65 (`TOSERVER_NUM_MSG_TYPES=0x54`,
+  `TOCLIENT_NUM_MSG_TYPES=0x65`), así que el rango alto no puede colisionar
+  ni ahora ni en versiones futuras; el bit alto auto-documenta el cable
+  (`cmd & 0x8000 != 0` = extensión propia). Testeado contra los 75 ids
+  definidos upstream (master + 5.7.0).
+- `ToServerEditNode { pos: V3S (absoluta), content: String (nombre) }`: el
+  servidor resuelve y valida el nombre contra su registro; la difusión
+  reutiliza `TOCLIENT_ADDNODE`/`REMOVENODE` (fase 2). Denegaciones:
+  silenciosas para el cliente, logueadas en el servidor (espeja upstream —
+  no existe comando "edición denegada").
+- Filtro de calidad: 37 tests + 1 doctest, clippy 0 warnings, fmt OK
+  (verificado por el integrador en worktree limpio + CI de GitHub
+  Actions; el workspace principal estaba en desarrollo por los agentes de
+  `lmods`/`lclient`).
+
 ## Plan de migración (fases)
 
 - [x] Fase 0: backups, vaciado del repo viejo y fork.

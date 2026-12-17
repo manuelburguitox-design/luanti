@@ -1,5 +1,7 @@
 //! Ids de comando del protocolo de red de Luanti (fase 1: handshake;
-//! fase 2: transferencia de bloques; fase 3: `INIT2`/aceptación de auth).
+//! fase 2: transferencia de bloques; fase 3: `INIT2`/aceptación de auth;
+//! fase 4: edición de nodos, con el primer comando del rango de extensión
+//! propio [`EXTENSION_BASE`]).
 //!
 //! # Fuentes
 //!
@@ -43,6 +45,25 @@
 //! / `handleCommand_SrpBytesM` / `handleCommand_FirstSrp` en
 //! `src/network/serverpackethandler.cpp`). El subset fase 3 rechaza así los
 //! mecanismos de auth distintos de `AUTH_MECHANISM_NONE`.
+//!
+//! # Edición de nodos y rango de extensión propio (fase 4)
+//!
+//! Verificado el 2026-12-17 en `src/network/networkprotocol.h` upstream
+//! (enums `ToServerCommand`/`ToClientCommand`, tag `master` y tag `5.7.0`):
+//! el protocolo upstream NO define un comando simple de "colocar/cavar un
+//! nodo" cliente→servidor. En `master` las acciones del jugador sobre nodos
+//! viajan en `TOSERVER_INTERACT` (`0x39`, enum `InteractAction`), acopladas
+//! al estado del jugador (un `PointedThing` serializado, posición/velocidad,
+//! item en mano, fov y rango de dibujo) y resueltas por los Lua del `builtin`
+//! del servidor; en 5.7.0 existieron comandos directos
+//! (`TOSERVER_ADDNODE`/`TOSERVER_REMOVENODE`/`TOSERVER_ADDNODE_FROM_INVENTORY`)
+//! pero están marcados "Obsolete" y desaparecieron por completo de `master`.
+//! Por eso la fase 4 define un subset propio Rust↔Rust en un rango de
+//! extensión con el bit alto a 1 ([`EXTENSION_BASE`]), garantizado libre de
+//! colisiones con upstream (cuyo id máximo es `0x65`). El primer comando de
+//! extensión es [`TOSERVER_EDIT_NODE`]; la difusión del cambio reutiliza los
+//! mensajes de fase 2 [`TOCLIENT_ADDNODE`] (`0x21`) y [`TOCLIENT_REMOVENODE`]
+//! (`0x22`), sin duplicarlos.
 
 /// `TOSERVER_INIT` — primer paquete que envía el cliente tras conectar
 /// (cliente → servidor).
@@ -142,6 +163,59 @@ pub const TOCLIENT_ADDNODE: u16 = 0x21;
 /// Payload: [`crate::ToClientRemoveNode`].
 pub const TOCLIENT_REMOVENODE: u16 = 0x22;
 
+// ---------------------------------------------------------------------------
+// Fase 4: edición de nodos — subset propio Rust↔Rust (rango de extensión)
+// ---------------------------------------------------------------------------
+//
+// El upstream NO define un comando simple de colocación/cavado de nodos
+// (verificado el 2026-12-17 en `src/network/networkprotocol.h`, tag `master`
+// y tag `5.7.0`): las acciones de jugador viajan en `TOSERVER_INTERACT`
+// (`0x39`), acopladas al estado del jugador (`PointedThing`, posición, item,
+// fov, rango) y resueltas por los Lua del `builtin` del servidor; los
+// antiguos comandos directos `TOSERVER_ADDNODE`/`TOSERVER_REMOVENODE` (`0x21`/
+// `0x22` en 5.7.0) están marcados "Obsolete" y no existen en `master`. La
+// difusión de cambios sí existe y se reutiliza: [`TOCLIENT_ADDNODE`] (`0x21`)
+// y [`TOCLIENT_REMOVENODE`] (`0x22`), fase 2.
+
+/// Base del espacio de ids de comandos de extensión propios (Rust↔Rust).
+///
+/// Los ids `0x8000..=0xFFFF` (bit alto a 1) quedan reservados para comandos
+/// propios de esta reimplementación. **Ningún id upstream los usa**: en
+/// `src/network/networkprotocol.h` (tag `master` y tag `5.7.0`, consultados
+/// el 2026-12-17) los enums `ToServerCommand`/`ToClientCommand` crecen de
+/// forma secuencial y su máximo es `TOSERVER_NUM_MSG_TYPES = 0x54` /
+/// `TOCLIENT_NUM_MSG_TYPES = 0x65` (`0x64` en 5.7.0), muy por debajo de
+/// `0x8000`; además upstream añade comandos nuevos de forma consecutiva
+/// desde esos centinelas, así que el rango alto se mantiene estable en el
+/// tiempo (sin colisión posible con las versiones futuras de Luanti).
+///
+/// El bit alto además auto-documenta el cable: un id con
+/// `cmd & 0x8000 != 0` es una extensión propia, no un comando del protocolo
+/// Luanti, lo que facilita depurar logs y tráfico desconocido.
+pub const EXTENSION_BASE: u16 = 0x8000;
+
+/// `TOSERVER_EDIT_NODE` — petición de edición de un único nodo
+/// (cliente → servidor). Subset propio de la fase 4.
+///
+/// Id de extensión: [`EXTENSION_BASE`] + 1. **No existe en el Luanti
+/// upstream** (verificación completa en el módulo: no hay comando simple de
+/// colocación/cavado; `TOSERVER_INTERACT` va acoplado al estado del
+/// jugador). Payload: [`crate::ToServerEditNode`].
+///
+/// Semántica: "poner el contenido `content` en la posición absoluta `pos`".
+/// El servidor (fase 4) resuelve el nombre contra su registro de contenidos,
+/// valida (contenido registrado, rango, permisos), aplica el cambio al `Map`
+/// y difunde el resultado reutilizando los mensajes de fase 2
+/// [`TOCLIENT_ADDNODE`] (`0x21`) o [`TOCLIENT_REMOVENODE`] (`0x22`).
+///
+/// **Denegaciones (decisión documentada)**: si el servidor deniega la
+/// edición NO envía ningún mensaje al cliente; la denegación se loguea en el
+/// servidor (`tracing`). Es el subset más simple y espeja el comportamiento
+/// upstream, donde una acción fallida es silenciosa para el cliente (el
+/// servidor simplemente no difunde el cambio) y tampoco existe ningún
+/// comando "edición denegada".
+pub const TOSERVER_EDIT_NODE: u16 = EXTENSION_BASE + 1;
+
 /// Devuelve un nombre legible de `cmd` para debugging y logs.
 ///
 /// Cubre los ids definidos en este módulo; un id desconocido devuelve
@@ -157,6 +231,7 @@ pub fn command_name(cmd: u16) -> &'static str {
         TOCLIENT_BLOCKDATA => "TOCLIENT_BLOCKDATA",
         TOCLIENT_ADDNODE => "TOCLIENT_ADDNODE",
         TOCLIENT_REMOVENODE => "TOCLIENT_REMOVENODE",
+        TOSERVER_EDIT_NODE => "TOSERVER_EDIT_NODE",
         _ => "UNKNOWN",
     }
 }
@@ -220,5 +295,59 @@ mod tests {
         assert_eq!(command_name(0x0000), "UNKNOWN");
         assert_eq!(command_name(0x000B), "UNKNOWN");
         assert_eq!(command_name(0xFFFF), "UNKNOWN");
+    }
+
+    #[test]
+    fn extension_range_ids_match_chosen_values() {
+        // Rango de extensión propio (bit alto a 1): 0x8000..=0xFFFF.
+        // Justificación completa en el doc de EXTENSION_BASE.
+        assert_eq!(EXTENSION_BASE, 0x8000);
+        assert_eq!(TOSERVER_EDIT_NODE, 0x8001);
+        // El bit alto está activo en ambos (marcan extensión propia).
+        assert_eq!(EXTENSION_BASE & 0x8000, 0x8000);
+        assert_eq!(TOSERVER_EDIT_NODE & 0x8000, 0x8000);
+    }
+
+    #[test]
+    fn extension_ids_do_not_collide_with_upstream() {
+        // Todos los ids definidos en los enums ToServerCommand y
+        // ToClientCommand de src/network/networkprotocol.h upstream (tag
+        // master y tag 5.7.0, consultados el 2026-12-17), incluyendo los
+        // obsoletos/legacy (no se reutilizan ni se pisan). El hueco 0x3E no
+        // está definido en ninguna versión y tampoco se usa.
+        const UPSTREAM_IDS: [u16; 75] = [
+            // ToClientCommand (master):
+            0x02, 0x03, 0x04, 0x05, 0x0A, 0x20, 0x21, 0x22, 0x27, 0x29, 0x2A, 0x2B, 0x2C, 0x2F,
+            0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x3A, 0x3C, 0x3D, 0x3F, 0x40, 0x41,
+            0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E, 0x4F,
+            0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D,
+            0x60, 0x61, 0x62, 0x63, 0x64, 0x65,
+            // ToServerCommand (master, no solapados arriba):
+            0x11, 0x17, 0x18, 0x19, 0x23, 0x24, 0x25, 0x39, 0x3B,
+            // Obsoletos/legacy (solo 5.7.0; ausentes de master), nunca
+            // reutilizados:
+            0x10, // TOSERVER_INIT_LEGACY / TOCLIENT_INIT_LEGACY
+            0x26, // TOSERVER_ADDNODE_FROM_INVENTORY / TOCLIENT_SECTORMETA
+            0x28, // TOSERVER_GROUND_ACTION / TOCLIENT_OBJECTDATA
+            0x30, // TOSERVER_SIGNTEXT / TOCLIENT_CHAT_MESSAGE_OLD
+        ];
+        for id in UPSTREAM_IDS {
+            assert_ne!(
+                TOSERVER_EDIT_NODE, id,
+                "colisión con un id upstream: {id:#06x}"
+            );
+            assert!(
+                id < EXTENSION_BASE,
+                "id upstream por encima del rango de extensión: {id:#06x}"
+            );
+        }
+    }
+
+    #[test]
+    fn command_name_covers_edit_node() {
+        assert_eq!(command_name(TOSERVER_EDIT_NODE), "TOSERVER_EDIT_NODE");
+        // Un id de extensión todavía no definido sigue siendo UNKNOWN.
+        assert_eq!(command_name(EXTENSION_BASE), "UNKNOWN");
+        assert_eq!(command_name(0x8002), "UNKNOWN");
     }
 }
