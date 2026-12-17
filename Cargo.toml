@@ -1,0 +1,30 @@
+# Workspace del motor Luanti en Rust.
+# Ver NOTES.md (bitácora de la migración) y AGENTS.md (contrato de trabajo).
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-2.1-or-later"
+repository = "https://github.com/manuelburguitox-design/luanti"
+
+# Dependencias fijadas aquí para que todos los crates compartan versión.
+[workspace.dependencies]
+# internas
+lcore = { path = "crates/lcore", version = "0.1.0" }
+# externas
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+bincode = "1.3"
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "io-util",
+    "sync",
+    "time",
+] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
