@@ -183,6 +183,13 @@ la capa MTP/UDP; NO define ids de comando. Los ids viven en
   10 Hz) e iluminación solar paralela (`lighting.rs`, accessor
   `sunlight`); `shutdown` despierta a todos los waiters (`notify_one` +
   `notify_waiters`).
+- Fase 4: integración de mods — hilo dedicado ("lserver-mods") que posee el
+  `ModRegistry` (`ModInstance` no es `Send`); `ServerHost`
+  (`ModHostAccess`) con segunda barrera de capacidades; difusión de
+  `TOCLIENT_ADDNODE`/`REMOVENODE` (`tokio::sync::broadcast` + bomba de
+  salida después del streaming); manejo de `TOSERVER_EDIT_NODE` (validar →
+  aplicar → difundir; denegaciones silenciosas + log); `mods_dir` en la
+  config; hot reload con `ModWatcher`; mod de ejemplo en `mods/example/`.
 
 ## 6. Reporte final
 

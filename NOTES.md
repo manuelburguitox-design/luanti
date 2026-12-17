@@ -633,6 +633,56 @@ puerta a WASM):
 - Filtro de calidad: 51 tests (32 unitarios + 17 integración + 2 doctests),
   clippy 0 warnings, fmt OK, `cargo doc -D missing_docs` limpio.
 
+### `lserver` + `mods/example` — fase 4, ola 2 (2026-12-17)
+
+Integración del servidor del runtime de mods. **Verificación oficial:
+GitHub Actions en la rama `wip/fase4-ola2` (run 50123610555, success)** —
+sin compilar en el teléfono del propietario (pedido suyo): el teléfono
+solo edita código y hace git; la nube compila y testea. El commit de
+master reproduce el árbol idéntico al verificado (hashes de árbol
+iguales).
+
+- **Hilo dedicado de mods**: un `std::thread` ("lserver-mods") posee el
+  `ModRegistry` (`ModInstance` no es `Send` — el `Rc` de `luau::Lua`); el
+  resto del servidor le manda `ModTask` (Timer/Shutdown) por
+  `std::sync::mpsc` (los datos son `Send`, las instancias nunca cruzan el
+  canal). La carga ocurre en `run()`; el arranque nunca falla por mods
+  (dir ausente/mod roto → loguea y sigue sin ese mod).
+- **`ServerHost`** (`ModHostAccess`): segunda barrera de capacidades
+  (capacidades declaradas por mod; mod ausente → denegar, default seguro).
+  `SetNode` → resuelve el nombre contra el registro → aplica al `Map` →
+  difunde `TOCLIENT_ADDNODE`; `ScheduleTimer` → `NodeTimers`; `Chat`/`Log`
+  → tracing (el chat por cable se difiere a fase 5 — `lnet` no tiene
+  mensaje de chat). Consultas: `GetNode` (nombre del `Map`/registro) y
+  `GetTime` (reloj de mundo).
+- **Difusión**: `tokio::sync::broadcast` de frames ya codificados
+  (capacidad 128); cada conexión se suscribe ANTES del streaming y una
+  bomba de salida los escribe DESPUÉS → orden garantizado (bloques
+  primero, ADDNODE después). El streaming inicial no cambia de camino.
+- **Node timers → mods**: `world_tick_loop` envía `ModTask::Timer` por
+  posición expirada; el hilo despacha `ModEvent::Timer` (`on_timer(x,y,z)`)
+  y drena comandos.
+- **Hot reload**: `ModWatcher` (notify/inotify con fallback polling) →
+  `ModRegistry::reload` (Shutdown a la instancia vieja, creación de la
+  nueva, luego evento `Reload` a la nueva — convención documentada); un
+  reload fallido conserva la instancia anterior.
+- **Edición de clientes**: `TOSERVER_EDIT_NODE` → valida contenido →
+  aplica → difunde a TODOS los clientes (incluido el editor); denegaciones
+  silenciosas al cliente y logueadas (decisión de `lnet`).
+- **Mod de ejemplo** `mods/example/`: manifiesto con capacidades
+  `["node_edit","timers","server_log"]`; `init.luau` programa un timer de
+  2 s en (8,60,8) (siempre aire en el modelo de `lworldgen`) y coloca
+  `"stone"` al dispararse — marcador observable para el test full-stack.
+- **Huecos de API y hallazgos (para fase 5)**: `lmods::Error` no tiene
+  variante `CommandDenied` (el host loguea y devuelve `Ok` — política: un
+  mod no tumba a otros); quirk de luau-rs 0.739: concatenar `..` con
+  enteros falla en runtime (`tostring` funciona — el mod de ejemplo lo
+  usa); `ServerConfig` pierde `Copy` (por `PathBuf`).
+- Calidad: 81 tests en verde (66 unitarios + 5 full-stack + 9 existentes +
+  1 doctest), fmt/clippy 0 warnings. El test full-stack: `lclient`
+  conecta, recibe los bloques del spawn, espera el ADDNODE del timer del
+  mod y asiért la piedra en su mundo local.
+
 ## Plan de migración (fases)
 
 - [x] Fase 0: backups, vaciado del repo viejo y fork.
