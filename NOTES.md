@@ -1,0 +1,86 @@
+# NOTES — Bitácora de la migración
+
+Registro de decisiones de la migración de Luanti a Rust. Cada fase añade aquí
+su *porqué*, para que quien continúe (personas o agentes) entienda el contexto.
+
+---
+
+## 2026-12-17 — Fase 0: vaciar `luanti-bgfx` y forkear `luanti`
+
+**Petición del propietario:** (1) vaciar el repo `luanti-bgfx`, (2) forkear
+`luanti-org/luanti`, (3) eliminar de raíz el motor viejo y reemplazarlo por uno
+nuevo en Rust, (4) compilar y probar usando GitHub (CI), (5) dejar commits y
+notas que expliquen cada decisión.
+
+**Acciones:**
+
+- `luanti-bgfx` fue vaciado con un commit huérfano (sin historia común).
+  Backup completo: mirror local en el dispositivo del propietario
+  (`~/backups/luanti-bgfx-mirror-20261217.git`). La historia remota anterior
+  ya no es pública.
+- Se creó el fork `manuelburguitox-design/luanti` desde `luanti-org/luanti`
+  (rama por defecto `master`). El historial del proyecto original se conserva.
+
+## 2026-12-17 — Fase 1: eliminación del motor C++ legado
+
+**Por qué:** el objetivo es reconstruir el motor en Rust. Conservar el código
+C++ en el mismo árbol confundiría el build y el repositorio. El código original
+no se pierde: vive upstream (`luanti-org/luanti`) y en el historial git de este
+fork.
+
+**Qué se eliminó** (2378 archivos):
+
+| Grupo | Directorios/archivos | Motivo |
+|---|---|---|
+| Motor C++ | `src/` (7.6 MB) | Cliente, servidor, red, mapa, script Lua, GUI Irrlicht |
+| Librerías | `lib/`, `irr/` | Libs empaquetadas e IrrlichtMT (renderizador viejo) |
+| API Lua interna | `builtin/` (1.5 MB) | Se reimplementará en Rust en fases posteriores |
+| Contenido de ejemplo | `client/`, `clientmods/`, `games/`, `worlds/`, `mods/`, `textures/`, `fonts/` | Assets y juegos de muestra del cliente viejo |
+| Traducciones | `po/` (17 MB) | Cadenas del motor viejo |
+| Build C++ | `cmake/`, `CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json`, `shell.nix`, `Dockerfile`, `.dockerignore` | Sistema de build obsoleto |
+| CI viejo | `.github/`, `.gitlab-ci.yml` | Workflows de C++/Lua; se reemplaza por CI de Rust |
+| Tooling C++/Lua | `.clang-tidy`, `.luacheckrc`, `.editorconfig`, `.envrc`, `.mailmap`, `.vscode/`, `.gitattributes` | Herramientas del proyecto viejo |
+| Empaquetado | `misc/`, `util/`, `android/`, `fastlane/`, `CNAME`, `minetest.conf.example` | Instaladores, íconos y scripts del cliente viejo |
+
+**Qué se conservó:**
+
+- `LICENSE.txt`, `COPYING.LESSER`: licencias obligatorias (LGPL-2.1-or-later).
+- `SECURITY.md`: sigue aplicando al proyecto.
+- `doc/`: documentación original. En particular `doc/protocol.txt` (protocolo
+  de red) y los docs de la API Lua sirven como **fuente de verdad** para la
+  reescritura.
+- `README.md`: reescrito para la migración.
+
+## 2026-12-17 — Fase 1: fundación en Rust
+
+**Decisiones y por qué:**
+
+- **Workspace Cargo (`crates/*`) en vez de un crate único:** separa
+  subsistemas (como el motor original: map, network, server, client), permite
+  trabajo en paralelo y compilación/test independientes.
+- **Dependencias mínimas:** `thiserror` (errores), `serde`+`bincode`
+  (serialización), `tokio` (red async), `tracing` (logs). Ahorran boilerplate
+  sin atar el proyecto a frameworks pesados.
+- **CI con GitHub Actions** (fmt, clippy `-D warnings`, build, test): el
+  entorno de desarrollo (Android/Termux, ~600 MB de RAM) no permite compilar
+  localmente el motor completo; el CI es el verificador oficial de cada push.
+- **Crates:**
+  - `lcore`: tipos fundamentales (V3S/V3F, NodeId, errores). Base de todo.
+  - `lmap`: mapa de voxels (MapBlock 16³ esparso, registro de contenidos).
+  - `lnet`: protocolo de red (framing u16+bincode, mensajes de
+    `doc/protocol.txt`).
+  - `lserver`: servidor dedicado (TCP, tokio) con test de integración.
+- **`AGENTS.md`:** contrato de trabajo para los agentes en paralelo
+  (ownership por crate, filtros de calidad: tests, clippy sin warnings, sin
+  stubs, sin `unwrap` en libs).
+
+## Plan de migración (fases)
+
+- [x] Fase 0: backups, vaciado del repo viejo y fork.
+- [x] Fase 1: eliminar motor C++; fundación Rust (workspace, CI, `lcore`,
+      `lmap`, `lnet`, `lserver` con tests y CI en verde).
+- [ ] Fase 2: protocolo completo (handshake INIT2, transferencia de MapBlocks
+      con el formato de `doc/protocol.txt`), serialización compatible.
+- [ ] Fase 3: generación de mundo (noise), iluminación, node timers.
+- [ ] Fase 4: cliente (renderizador) y scripting/Lua.
+- [ ] Fase 5: persistencia (formato de mapa/metas), multijugador, pulido.
