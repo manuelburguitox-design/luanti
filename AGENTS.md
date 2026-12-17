@@ -3,9 +3,9 @@
 Instrucciones para los agentes que implementan crates del motor. Leer entero
 antes de escribir código y cumplirlo estrictamente.
 
-> Nota: el contrato de la sección 5 se corrigió tras la fase 1 conforme a lo
-> verificado en el código upstream (fuente de verdad, §4). Los cambios están
-> documentados en `NOTES.md`.
+> Nota: el contrato de la sección 5 refleja el estado tras la fase 1
+> (corregido conforme a la fuente upstream, §4) más la API de la fase 2.
+> Los cambios están documentados en `NOTES.md`.
 
 ## 1. Ownership (ESTRICTO)
 
@@ -23,8 +23,9 @@ antes de escribir código y cumplirlo estrictamente.
 
 - Rust estable, edition 2021.
 - Dependencias del workspace: `thiserror`, `serde`, `bincode`, `tokio`,
-  `tracing`, `tracing-subscriber`.
-- `lcore`, `lmap`, `lnet` son librerías; `lserver` es librería + binario.
+  `tracing`, `tracing-subscriber`, `noise`.
+- `lcore`, `lmap`, `lnet`, `lworldgen` son librerías; `lserver` es
+  librería + binario.
 
 ## 3. Filtro de calidad (obligatorio antes de dar tu crate por terminado)
 
@@ -86,6 +87,23 @@ la capa MTP/UDP; NO define ids de comando. Los ids viven en
 - Error propio del crate (`lmap::Error`, thiserror) con `#[from]
   lcore::Error`. La semántica de param1/param2 (CPT_*, facedir, etc.) está
   en `src/nodedef.h`: documentada como pendiente para fases posteriores.
+- Fase 2: `MapBlock::serialize_bulk`/`deserialize_bulk` (módulo
+  `serialization.rs`; formato big-endian verificado contra `mapnode.cpp` y
+  `util/serialize.h` upstream; el cable de Luanti equivale a
+  `serialize_bulk(2, 1)` = 16 KiB/bloque) y `Map::sorted_positions()`.
+
+### `lworldgen` (deps: lcore, lmap, noise) — implementado en fase 2
+
+- `WorldGenSettings { seed, sea_level }` + constantes públicas del modelo
+  (alturas 24..=56, mar 30, bedrock `wy <= 3`, tierra 4 nodos) con
+  invariantes verificadas en tiempo de compilación.
+- `TerrainGenerator::new(&settings)`, `generate_block(&self, pos: V3S) ->
+  MapBlock` (determinista por semilla; alturas en i64) y `surface_height
+  (&self, x: i32, z: i32) -> i16`.
+- Ids de contenido `ID_AIR..ID_BEDROCK` (10..=15, sin colisión con los de
+  prueba de lmap) y `register_contents(&mut ContentDefinitions)`.
+- `mix_seed` (avalancha splitmix64): corrige el seeding `seed + octave`
+  del `Fbm` de `noise` (semillas cercanas generaban mundos casi idénticos).
 
 ### `lnet` (dep: lcore) — implementado en fase 1
 
@@ -102,6 +120,11 @@ la capa MTP/UDP; NO define ids de comando. Los ids viven en
 - Mensajes: `ToServerInit`, `ToClientHello`, `ToClientAccessDenied` +
   constantes `SERVER_ACCESSDENIED_*` (0..13). Todos derivan
   `Serialize`/`Deserialize`.
+- Fase 2 (transferencia de bloques): `TOCLIENT_BLOCKDATA` (0x20),
+  `TOCLIENT_ADDNODE` (0x21) y `TOCLIENT_REMOVENODE` (0x22) —nombres
+  upstream exactos, sin guion bajo— con sus structs `ToClientBlockData {
+  pos, data }` (data = bulk de `lmap`), `ToClientAddNode` y
+  `ToClientRemoveNode`.
 
 ### `lserver` (deps: lcore, lmap, lnet) — implementado en fase 1
 
@@ -121,6 +144,12 @@ la capa MTP/UDP; NO define ids de comando. Los ids viven en
 - Test de integración en `tests/`: levantar el server en puerto efímero,
   conectar por TCP, mandar `TOSERVER_INIT` y asertar respuesta
   `TOCLIENT_HELLO`.
+- Fase 2: compuerta de versión en `TOSERVER_INIT` (rechazo con
+  `TOCLIENT_ACCESS_DENIED` `WRONG_VERSION`), `ServerConfig` con
+  `proto_min/proto_max/serialization_ver/gen_radius/seed` + builders
+  encadenables, streaming del área de spawn (`streaming.rs`: orden
+  determinista, mundo compartido `Arc<Inner>`, `gen_radius = 0` desactiva
+  el streaming), `contents()` (Arc del registro) y `map()` (MutexGuard).
 
 ## 6. Reporte final
 

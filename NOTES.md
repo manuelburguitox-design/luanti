@@ -245,12 +245,63 @@ Serialización bulk de MapBlocks (paso hacia la compatibilidad de cable):
 - `Map::sorted_positions`: orden determinista para `lserver`.
 - Filtro de calidad: 34 tests + 2 doctests, clippy 0 warnings, fmt OK.
 
+### Crate `lserver` — fase 2 (2026-12-17)
+
+Compuerta de versión + `ACCESS_DENIED` real + streaming del área de spawn:
+
+- **Compuerta de versión** (`check_version`): rechazo con
+  `TOCLIENT_ACCESS_DENIED` (`WRONG_VERSION`) si la `serialization_ver` del
+  cliente es más nueva que la del servidor o si la intersección de
+  protocolos `[max(cmin,smin), min(cmax,smax)]` es vacía; si no, aceptación
+  con `proto_version = min(cmax, smax)` (cima de la intersección). Rangos
+  invertidos y payloads basura no paniquean (testeado).
+- **Mundo compartido** (`Arc<Inner>`): el `Map` vive detrás de un `Mutex`
+  (veneno recuperado, no propagado) y la generación de terreno ocurre
+  fuera del lock estructural. `Server::map()` devuelve `MutexGuard`
+  (cambio de firma: el mundo es mutable y compartido) y `contents()` un
+  `Arc` del registro de contenidos de mundo.
+- **Streaming determinista** (`streaming.rs`): columnas lexicográficas
+  `(bx, bz)`, `by` ascendente desde 0 hasta el bloque que contiene
+  `surface_height`; `ensure_block` idempotente (bloques reutilizados entre
+  conexiones, doble comprobación bajo lock). Bulk `serialize_bulk(2, 1)`
+  = 16 KiB/bloque, dentro del tope `u16` del framing.
+- **Bug real detectado en pruebas**: con `gen_radius = 0` la lectura
+  literal de `|bx|,|bz| <= 0` incluía la columna (0,0) y bloqueaba al
+  escribir el primer frame de 16 KiB; ahora 0 significa "sin streaming"
+  (testeado). El radio también se limita a `i16::MAX` (las coords de
+  bloque son `i16`).
+- Filtro de calidad: 31 tests unitarios + 7 integración + 1 doctest,
+  clippy 0 warnings, fmt OK.
+
+## 2026-12-17 — Integración de la fase 2
+
+- Workspace verificado end-to-end por el integrador: `cargo fmt --all
+  --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo build --workspace` y `cargo test --workspace` → **124 tests en
+  verde** (118 unitarios/integración + 6 doctests): lcore 9, lmap 34+2,
+  lnet 22+1, lserver 31+7+1, lworldgen 15.
+- **Handshake end-to-end probado**: el test de integración
+  `handshake_streams_spawn_blocks` conecta por TCP, manda `TOSERVER_INIT`,
+  recibe `TOCLIENT_HELLO` y después `TOCLIENT_BLOCKDATA` con bloques de
+  terreno generado; el bulk se decodifica con `deserialize_bulk(2, 1)`, se
+  asiért la capa de bedrock y que todos los contenidos están registrados.
+  El motor genera mundo y lo transmite por red.
+- `AGENTS.md` §5 actualizado con la API de la fase 2 (mensajes de bloques
+  de `lnet` con los nombres upstream `TOCLIENT_ADDNODE`/`TOCLIENT_REMOVENODE`,
+  bulk de `lmap`, crate `lworldgen`, compuerta/streaming de `lserver`).
+- `Cargo.lock` estabilizado y commiteado (cadena `noise` + `lworldgen` +
+  `lserver`→`lworldgen`).
+- Desviaciones de contrato de la fase 2 (documentadas en las secciones de
+  cada crate): `serialize_bulk -> Result`, `Server::map() -> MutexGuard`,
+  `contents() -> Arc`, y `lworldgen` usa `Fbm<Perlin>` (noise 0.9 no tiene
+  `NoiseConfig`/`TypedNoise2D`).
+
 ## Plan de migración (fases)
 
 - [x] Fase 0: backups, vaciado del repo viejo y fork.
 - [x] Fase 1: eliminar motor C++; fundación Rust (workspace, CI, `lcore`,
       `lmap`, `lnet`, `lserver` con tests y CI en verde).
-- [ ] Fase 2: protocolo completo (compuerta de versión, `ACCESS_DENIED`,
+- [x] Fase 2: protocolo completo (compuerta de versión, `ACCESS_DENIED`,
       transferencia de MapBlocks, serialización bulk) + generación de mundo
       (`lworldgen`). Handshake `INIT2`/auth diferido a fase 3.
 - [ ] Fase 3: generación de mundo (noise), iluminación, node timers.

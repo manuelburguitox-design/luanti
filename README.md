@@ -15,8 +15,9 @@ reescribir su motor en Rust.
 |---|---|
 | [`crates/lcore`](crates/lcore) | Tipos fundamentales: coordenadas (V3S/V3F), NodeId, errores |
 | `crates/lmap` | Mapa de voxels: MapBlocks esparcidos (16³), registro de contenidos |
-| `crates/lnet` | Protocolo de red: framing y mensajes (ver `doc/protocol.txt`) |
-| `crates/lserver` | Servidor dedicado: TCP + async (tokio) |
+| `crates/lnet` | Protocolo de red: framing y mensajes (ids verificados contra upstream) |
+| `crates/lworldgen` | Generación de mundo: terreno determinista por semilla (noise fBm) |
+| `crates/lserver` | Servidor dedicado: TCP + async (tokio), compuerta de versión y streaming de bloques |
 
 `doc/` conserva la documentación original de Luanti como referencia de diseño
 para la reescritura (en especial `doc/protocol.txt`).
