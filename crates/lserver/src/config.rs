@@ -1,4 +1,10 @@
 //! Configuración del servidor dedicado.
+//!
+//! [`ServerConfig`] reúne los parámetros ajustables del servidor: la
+//! dirección de bind de red, el rango de protocolo de red y la versión del
+//! formato de serialización que el servidor soporta (compuerta de versión
+//! del handshake `TOSERVER_INIT`, fase 2), la semilla del mundo y el radio
+//! de streaming del área de spawn.
 
 use std::net::SocketAddr;
 
@@ -8,38 +14,147 @@ use std::net::SocketAddr;
 /// `doc/protocol.txt` upstream, que se conecta a `port = 30000`).
 pub const DEFAULT_PORT: u16 = 30000;
 
+/// Versión mínima de protocolo de red soportada por defecto (inclusive).
+///
+/// El cliente de los tests de fase 1 anuncia `min_proto_version = 1`, así
+/// que el rango por defecto debe cubrirlo.
+pub const DEFAULT_PROTO_MIN: u16 = 1;
+
+/// Versión máxima de protocolo de red soportada por defecto (inclusive).
+///
+/// El rango por defecto `1..=8` debe aceptar al cliente de los tests de
+/// fase 1, que anuncia `max_proto_version = 7`.
+pub const DEFAULT_PROTO_MAX: u16 = 8;
+
+/// Versión del formato de serialización que el servidor despliega por
+/// defecto (la anuncia en `TOCLIENT_HELLO.serialization_ver`).
+pub const DEFAULT_SERIALIZATION_VER: u8 = 1;
+
+/// Radio de streaming del área de spawn por defecto, en bloques.
+///
+/// Con radio `r` el servidor envía los bloques de las columnas
+/// `(bx, bz)` con `|bx|, |bz| <= r` tras el handshake. `0` desactiva el
+/// streaming.
+pub const DEFAULT_GEN_RADIUS: u16 = 2;
+
+/// Semilla del mundo por defecto para la generación de terreno
+/// (`lworldgen`).
+pub const DEFAULT_SEED: u64 = 0;
+
 /// Configuración del servidor dedicado.
 ///
-/// Por defecto escucha en `127.0.0.1:30000` (puerto de Luanti, sólo local).
-/// Usa [`ServerConfig::with_port`] para elegir puerto (p. ej. `0` para uno
-/// efímero en tests).
+/// Por defecto escucha en `127.0.0.1:30000` (puerto de Luanti, sólo local)
+/// con protocolo de red `1..=8`, versión de serialización 1, streaming del
+/// área de spawn activado (radio 2 bloques) y semilla 0. Usa
+/// [`ServerConfig::with_port`] para elegir puerto (p. ej. `0` para uno
+/// efímero en tests) y los constructores `with_*` para ajustar el resto;
+/// todos son encadenables.
+///
+/// # Compuerta de versión (fase 2)
+///
+/// Al recibir `TOSERVER_INIT` (subset documentado aquí; el handshake
+/// `INIT2` completo con auth se difiere a la fase 3 según `NOTES.md`) el
+/// servidor aplica, en orden:
+///
+/// 1. Si `client.serialization_ver > serialization_ver`, rechaza con
+///    `TOCLIENT_ACCESS_DENIED` código `SERVER_ACCESSDENIED_WRONG_VERSION`
+///    y cierra la conexión (el servidor no puede leer un formato de
+///    serialización más nuevo que el que despliega).
+/// 2. Si la intersección de rangos
+///    `[max(client.min_proto_version, proto_min),
+///    min(client.max_proto_version, proto_max)]`
+///    está vacía (límite inferior > límite superior), el mismo rechazo.
+///    Un rango de cliente invertido (`min > max`) cae aquí sin pánico.
+/// 3. Si no, responde `TOCLIENT_HELLO` con
+///    `proto_version = min(client.max_proto_version, proto_max)` (la cima
+///    de la intersección) y, antes de cualquier generación, continúa con
+///    el streaming del área de spawn si [`ServerConfig::gen_radius`] > 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerConfig {
     /// Dirección IP y puerto a los que se bindea el listener TCP.
     pub bind_addr: SocketAddr,
+    /// Versión mínima de protocolo de red soportada (inclusive).
+    pub proto_min: u16,
+    /// Versión máxima de protocolo de red soportada (inclusive).
+    pub proto_max: u16,
+    /// Versión del formato de serialización que el servidor despliega
+    /// (u8). Un cliente que anuncie una versión mayor es rechazado con
+    /// `SERVER_ACCESSDENIED_WRONG_VERSION`.
+    pub serialization_ver: u8,
+    /// Radio de streaming del área de spawn, en bloques: tras el handshake
+    /// se envían los bloques de las columnas `(bx, bz)` con
+    /// `|bx|, |bz| <= gen_radius`. `0` desactiva el streaming.
+    ///
+    /// Nota: el radio efectivo se limita a `i16::MAX` (las coordenadas de
+    /// bloque son `i16` en [`lcore::V3S`]); los radios grandes consumen
+    /// mucha memoria y tiempo de generación.
+    pub gen_radius: u16,
+    /// Semilla del mundo para la generación de terreno (`lworldgen`).
+    pub seed: u64,
 }
 
 impl Default for ServerConfig {
-    /// Configuración por defecto: `127.0.0.1:30000`.
+    /// Configuración por defecto: `127.0.0.1:30000`, protocolo `1..=8`,
+    /// serialización 1, radio de streaming 2 y semilla 0.
     fn default() -> Self {
         Self {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)),
+            proto_min: DEFAULT_PROTO_MIN,
+            proto_max: DEFAULT_PROTO_MAX,
+            serialization_ver: DEFAULT_SERIALIZATION_VER,
+            gen_radius: DEFAULT_GEN_RADIUS,
+            seed: DEFAULT_SEED,
         }
     }
 }
 
 impl ServerConfig {
-    /// Crea una configuración que bindea en `bind_addr`.
+    /// Crea una configuración que bindea en `bind_addr`, dejando el resto
+    /// de los campos con sus valores por defecto (protocolo `1..=8`,
+    /// serialización 1, streaming radio 2, semilla 0).
     pub fn new(bind_addr: SocketAddr) -> Self {
-        Self { bind_addr }
+        Self {
+            bind_addr,
+            ..Self::default()
+        }
     }
 
     /// Configuración en `127.0.0.1` con el puerto indicado.
     ///
-    /// Útil para tests: con `port = 0` el sistema operativo asigna un puerto
-    /// efímero y [`crate::Server::bind`] devuelve la dirección real.
+    /// Útil para tests: con `port = 0` el sistema operativo asigna un
+    /// puerto efímero y [`crate::Server::bind`] devuelve la dirección
+    /// real.
     pub fn with_port(port: u16) -> Self {
         Self::new(SocketAddr::from(([127, 0, 0, 1], port)))
+    }
+
+    /// Fija el rango de protocolo de red soportado `[min, max]`
+    /// (ambos inclusive) y devuelve la configuración para encadenar.
+    pub fn with_proto_range(mut self, min: u16, max: u16) -> Self {
+        self.proto_min = min;
+        self.proto_max = max;
+        self
+    }
+
+    /// Fija la versión del formato de serialización que el servidor
+    /// despliega y devuelve la configuración para encadenar.
+    pub fn with_serialization_ver(mut self, version: u8) -> Self {
+        self.serialization_ver = version;
+        self
+    }
+
+    /// Fija el radio de streaming del área de spawn, en bloques; `0`
+    /// desactiva el streaming. Devuelve la configuración para encadenar.
+    pub fn with_gen_radius(mut self, radius: u16) -> Self {
+        self.gen_radius = radius;
+        self
+    }
+
+    /// Fija la semilla del mundo y devuelve la configuración para
+    /// encadenar.
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
     }
 }
 
@@ -55,6 +170,19 @@ mod tests {
     }
 
     #[test]
+    fn default_protocol_range_accepts_phase1_client() {
+        // El cliente de los tests de fase 1 anuncia min=1, max=7: el rango
+        // por defecto debe cubrirlo (contrato de la fase 2).
+        let config = ServerConfig::default();
+        assert_eq!(config.proto_min, DEFAULT_PROTO_MIN);
+        assert_eq!(config.proto_max, DEFAULT_PROTO_MAX);
+        assert!(config.proto_min <= 1 && config.proto_max >= 7);
+        assert_eq!(config.serialization_ver, DEFAULT_SERIALIZATION_VER);
+        assert_eq!(config.gen_radius, DEFAULT_GEN_RADIUS);
+        assert_eq!(config.seed, DEFAULT_SEED);
+    }
+
+    #[test]
     fn with_port_keeps_localhost() {
         let config = ServerConfig::with_port(1234);
         assert_eq!(config.bind_addr.port(), 1234);
@@ -64,5 +192,37 @@ mod tests {
     #[test]
     fn with_port_zero_is_ephemeral() {
         assert_eq!(ServerConfig::with_port(0).bind_addr.port(), 0);
+    }
+
+    #[test]
+    fn new_applies_defaults() {
+        let addr = ServerConfig::with_port(0).bind_addr;
+        let config = ServerConfig::new(addr);
+        let defaults = ServerConfig::default();
+        assert_eq!(config.proto_min, defaults.proto_min);
+        assert_eq!(config.proto_max, defaults.proto_max);
+        assert_eq!(config.serialization_ver, defaults.serialization_ver);
+        assert_eq!(config.gen_radius, defaults.gen_radius);
+        assert_eq!(config.seed, defaults.seed);
+    }
+
+    #[test]
+    fn builders_are_chainable() {
+        let config = ServerConfig::with_port(0)
+            .with_proto_range(3, 9)
+            .with_serialization_ver(2)
+            .with_gen_radius(4)
+            .with_seed(42);
+        assert_eq!(config.proto_min, 3);
+        assert_eq!(config.proto_max, 9);
+        assert_eq!(config.serialization_ver, 2);
+        assert_eq!(config.gen_radius, 4);
+        assert_eq!(config.seed, 42);
+        assert_eq!(config.bind_addr.port(), 0);
+    }
+
+    #[test]
+    fn with_gen_radius_zero_disables_streaming() {
+        assert_eq!(ServerConfig::default().with_gen_radius(0).gen_radius, 0);
     }
 }

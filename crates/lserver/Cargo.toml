@@ -10,6 +10,8 @@ repository.workspace = true
 lcore = { path = "../lcore" }
 lmap = { path = "../lmap" }
 lnet = { path = "../lnet" }
+# Generación de mundo (crate hermano de la fase 2; ver NOTES.md).
+lworldgen = { path = "../lworldgen" }
 # La feature `signal` la agrega este crate (no la raíz) para el manejo de
 # Ctrl-C del binario; las demás vienen del workspace.
 tokio = { workspace = true, features = ["signal"] }
