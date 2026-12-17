@@ -590,6 +590,49 @@ no tiene display):
 - Filtro de calidad: 46 tests (39 unitarios + 5 integración con servidor
   mock autoproducido + 2 doctests), clippy 0 warnings, fmt OK.
 
+### Crate `lmods` — fase 4 (2026-12-17)
+
+Runtime de mods sandboxed (la API de mods "bestia" que pidió el
+propietario: Luau da órdenes, Rust las ejecuta; mods aislados; hot reload;
+puerta a WASM):
+
+- **Cola de comandos**: los scripts solo encolan órdenes. `host.command
+  (nombre, args)` encola `ModCommand`s (SetNode/Chat/Log/ScheduleTimer)
+  con su capacidad requerida; el servidor drena `drain_all_commands()` en
+  el tick y las ejecuta vía `ModHostAccess::execute_command` (revalida la
+  capacidad: defensa en profundidad). Consultas síncronas (`host.query`:
+  GetNode/GetTime) vía `ModHostAccess::query` con chequeo previo.
+- **Sandbox estructural real**: Luau NO tiene `load`/`loadstring`/`dofile`/
+  `require` en su base (a diferencia de Lua 5.x) ni `io`/`os.execute`
+  (verificado en `luau-vm-0.739.0/src/libs/base.rs`). `sandboxed_std_libs`
+  activa solo BASE, COROUTINE, TABLE, STRING, MATH, UTF8, BIT32, INTEGER
+  (neutraliza OS, DEBUG, BUFFER, VECTOR, CLASS). Tests asiértan:
+  `os, io, debug, load, loadstring, require, dofile` → nil; escrituras a
+  `_G`/`math`/`host` fallan (readonly).
+- **Presupuesto**: 10M de puntos de interrupción del VM por llamada de
+  nivel superior (safepoints: llamadas + saltos de back-edge; configurable
+  con `LuauConfig`). Bucle infinito → `Error::BudgetExhausted`; el mod NO
+  muere (el VM sobrevive; las órdenes encoladas viven en Rust).
+  `request_interrupt()` para interrupción externa. Límite de memoria del
+  VM: diferido a fase 5 (allocator con tope / WASM fuel).
+- **Puerta `ModRuntime`**: `LuauRuntime` hoy; el backend WASM (wasmtime +
+  fuel) de fase 5 se enchufa sin tocar registro ni servidor. `ModInstance`
+  no es `Send` (el `Rc` de `luau::Lua`): el registro se usa desde un
+  único hilo (el tick del servidor); un backend WASM sí podría ser `Send`.
+- **Hot reload**: `ModRegistry::reload` destruye y recrea el VM (el estado
+  del mundo vive en Rust); `ModWatcher` con notify 9 (inotify funciona en
+  Termux, testeado con eventos reales) + fallback de polling testeado, con
+  debounce por mod.
+- **Manifiestos**: TOML validado (nombres seguros, rutas de script sin
+  traversal/absolutas, sin duplicados); `Capability` con round-trip
+  (NodeRead, NodeEdit, Chat, Timers, ServerLog).
+- Hallazgo de implementación: los handlers Lua se despachan vía
+  `into_thread` + `resume`, no `Function::call` directo (una llamada
+  Rust→Lua crea una frontera C-call que el `Break` del presupuesto no
+  puede desfacer; descubierto en pruebas y documentado).
+- Filtro de calidad: 51 tests (32 unitarios + 17 integración + 2 doctests),
+  clippy 0 warnings, fmt OK, `cargo doc -D missing_docs` limpio.
+
 ## Plan de migración (fases)
 
 - [x] Fase 0: backups, vaciado del repo viejo y fork.

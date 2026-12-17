@@ -1,0 +1,21 @@
+[package]
+name = "lmods"
+description = "Runtime de mods sandboxed para el motor Luanti en Rust: API de mods con Luau, cola de comandos, capacidades, hot reload y puerta a WASM."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lcore = { path = "../lcore" }
+luau = { workspace = true }
+toml = { workspace = true }
+notify = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+# lcore se necesita en los tests de integración para construir `V3S`
+# (coordenadas que expone la API pública de ModCommand/ModQuery).
+lcore = { path = "../lcore" }
