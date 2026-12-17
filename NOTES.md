@@ -94,6 +94,29 @@ Mapa de voxels: MapBlock 16³, registro de contenidos, Map esparso.
 - Filtro de calidad: 19 tests unitarios + 1 doctest, clippy 0 warnings,
   fmt OK.
 
+### Crate `lnet` (2026-12-17)
+
+Protocolo de red: framing `u16` big-endian + payload bincode, mensajes
+tipados del handshake.
+
+- **El `doc/protocol.txt` local es un borrador de 2011**: solo describe la
+  capa MTP/UDP (`PROTOCOL_ID`, `peer_id`, paquetes confiables con `seqnum`)
+  y NO define ids de comando. Siguiendo `AGENTS.md` §4, ids y campos se
+  verificaron contra el upstream `src/network/networkprotocol.h` (tags
+  5.7.0 y master, que coinciden): `TOSERVER_INIT=0x02`,
+  `TOCLIENT_HELLO=0x02`, `TOCLIENT_ACCESS_DENIED=0x0A`, y los códigos
+  `SERVER_ACCESSDENIED_*` (0..12 + MAX=13).
+- **`TOCLIENT_HELLO` en vez de `TOCLIENT_INIT`**: upstream lo renombró desde
+  la versión de protocolo 25 (`TOCLIENT_INIT_LEGACY=0x10`, "Obsolete").
+  `lserver` debe responder HELLO; su test de integración lo exige.
+- **Sin keepalive**: la confiabilidad/retransmisión es de la capa MTP
+  (protocol.txt); el upstream no define comando KEEPALIVE en ninguna versión
+  verificada.
+- **`encode_frame` devuelve `Result`**: bincode puede fallar y devolver
+  `Vec<u8>` pelado obligaría a `unwrap`/pánico (prohibido, `AGENTS.md` §3.6).
+- Filtro de calidad: 14 tests unitarios + 1 doctest, clippy 0 warnings,
+  fmt OK.
+
 ## Plan de migración (fases)
 
 - [x] Fase 0: backups, vaciado del repo viejo y fork.
