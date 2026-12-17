@@ -1,0 +1,469 @@
+//! Tests de integración del cliente headless contra un **servidor mock
+//! autoproducido** (un `tokio::net::TcpListener` en `127.0.0.1:0` que habla el
+//! protocolo de `lnet`). NO se depende de `lserver` (`AGENTS.md` §1): el mock
+//! replica el handshake que `lserver` espera (INIT → HELLO + AUTH_ACCEPT →
+//! INIT2) y manda los mensajes del subset de las fases 2-4.
+//!
+//! Cobertura:
+//!
+//! * handshake completo + `TOCLIENT_BLOCKDATA` (×2, bloques hechos a mano con
+//!   `serialize_bulk(2, 1)`) + `TOCLIENT_ADDNODE` + `TOCLIENT_REMOVENODE`
+//!   aplicados al `Map` local del cliente.
+//! * `send_edit`: el mock recibe el frame `TOSERVER_EDIT_NODE` y asiért el
+//!   comando y el payload decodificado.
+//! * timeouts: servidor mudo tras el handshake → `read_message` devuelve
+//!   `Err(Error::Timeout)` sin colgarse.
+//! * handshake fallido: `TOCLIENT_ACCESS_DENIED` → `Error::AccessDenied`
+//!   limpio; `TOCLIENT_HELLO` fuera de rango → `Error::Protocol` y cierre.
+
+use std::time::{Duration, Instant};
+
+use lclient::framing::{read_frame, write_frame};
+use lclient::{
+    Client, ClientConfig, Error, ServerMessage, DEFAULT_PLAYER_NAME, PROTOCOL_VERSION_MAX,
+    PROTOCOL_VERSION_MIN, SERIALIZATION_VERSION,
+};
+use lcore::{NodeId, V3S};
+use lmap::{MapBlock, MapNode};
+use lnet::{
+    decode_frame, decode_message, encode_frame, ToClientAccessDenied, ToClientAddNode,
+    ToClientAuthAccept, ToClientBlockData, ToClientHello, ToClientRemoveNode, ToServerEditNode,
+    ToServerInit, ToServerInit2, SERVER_ACCESSDENIED_WRONG_VERSION, TOCLIENT_ACCESS_DENIED,
+    TOCLIENT_ADDNODE, TOCLIENT_AUTH_ACCEPT, TOCLIENT_BLOCKDATA, TOCLIENT_HELLO,
+    TOCLIENT_REMOVENODE, TOSERVER_EDIT_NODE, TOSERVER_INIT, TOSERVER_INIT2,
+};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+
+/// Handshake del lado del mock: lee el `TOSERVER_INIT` del cliente y asiért
+/// que announce el subset fase 4; responde `TOCLIENT_HELLO` +
+/// `TOCLIENT_AUTH_ACCEPT` fabricados; lee el `TOSERVER_INIT2` (ACK con
+/// `lang: None`, formato 5.7.0). Devuelve el `ToServerInit` recibido.
+async fn mock_handshake(
+    stream: &mut TcpStream,
+    proto_version: u16,
+    map_seed: u64,
+    expected_player: &str,
+) -> ToServerInit {
+    // Etapa 1: TOSERVER_INIT del cliente.
+    let frame = read_frame(stream).await.expect("mock: leer frame INIT");
+    let (cmd, payload) = decode_frame(&frame).expect("mock: separar frame INIT");
+    assert_eq!(
+        cmd, TOSERVER_INIT,
+        "el primer comando debe ser TOSERVER_INIT"
+    );
+    let init: ToServerInit = decode_message(&payload).expect("mock: decodificar INIT");
+    assert_eq!(
+        init.serialization_ver, SERIALIZATION_VERSION,
+        "el cliente anuncia la versión de serialización del subset"
+    );
+    assert_eq!(init.compression_modes, 0, "sin compresión de red");
+    assert_eq!(init.min_proto_version, PROTOCOL_VERSION_MIN);
+    assert_eq!(init.max_proto_version, PROTOCOL_VERSION_MAX);
+    assert_eq!(init.player_name, expected_player);
+
+    // Etapa 2: TOCLIENT_HELLO fabricado (auth NONE; el subset lo único que
+    // acepta el cliente).
+    let hello = ToClientHello {
+        serialization_ver: SERIALIZATION_VERSION,
+        compression_mode: 0,
+        proto_version,
+        auth_methods: 0, // AUTH_MECHANISM_NONE
+        legacy_player_name_casing: init.player_name.clone(),
+    };
+    let frame = encode_frame(TOCLIENT_HELLO, &hello).expect("mock: codificar HELLO");
+    write_frame(stream, &frame)
+        .await
+        .expect("mock: enviar HELLO");
+
+    // Etapa 3: TOCLIENT_AUTH_ACCEPT fabricado (aceptación inmediata, subset
+    // NONE; espeja el build_auth_accept de lserver).
+    let accept = ToClientAuthAccept {
+        position: lcore::V3F::ZERO,
+        map_seed,
+        recommended_send_interval: 0.1,
+        sudo_auth_methods: 0,
+    };
+    let frame = encode_frame(TOCLIENT_AUTH_ACCEPT, &accept).expect("mock: codificar ACCEPT");
+    write_frame(stream, &frame)
+        .await
+        .expect("mock: enviar ACCEPT");
+
+    // Etapa 4: TOSERVER_INIT2 del cliente (ACK; lang: None).
+    let frame = read_frame(stream).await.expect("mock: leer frame INIT2");
+    let (cmd, payload) = decode_frame(&frame).expect("mock: separar frame INIT2");
+    assert_eq!(
+        cmd, TOSERVER_INIT2,
+        "el ACK tras AUTH_ACCEPT debe ser INIT2"
+    );
+    let init2: ToServerInit2 = decode_message(&payload).expect("mock: decodificar INIT2");
+    assert_eq!(init2.lang, None, "el cliente ACKea con lang None (5.7.0)");
+    init
+}
+
+/// Bindea un listener en `127.0.0.1:0` y devuelve `(listener, addr)`.
+async fn bind_mock() -> (TcpListener, std::net::SocketAddr) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind del mock");
+    let addr = listener.local_addr().expect("local_addr del mock");
+    (listener, addr)
+}
+
+/// Handshake completo + recepción y aplicación del mundo: 2
+/// `TOCLIENT_BLOCKDATA` (bloques con `serialize_bulk(2, 1)`), un
+/// `TOCLIENT_ADDNODE` y un `TOCLIENT_REMOVENODE`, más un frame centinela con
+/// comando desconocido que detiene el bucle del test.
+#[tokio::test]
+async fn handshake_then_world_sync_end_to_end() {
+    // Bloque A en (0,0,0): nodo (0,0,0) contenido 11 y nodo (1,2,3)
+    // contenido 12 (este último será eliminado por el REMOVENODE).
+    let mut block_a = MapBlock::new();
+    block_a
+        .set_node(V3S::ZERO, MapNode::new(NodeId(11)))
+        .expect("set A origin");
+    block_a
+        .set_node(
+            V3S::new(1, 2, 3),
+            MapNode {
+                param0: 12,
+                param1: 7,
+                param2: 3,
+            },
+        )
+        .expect("set A (1,2,3)");
+    let data_a = block_a.serialize_bulk(2, 1).expect("bulk A");
+    assert_eq!(data_a.len(), 16384, "bulk (2,1) = 16 KiB por bloque");
+
+    // Bloque B en (2,4,6): un solo nodo en la esquina (15,15,15).
+    let mut block_b = MapBlock::new();
+    block_b
+        .set_node(V3S::new(15, 15, 15), MapNode::new(NodeId(13)))
+        .expect("set B corner");
+    let data_b = block_b.serialize_bulk(2, 1).expect("bulk B");
+
+    let (listener, addr) = bind_mock().await;
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.expect("accept del mock");
+        mock_handshake(&mut stream, 7, 0xBEEF, "tester").await;
+
+        // Dos bloques completos.
+        for (pos, data) in [(V3S::ZERO, data_a), (V3S::new(2, 4, 6), data_b)] {
+            let msg = ToClientBlockData { pos, data };
+            let frame = encode_frame(TOCLIENT_BLOCKDATA, &msg).expect("codificar BLOCKDATA");
+            write_frame(&mut stream, &frame)
+                .await
+                .expect("enviar BLOCKDATA");
+        }
+
+        // Un nodo suelto: pos absoluta (20,4,50) → bloque (1,0,3), local
+        // (4,4,2) (división por piso entre 16). El campo `block` se manda
+        // correcto, pero el cliente lo recalcula desde `pos`.
+        let add = ToClientAddNode {
+            block: V3S::new(1, 0, 3),
+            pos: V3S::new(20, 4, 50),
+            param0: 14,
+            param1: 1,
+            param2: 2,
+        };
+        let frame = encode_frame(TOCLIENT_ADDNODE, &add).expect("codificar ADDNODE");
+        write_frame(&mut stream, &frame)
+            .await
+            .expect("enviar ADDNODE");
+
+        // Un nodo eliminado: (1,2,3) es el contenido 12 del bloque A.
+        let remove = ToClientRemoveNode {
+            block: V3S::ZERO,
+            pos: V3S::new(1, 2, 3),
+        };
+        let frame = encode_frame(TOCLIENT_REMOVENODE, &remove).expect("codificar REMOVENODE");
+        write_frame(&mut stream, &frame)
+            .await
+            .expect("enviar REMOVENODE");
+
+        // Centinela: comando desconocido (0x7777) con payload basura — el
+        // bucle del test para al recibirlo y también prueba la variante
+        // Unknown del protocolo.
+        write_frame(&mut stream, &[0x77, 0x77, 0xDE, 0xAD])
+            .await
+            .expect("enviar centinela");
+        // Al terminar la tarea el stream se suelta: el cliente ve EOF.
+    });
+
+    // Cliente: handshake completo contra el mock.
+    let config = ClientConfig::new(addr)
+        .with_player_name("tester")
+        .with_read_timeout(Duration::from_secs(5));
+    let mut client = Client::connect(config)
+        .await
+        .expect("el handshake con el mock debe completar");
+    assert!(client.is_connected());
+
+    // Los datos del handshake quedan accesibles.
+    let hello = client.hello().expect("hello guardado");
+    assert_eq!(hello.proto_version, 7);
+    assert_eq!(hello.auth_methods, 0);
+    let accept = client.auth_accept().expect("auth_accept guardado");
+    assert_eq!(accept.map_seed, 0xBEEF);
+    assert_eq!(accept.recommended_send_interval, 0.1);
+
+    // Bucle de recepción: 4 mensajes del mundo + centinela Unknown.
+    let mut counts = (0, 0, 0); // (blockdatas, addnodes, removenodes)
+    let mut saw_sentinel = false;
+    loop {
+        let msg = client.read_message().await.expect("mensaje del mock");
+        match &msg {
+            ServerMessage::BlockData(_) => counts.0 += 1,
+            ServerMessage::AddNode(_) => counts.1 += 1,
+            ServerMessage::RemoveNode(_) => counts.2 += 1,
+            ServerMessage::Unknown(cmd) => {
+                assert_eq!(*cmd, 0x7777, "el centinela es el último frame");
+                saw_sentinel = true;
+            }
+            other => panic!("mensaje inesperado durante la sincronía: {other}"),
+        }
+        client
+            .apply_message(&msg)
+            .expect("apply_message no debe fallar con datos del mock");
+        if saw_sentinel {
+            break;
+        }
+    }
+    assert_eq!(counts, (2, 1, 1), "2 BLOCKDATA + 1 ADDNODE + 1 REMOVENODE");
+
+    // El mock ya envió todo (el bucle recibió su centinela), así que su
+    // tarea termina al instante. Se awaits AQUÍ —antes de tomar guardas de
+    // los bloques— para no sostener ningún lock a través de un await
+    // (clippy::await_holding_lock).
+    server.await.expect("la tarea del mock terminó sin pánico");
+
+    // Aserciones contra el Map local del cliente.
+    let world = client.world();
+    // 2 bloques recibidos + 1 creado por el ADDNODE = 3. El REMOVENODE no
+    // elimina el bloque (solo marca el nodo).
+    assert_eq!(world.block_count(), 3);
+
+    // Bloque A: bulk decodificado; el nodo (1,2,3) quedó en IGNORE.
+    let a = world.get_block(V3S::ZERO).expect("bloque A");
+    let ga = a.read().expect("read A");
+    assert_eq!(
+        ga.get_node(V3S::ZERO).expect("get A origin"),
+        MapNode::new(NodeId(11)),
+        "el bulk de BLOCKDATA se decodifica con serialize_bulk(2,1)"
+    );
+    assert_eq!(
+        ga.get_node(V3S::new(1, 2, 3)).expect("get A (1,2,3)"),
+        MapNode::IGNORE,
+        "REMOVENODE deja el nodo en IGNORE (subset fase 4)"
+    );
+    drop(ga);
+
+    // Bloque B: esquina (15,15,15) con contenido 13.
+    let b = world.get_block(V3S::new(2, 4, 6)).expect("bloque B");
+    let gb = b.read().expect("read B");
+    assert_eq!(
+        gb.get_node(V3S::new(15, 15, 15)).expect("get B corner"),
+        MapNode::new(NodeId(13))
+    );
+    drop(gb);
+
+    // ADDNODE: bloque (1,0,3) creado sobre la marcha con coords locales
+    // derivadas de la posición absoluta (20,4,50) → (4,4,2).
+    let c = world
+        .get_block(V3S::new(1, 0, 3))
+        .expect("bloque creado por ADDNODE");
+    let gc = c.read().expect("read C");
+    assert_eq!(
+        gc.get_node(V3S::new(4, 4, 2)).expect("get C (4,4,2)"),
+        MapNode {
+            param0: 14,
+            param1: 1,
+            param2: 2,
+        },
+        "ADDNODE aplica el nodo en la posición absoluta con params crudos"
+    );
+    drop(gc);
+}
+
+/// `send_edit`: el mock recibe el frame `TOSERVER_EDIT_NODE` después del
+/// handshake y asiért el comando y el payload decodificado
+/// (`ToServerEditNode { pos, content }`).
+#[tokio::test]
+async fn send_edit_reaches_mock_server() {
+    let (listener, addr) = bind_mock().await;
+    let (tx, rx) = oneshot::channel::<ToServerEditNode>();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.expect("accept del mock");
+        mock_handshake(&mut stream, 7, 0, DEFAULT_PLAYER_NAME).await;
+
+        // El siguiente frame debe ser la edición.
+        let frame = read_frame(&mut stream).await.expect("mock: leer edición");
+        let (cmd, payload) = decode_frame(&frame).expect("mock: separar frame");
+        assert_eq!(
+            cmd, TOSERVER_EDIT_NODE,
+            "el comando de edición es TOSERVER_EDIT_NODE (0x8001)"
+        );
+        let edit: ToServerEditNode = decode_message(&payload).expect("mock: decodificar edición");
+        tx.send(edit).expect("mock: notificar al test");
+        // El servidor no responde a las ediciones (decisión documentada en
+        // lnet::TOSERVER_EDIT_NODE); al terminar la tarea se cierra.
+    });
+
+    let config = ClientConfig::new(addr).with_read_timeout(Duration::from_secs(5));
+    let mut client = Client::connect(config)
+        .await
+        .expect("handshake con el mock");
+
+    client
+        .send_edit(V3S::new(3, 4, 5), "default:stone")
+        .await
+        .expect("send_edit debe enviar el frame");
+
+    // El test espera la edición decodificada por el mock (con timeout para
+    // no colgarse si el mock muriera).
+    let received = tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("la edición debe llegar sin timeout")
+        .expect("el canal del mock debe estar abierto");
+    assert_eq!(received.pos, V3S::new(3, 4, 5));
+    assert_eq!(received.content, "default:stone");
+
+    server.await.expect("la tarea del mock terminó sin pánico");
+}
+
+/// Timeouts: servidor mudo después del handshake. `read_message` debe
+/// devolver `Err(Error::Timeout)` sin colgarse (y cerrar la conexión, porque
+/// un frame a medias desincronizaría el stream).
+#[tokio::test]
+async fn silent_server_times_out_without_hanging() {
+    let (listener, addr) = bind_mock().await;
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.expect("accept del mock");
+        mock_handshake(&mut stream, 7, 0, DEFAULT_PLAYER_NAME).await;
+        // Silencio absoluto: el mock mantiene la conexión abierta un rato
+        // (el test aborta la tarea al terminar).
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+
+    let config = ClientConfig::new(addr).with_read_timeout(Duration::from_millis(300));
+    let mut client = Client::connect(config)
+        .await
+        .expect("handshake (el mock guarda silencio después)");
+    assert!(client.is_connected());
+
+    let started = Instant::now();
+    // Red de seguridad: si read_message se colgara, el timeout exterior
+    // falla el test en vez de colgarlo.
+    let outcome = tokio::time::timeout(Duration::from_secs(5), client.read_message()).await;
+    let err = outcome
+        .expect("read_message debe devolver Err por timeout, sin colgarse")
+        .expect_err("servidor mudo → el timeout interno debe disparar");
+    assert!(
+        matches!(err, Error::Timeout(d) if d == Duration::from_millis(300)),
+        "el error debe ser Timeout con el timeout configurado, got {err:?}"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(200),
+        "debe esperar al menos el timeout configurado"
+    );
+    assert!(
+        !client.is_connected(),
+        "el timeout cierra la conexión (frame parcial = stream desincronizado)"
+    );
+
+    server.abort(); // no esperar los 30 s de silencio del mock
+}
+
+/// Handshake fallido: el servidor responde `TOCLIENT_ACCESS_DENIED` (como en
+/// la compuerta de versión de `lserver`). `Client::connect` debe reportarlo
+/// limpiamente como `Error::AccessDenied` con código y razón del servidor.
+#[tokio::test]
+async fn access_denied_during_handshake_is_reported_cleanly() {
+    let (listener, addr) = bind_mock().await;
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.expect("accept del mock");
+        // Leer el INIT del cliente (y comprobar que es el esperado).
+        let frame = read_frame(&mut stream).await.expect("mock: leer INIT");
+        let (cmd, _) = decode_frame(&frame).expect("mock: separar frame");
+        assert_eq!(cmd, TOSERVER_INIT);
+
+        // Rechazo inmediato (espeja el WRONG_VERSION de lserver).
+        let denied = ToClientAccessDenied {
+            code: SERVER_ACCESSDENIED_WRONG_VERSION,
+            reason: "mock: no protocol overlap".to_owned(),
+            reconnect: false,
+        };
+        let frame = encode_frame(TOCLIENT_ACCESS_DENIED, &denied).expect("codificar DENIED");
+        write_frame(&mut stream, &frame)
+            .await
+            .expect("enviar DENIED");
+        // Cierre limpio.
+    });
+
+    let config = ClientConfig::new(addr).with_read_timeout(Duration::from_secs(5));
+    let err = Client::connect(config)
+        .await
+        .expect_err("ACCESS_DENIED debe hacer fallar connect limpiamente");
+    match err {
+        Error::AccessDenied { code, reason } => {
+            assert_eq!(code, SERVER_ACCESSDENIED_WRONG_VERSION);
+            assert_eq!(reason, "mock: no protocol overlap");
+        }
+        other => panic!("se esperaba AccessDenied, got {other:?}"),
+    }
+
+    server.await.expect("la tarea del mock terminó sin pánico");
+}
+
+/// El `TOCLIENT_HELLO` con `proto_version` fuera del rango anunciado por el
+/// cliente (`1..=7`) debe rechazarse con `Error::Protocol` (validación del
+/// subset en el cliente) y el cliente debe cerrar la conexión limpiamente.
+#[tokio::test]
+async fn hello_out_of_protocol_range_is_rejected_and_closed() {
+    let (listener, addr) = bind_mock().await;
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.expect("accept del mock");
+        let frame = read_frame(&mut stream).await.expect("mock: leer INIT");
+        let (cmd, _) = decode_frame(&frame).expect("mock: separar frame");
+        assert_eq!(cmd, TOSERVER_INIT);
+
+        // HELLO con proto 8: fuera del 1..=7 que anuncia el cliente.
+        let hello = ToClientHello {
+            serialization_ver: SERIALIZATION_VERSION,
+            compression_mode: 0,
+            proto_version: PROTOCOL_VERSION_MAX + 1,
+            auth_methods: 0,
+            legacy_player_name_casing: String::new(),
+        };
+        let frame = encode_frame(TOCLIENT_HELLO, &hello).expect("codificar HELLO");
+        write_frame(&mut stream, &frame)
+            .await
+            .expect("enviar HELLO");
+
+        // El cliente debe rechazar y cerrar: la siguiente lectura es EOF.
+        let result = read_frame(&mut stream).await;
+        assert!(
+            matches!(result, Err(lcore::Error::Io(_))),
+            "el cierre del cliente debe ser un EOF limpio, got {result:?}"
+        );
+    });
+
+    let config = ClientConfig::new(addr).with_read_timeout(Duration::from_secs(5));
+    let err = Client::connect(config)
+        .await
+        .expect_err("un HELLO fuera de rango debe rechazarse");
+    assert!(
+        matches!(err, Error::Protocol(_)),
+        "el rechazo debe ser Error::Protocol, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("protocol version"),
+        "el error debe mencionar la versión de protocolo, got {err}"
+    );
+
+    server.await.expect("la tarea del mock terminó sin pánico");
+}

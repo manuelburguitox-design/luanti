@@ -1,0 +1,1084 @@
+//! Cliente headless del motor: [`Client`], handshake completo y aplicación
+//! del mundo recibido del servidor.
+//!
+//! # Alcance de la fase 4
+//!
+//! Este crate es el **cliente headless** de la migración: habla el protocolo
+//! TCP de `lnet` (frames con prefijo de longitud de [`crate::framing`]),
+//! completa el handshake de las fases 2-3 (`TOSERVER_INIT` → `TOCLIENT_HELLO`
+//! → `TOCLIENT_AUTH_ACCEPT` → `TOSERVER_INIT2`), recibe
+//! `TOCLIENT_BLOCKDATA`/`TOCLIENT_ADDNODE`/`TOCLIENT_REMOVENODE` y los aplica
+//! a un [`lmap::Map`] local, y envía ediciones de nodo con
+//! [`TOSERVER_EDIT_NODE`](lnet::TOSERVER_EDIT_NODE). El renderizador GPU se
+//! difiere a la fase 5 (`NOTES.md`: este entorno no tiene display y código
+//! wgpu sin testear serían stubs, prohibidos por `AGENTS.md` §3).
+//!
+//! # Handshake (lo que espera `lserver`)
+//!
+//! [`Client::connect`] replica el flujo que `lserver::serve_client` espera
+//! (verificado leyendo `lserver` como referencia; `lclient` NO depende de
+//! `lserver`, `AGENTS.md` §1):
+//!
+//! 1. TCP connect a [`ClientConfig::server_addr`].
+//! 2. [`TOSERVER_INIT`](lnet::TOSERVER_INIT) con
+//!    [`ToServerInit`](lnet::ToServerInit): `serialization_ver =
+//!    [`SERIALIZATION_VERSION`]`, compresión `0` (ninguna), rango de
+//!    protocolo `1..=7` y `player_name`.
+//! 3. [`TOCLIENT_HELLO`](lnet::TOCLIENT_HELLO) — validado contra lo que el
+//!    cliente soporta (`validate_hello`: versión de serialización, rango de
+//!    protocolo, compresión y métodos de auth del subset). Un
+//!    [`TOCLIENT_ACCESS_DENIED`](lnet::TOCLIENT_ACCESS_DENIED) en cualquier
+//!    etapa se reporta como [`Error::AccessDenied`] sin pánico.
+//! 4. [`TOCLIENT_AUTH_ACCEPT`](lnet::TOCLIENT_AUTH_ACCEPT) — guardado
+//!    (semilla del mapa, intervalo recomendado) y accesible vía
+//!    [`Client::auth_accept`].
+//! 5. [`TOSERVER_INIT2`](lnet::TOSERVER_INIT2) — ACK del servidor ("After
+//!    this, the server can send data", comentario del enum
+//!    `ToServerCommand` en `src/network/networkprotocol.h` upstream). Se
+//!    manda con `lang: None`: el formato de 5.7.0 sin campos, que
+//!    `lserver::decode_init2` acepta explícitamente.
+//!
+//! # Bucle de recepción
+//!
+//! [`Client::read_message`] (y [`Client::read_message_with`] para un timeout
+//! explícito) lee un frame con timeout configurable —el cliente **nunca**
+//! bloquea para siempre— y lo decodifica en un [`ServerMessage`]. El patrón
+//! recomendado:
+//!
+//! ```no_run
+//! # async fn example() -> lclient::Result<()> {
+//! let mut client = lclient::Client::connect(lclient::ClientConfig::default()).await?;
+//! while client.is_connected() {
+//!     let msg = match client.read_message().await {
+//!         Ok(msg) => msg,
+//!         // El error ya se logueó y la conexión quedó cerrada: salir.
+//!         Err(err) => {
+//!             tracing::warn!(%err, "recepción terminada");
+//!             break;
+//!         }
+//!     };
+//!     client.apply_message(&msg)?;
+//!     if matches!(msg, lclient::ServerMessage::Denied(_)) {
+//!         break; // el servidor expulsó al cliente
+//!     }
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! [`Client::apply_message`] procesa el mundo: `BlockData` descodifica el
+//! bulk con [`lmap::MapBlock::deserialize_bulk`] (anchos `2, 1`, el formato
+//! de cable de `TOCLIENT_BLOCKDATA`) y guarda el bloque en el `Map` local;
+//! `AddNode` aplica el nodo en su posición absoluta (deriva bloque y coords
+//! locales, crea el bloque si falta); `RemoveNode` lo marca como
+//! [`lmap::MapNode::IGNORE`] (decisión del subset, documentada en el método).
+//!
+//! # Edición de nodos
+//!
+//! [`Client::send_edit`] envía [`ToServerEditNode`](lnet::ToServerEditNode)
+//! con el comando de extensión [`TOSERVER_EDIT_NODE`](lnet::TOSERVER_EDIT_NODE)
+//! (`0x8001`, subset propio Rust↔Rust de la fase 4: el protocolo upstream no
+//! define un comando simple de colocación/cavado; verificación completa en
+//! `lnet::commands`). El servidor valida la edición y la difunde de vuelta
+//! con `TOCLIENT_ADDNODE`/`TOCLIENT_REMOVENODE`, que este cliente aplica por
+//! [`Client::apply_message`]; si el servidor la deniega, no responde nada
+//! (decisión documentada en `lnet::TOSERVER_EDIT_NODE`).
+//!
+//! # Errores
+//!
+//! Ninguna operación paniquea (`AGENTS.md` §3): los frames malformados, los
+//! payloads inválidos, los timeouts y los errores de E/S se loguean con
+//! `tracing` y se devuelven como [`Error`]. Todo error de lectura deja la
+//! conexión cerrada (un frame a medias desincroniza el stream TCP); el
+//! llamador solo debe loguear y descartar el cliente.
+
+use std::sync::{RwLock, RwLockWriteGuard};
+use std::time::Duration;
+
+use lcore::{MAP_BLOCK_SIZE, V3S};
+use lmap::{Map, MapBlock, MapNode};
+use lnet::{
+    command_name, decode_frame, encode_frame, ToClientAccessDenied, ToClientAddNode,
+    ToClientAuthAccept, ToClientBlockData, ToClientHello, ToClientRemoveNode, ToServerEditNode,
+    ToServerInit, ToServerInit2, AUTH_MECHANISM_NONE, TOSERVER_EDIT_NODE, TOSERVER_INIT,
+    TOSERVER_INIT2,
+};
+use tokio::net::TcpStream;
+use tracing::{debug, info, warn};
+
+use crate::config::{
+    ClientConfig, PROTOCOL_VERSION_MAX, PROTOCOL_VERSION_MIN, SERIALIZATION_VERSION,
+};
+use crate::error::{Error, Result};
+use crate::framing;
+use crate::message::ServerMessage;
+
+/// Bloquea un bloque del mapa para escritura, recuperándose de un veneno.
+///
+/// Mismo patrón que `lserver`: un lock solo puede quedar envenenado si una
+/// tarea paniqueó teniéndolo (no debería ocurrir —ningún camino de datos
+/// paniquea—); en ese caso se recupera el estado con
+/// [`PoisonError::into_inner`] y se loguea, en vez de propagar el fallo.
+///
+/// [`PoisonError::into_inner`]: std::sync::PoisonError::into_inner
+fn write_block(block: &RwLock<MapBlock>) -> RwLockWriteGuard<'_, MapBlock> {
+    match block.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            warn!("lock de bloque envenenado (escritura); se recupera el estado");
+            poisoned.into_inner()
+        }
+    }
+}
+
+/// Convierte un `TOCLIENT_ACCESS_DENIED` en el error de handshake del cliente.
+///
+/// Loguea el rechazo (código + razón del servidor) y lo propaga como
+/// [`Error::AccessDenied`]: el cliente reporta el rechazo limpiamente, sin
+/// pánico ni reintento.
+fn access_denied_error(denied: ToClientAccessDenied) -> Error {
+    warn!(
+        code = denied.code,
+        reason = %denied.reason,
+        "el servidor negó el acceso (TOCLIENT_ACCESS_DENIED)"
+    );
+    Error::AccessDenied {
+        code: denied.code,
+        reason: denied.reason,
+    }
+}
+
+/// Valida el `TOCLIENT_HELLO` contra lo que el subset fase 4 soporta.
+///
+/// Reglas (espejo de la compuerta de versión de `lserver`, del lado del
+/// cliente):
+///
+/// 1. `hello.serialization_ver > [`SERIALIZATION_VERSION`]` → rechazo: el
+///    servidor despliega un formato de serialización que el cliente no sabe
+///    decodificar.
+/// 2. `hello.proto_version` fuera de
+///    `[`PROTOCOL_VERSION_MIN`, `PROTOCOL_VERSION_MAX`]` → rechazo: la
+///    versión desplegada no está en el rango que el cliente anunció.
+/// 3. `hello.compression_mode != 0` → rechazo: el subset no implementa
+///    compresión (`NETPROTO_COMPRESSION_NONE = 0` es lo único soportado;
+///    diferida según `NOTES.md`).
+/// 4. `hello.auth_methods != [`AUTH_MECHANISM_NONE`]` → rechazo: el subset
+///    solo soporta "sin autenticación" (SRP/legacy password se difirieron en
+///    la fase 3; ver `NOTES.md`).
+fn validate_hello(hello: &ToClientHello) -> Result<()> {
+    if hello.serialization_ver > SERIALIZATION_VERSION {
+        return Err(Error::Protocol(format!(
+            "server deploys serialization version {} but this client only supports up to {SERIALIZATION_VERSION}",
+            hello.serialization_ver
+        )));
+    }
+    if !(PROTOCOL_VERSION_MIN..=PROTOCOL_VERSION_MAX).contains(&hello.proto_version) {
+        return Err(Error::Protocol(format!(
+            "server protocol version {} outside the supported range {}..={}",
+            hello.proto_version, PROTOCOL_VERSION_MIN, PROTOCOL_VERSION_MAX
+        )));
+    }
+    if hello.compression_mode != 0 {
+        return Err(Error::Protocol(format!(
+            "network compression mode {} not supported (phase-4 subset only supports NETPROTO_COMPRESSION_NONE)",
+            hello.compression_mode
+        )));
+    }
+    if hello.auth_methods != AUTH_MECHANISM_NONE {
+        return Err(Error::Protocol(format!(
+            "auth methods {:#x} not supported (phase-3/4 subset only supports AUTH_MECHANISM_NONE)",
+            hello.auth_methods
+        )));
+    }
+    Ok(())
+}
+
+/// Divide una posición absoluta de nodo en (bloque, coords locales).
+///
+/// El bloque es la división por piso de cada eje entre [`MAP_BLOCK_SIZE`]
+/// (16); las coords locales son `pos - bloque * 16`, siempre en `0..=15`.
+/// Equivale al `>> 4` de Luanti (desplazamiento aritmético a la derecha de
+/// los `v3s16` de C++: para negativos es división por piso, p. ej. `-1 >> 4
+/// = -1`); [`i16::div_euclid`] con divisor positivo es exactamente división
+/// por piso (el residuo euclidiano siempre es `0..=15`), de forma explícita.
+///
+/// Ninguna aritmética desborda: `div_euclid` de un `i16` entre 16 está en
+/// `-2048..=2047`, cuyo producto por 16 cabe en `i16`, y la diferencia con
+/// `pos` queda en `0..=15`.
+fn split_node_position(pos: V3S) -> (V3S, V3S) {
+    let block = V3S::new(
+        pos.x.div_euclid(MAP_BLOCK_SIZE),
+        pos.y.div_euclid(MAP_BLOCK_SIZE),
+        pos.z.div_euclid(MAP_BLOCK_SIZE),
+    );
+    let local = V3S::new(
+        pos.x - block.x * MAP_BLOCK_SIZE,
+        pos.y - block.y * MAP_BLOCK_SIZE,
+        pos.z - block.z * MAP_BLOCK_SIZE,
+    );
+    (block, local)
+}
+
+/// Lee y decodifica UN frame del stream con timeout.
+///
+/// Timeout → [`Error::Timeout`]; E/S o frame truncado → el error se loguea y
+/// se propaga; comando conocido con payload inválido → [`Error::Protocol`]
+/// logueado. Quien llama decide qué hacer con el stream (en
+/// [`Client::read_message_with`] todo error lo cierra).
+async fn read_one_frame(stream: &mut TcpStream, timeout: Duration) -> Result<ServerMessage> {
+    let frame = match tokio::time::timeout(timeout, framing::read_frame(stream)).await {
+        Ok(Ok(frame)) => frame,
+        Ok(Err(err)) => {
+            warn!(%err, "error de E/S leyendo un frame del servidor");
+            return Err(err.into());
+        }
+        Err(_elapsed) => {
+            warn!(
+                timeout_ms = timeout.as_millis(),
+                "timeout esperando un frame del servidor; la conexión se cierra"
+            );
+            return Err(Error::Timeout(timeout));
+        }
+    };
+    let (cmd, payload) = match decode_frame(&frame) {
+        Ok(parts) => parts,
+        Err(err) => {
+            warn!(%err, "frame malformado desde el servidor");
+            return Err(err.into());
+        }
+    };
+    match ServerMessage::decode(cmd, &payload) {
+        Ok(msg) => Ok(msg),
+        Err(err) => {
+            warn!(
+                cmd,
+                name = command_name(cmd),
+                %err,
+                "payload inválido para un comando conocido"
+            );
+            Err(err)
+        }
+    }
+}
+
+/// Cliente headless del motor Luanti (fase 4).
+///
+/// Posee la conexión TCP al servidor, el [`Map`] local del mundo recibido y
+/// los datos del handshake (`hello`, `auth_accept`). Se construye con
+/// [`Client::connect`], que completa el handshake completo; después, el
+/// bucle típico es [`Client::read_message`] + [`Client::apply_message`]
+/// (ver el ejemplo del módulo [`crate`]) y, para editar,
+/// [`Client::send_edit`].
+///
+/// El renderizador GPU NO vive aquí (diferido a la fase 5; ver el doc del
+/// módulo). Ninguna operación paniquea: los fallos se loguean y se devuelven
+/// como [`Error`].
+#[derive(Debug)]
+pub struct Client {
+    /// Configuración usada para conectar (dirección, jugador, timeouts).
+    config: ClientConfig,
+    /// Conexión TCP viva; `None` = desconectado (antes de `connect`, después
+    /// de `close` o de cualquier error de lectura/escritura).
+    stream: Option<TcpStream>,
+    /// Mundo local: bloques recibidos por `TOCLIENT_BLOCKDATA`/`ADDNODE` y
+    /// sus ediciones.
+    map: Map,
+    /// `TOCLIENT_HELLO` del handshake (validado por [`validate_hello`]).
+    hello: Option<ToClientHello>,
+    /// `TOCLIENT_AUTH_ACCEPT` del handshake (semilla del mundo, intervalo
+    /// recomendado de envío).
+    auth_accept: Option<ToClientAuthAccept>,
+}
+
+impl Client {
+    /// Conecta al servidor y completa el handshake de la fase 4.
+    ///
+    /// Flujo (idéntico a lo que `lserver` espera; ver el ejemplo del módulo
+    /// y la tabla del doc de [`crate`]):
+    ///
+    /// 1. TCP connect a [`ClientConfig::server_addr`].
+    /// 2. Envia `TOSERVER_INIT` ([`ToServerInit`] con
+    ///    [`SERIALIZATION_VERSION`], compresión `0`, proto
+    ///    `PROTOCOL_VERSION_MIN..=PROTOCOL_VERSION_MAX` y `player_name`).
+    /// 3. Espera `TOCLIENT_HELLO` (con [`ClientConfig::read_timeout`]) y lo
+    ///    valida (`validate_hello`); `TOCLIENT_ACCESS_DENIED` →
+    ///    [`Error::AccessDenied`].
+    /// 4. Espera `TOCLIENT_AUTH_ACCEPT` y lo guarda
+    ///    ([`Client::auth_accept`]); `TOCLIENT_ACCESS_DENIED` →
+    ///    [`Error::AccessDenied`].
+    /// 5. Envia `TOSERVER_INIT2` (ACK; `lang: None` = formato 5.7.0, válido
+    ///    para `lserver::decode_init2`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Io`]: fallo de connect/escritura, o EOF del servidor antes
+    ///   de completar el handshake.
+    /// - [`Error::Timeout`]: el servidor no respondió una etapa del handshake
+    ///   dentro de [`ClientConfig::read_timeout`].
+    /// - [`Error::AccessDenied`]: el servidor envió `TOCLIENT_ACCESS_DENIED`
+    ///   (código + razón del servidor).
+    /// - [`Error::Protocol`]: payload inválido, comando inesperado en una
+    ///   etapa del handshake o un `HELLO` que no pasa `validate_hello`.
+    ///
+    /// En todo caso de error el cliente queda descartado (la conexión se
+    /// cierra limpiamente); nunca hay pánico.
+    pub async fn connect(config: ClientConfig) -> Result<Client> {
+        let stream = TcpStream::connect(config.server_addr).await?;
+        info!(
+            addr = %config.server_addr,
+            player = %config.player_name,
+            "conectado al servidor; iniciando handshake"
+        );
+        let mut client = Client {
+            config,
+            stream: Some(stream),
+            map: Map::new(),
+            hello: None,
+            auth_accept: None,
+        };
+
+        // Etapa 1: TOSERVER_INIT (compresión 0 = NETPROTO_COMPRESSION_NONE;
+        // el subset no implementa compresión de red).
+        let init = ToServerInit {
+            serialization_ver: SERIALIZATION_VERSION,
+            compression_modes: 0,
+            min_proto_version: PROTOCOL_VERSION_MIN,
+            max_proto_version: PROTOCOL_VERSION_MAX,
+            player_name: client.config.player_name.clone(),
+        };
+        let frame = encode_frame(TOSERVER_INIT, &init)?;
+        client.send_frame(frame).await?;
+
+        // Etapa 2: TOCLIENT_HELLO + validación del subset.
+        let hello = match client.read_message_with(client.config.read_timeout).await? {
+            ServerMessage::Hello(hello) => hello,
+            ServerMessage::Denied(denied) => return Err(access_denied_error(denied)),
+            other => {
+                return Err(Error::Protocol(format!(
+                    "expected TOCLIENT_HELLO during the handshake, got {other}"
+                )));
+            }
+        };
+        validate_hello(&hello)?;
+        debug!(
+            proto_version = hello.proto_version,
+            "handshake: TOCLIENT_HELLO recibido y validado"
+        );
+        client.hello = Some(hello);
+
+        // Etapa 3: TOCLIENT_AUTH_ACCEPT (subset: auth NONE, aceptación
+        // inmediata del servidor; ver lnet::TOCLIENT_AUTH_ACCEPT).
+        let accept = match client.read_message_with(client.config.read_timeout).await? {
+            ServerMessage::Accept(accept) => accept,
+            ServerMessage::Denied(denied) => return Err(access_denied_error(denied)),
+            other => {
+                return Err(Error::Protocol(format!(
+                    "expected TOCLIENT_AUTH_ACCEPT during the handshake, got {other}"
+                )));
+            }
+        };
+        debug!(
+            map_seed = accept.map_seed,
+            "handshake: TOCLIENT_AUTH_ACCEPT recibido"
+        );
+        client.auth_accept = Some(accept);
+
+        // Etapa 4: TOSERVER_INIT2 — ACK del AUTH_ACCEPT. Upstream: "Sent as
+        // an ACK for TOCLIENT_AUTH_ACCEPT. After this, the server can send
+        // data." (enum ToServerCommand, networkprotocol.h). lang: None =
+        // formato 5.7.0 sin campos, que lserver::decode_init2 acepta.
+        let frame = encode_frame(TOSERVER_INIT2, &ToServerInit2 { lang: None })?;
+        client.send_frame(frame).await?;
+
+        info!("handshake completo; el cliente está listo para recibir datos del mundo");
+        Ok(client)
+    }
+
+    /// Configuración con la que se construyó el cliente.
+    pub fn config(&self) -> &ClientConfig {
+        &self.config
+    }
+
+    /// El `TOCLIENT_HELLO` recibido durante el handshake.
+    ///
+    /// `None` solo antes de [`Client::connect`] (un cliente conectado siempre
+    /// lo tiene, porque el handshake lo exige y lo valida).
+    pub fn hello(&self) -> Option<&ToClientHello> {
+        self.hello.as_ref()
+    }
+
+    /// El `TOCLIENT_AUTH_ACCEPT` recibido durante el handshake.
+    ///
+    /// De ahí se obtienen, p. ej., la semilla del mundo (`map_seed`) y el
+    /// intervalo de envío recomendado (`recommended_send_interval`).
+    pub fn auth_accept(&self) -> Option<&ToClientAuthAccept> {
+        self.auth_accept.as_ref()
+    }
+
+    /// El mundo local: bloques recibidos del servidor y sus ediciones.
+    ///
+    /// Acceso de solo lectura a la estructura ([`lmap::Map::get_block`],
+    /// `block_count`, `sorted_positions`); los bloques individuales son
+    /// `Arc<RwLock<MapBlock>>`, así que su contenido se lee bloqueando el
+    /// bloque, no el mapa.
+    pub fn world(&self) -> &Map {
+        &self.map
+    }
+
+    /// Si hay una conexión TCP viva.
+    ///
+    /// `false` antes de [`Client::connect`], tras [`Client::close`] y tras
+    /// cualquier error de lectura/escritura (que cierran la conexión).
+    pub fn is_connected(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    /// Cierra la conexión TCP de forma idempotente.
+    ///
+    /// El mundo local ([`Client::world`]) y los datos del handshake se
+    /// conservan; solo se suelta el stream. Tras `close`,
+    /// [`Client::read_message`] y [`Client::send_edit`] fallan con
+    /// [`Error::Protocol`] ("no conectado").
+    pub fn close(&mut self) {
+        self.stream = None;
+    }
+
+    /// Lee el próximo mensaje del servidor con el timeout configurado
+    /// ([`ClientConfig::read_timeout`]).
+    ///
+    /// Atajo de [`Client::read_message_with`]. El cliente nunca bloquea para
+    /// siempre: si no llega un frame dentro del timeout, devuelve
+    /// [`Error::Timeout`] y cierra la conexión.
+    pub async fn read_message(&mut self) -> Result<ServerMessage> {
+        let timeout = self.config.read_timeout;
+        self.read_message_with(timeout).await
+    }
+
+    /// Lee el próximo mensaje del servidor con un timeout explícito.
+    ///
+    /// Lee un frame ([`crate::framing`]), lo separa con
+    /// [`lnet::decode_frame`] y lo decodifica en un [`ServerMessage`]
+    /// ([`ServerMessage::decode`]). Los comandos fuera del subset se
+    /// devuelven como [`ServerMessage::Unknown`] (no son error).
+    ///
+    /// **Todo error deja la conexión cerrada** (`is_connected() == false`):
+    /// un timeout o una lectura a medias pueden dejar un frame parcial en el
+    /// stream, y reintentar leerlo desincronizaría el protocolo. El error ya
+    /// se logueó con `tracing`; el llamador solo debe loguear contexto extra
+    /// y descartar el cliente.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Protocol`]: el cliente no está conectado, o el frame/payload
+    ///   es malformado (logueado).
+    /// - [`Error::Timeout`]: no llegó un frame entero dentro de `timeout`
+    ///   (logueado; conexión cerrada).
+    /// - [`Error::Io`]: error de E/S del stream, incluido EOF del servidor
+    ///   (logueado; conexión cerrada).
+    pub async fn read_message_with(&mut self, timeout: Duration) -> Result<ServerMessage> {
+        let Some(mut stream) = self.stream.take() else {
+            return Err(Error::Protocol(
+                "no conectado a ningún servidor".to_string(),
+            ));
+        };
+        match read_one_frame(&mut stream, timeout).await {
+            Ok(msg) => {
+                self.stream = Some(stream);
+                Ok(msg)
+            }
+            // En error el stream local se descarta aquí: la conexión queda
+            // cerrada limpiamente (ningún frame parcial puede desincronizar
+            // una lectura posterior).
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Aplica un mensaje del servidor al mundo local.
+    ///
+    /// - [`ServerMessage::BlockData`]: descodifica el bulk con
+    ///   [`lmap::MapBlock::deserialize_bulk`] (anchos `2, 1` —el formato de
+    ///   cable de `TOCLIENT_BLOCKDATA`, 16 KiB/bloque, ver
+    ///   [`lmap::serialization`]) y guarda el bloque en
+    ///   [`Client::world`]. El bloque se crea si no existe (el mapa del
+    ///   cliente es esparso; un `BLOCKDATA` de una posición desconocida
+    ///   materializa el bloque). Si los datos bulk son inválidos, `lmap`
+    ///   garantiza atomicidad: el bloque queda como estaba (vacío si se
+    ///   había creado) y se devuelve [`Error::Map`].
+    /// - [`ServerMessage::AddNode`]: aplica el nodo en su posición absoluta.
+    ///   El bloque se deriva de `pos` (`split_node_position`: división por
+    ///   piso entre 16, equivalente al `>> 4` upstream) y las coords locales
+    ///   son `pos - bloque * 16`. El campo `block` del mensaje de `lnet` se
+    ///   ignora a propósito: es derivable de `pos` (así manda upstream:
+    ///   `TOCLIENT_ADDNODE` solo lleva la posición absoluta) y recalcularlo
+    ///   evita confiar en datos inconsistentes. El bloque se crea si no
+    ///   existe.
+    /// - [`ServerMessage::RemoveNode`]: **decisión del subset fase 4
+    ///   documentada**: la eliminación se aplica escribiendo
+    ///   [`lmap::MapNode::IGNORE`] (contenido `0`, el nodo "ignore" reservado
+    ///   por [`lcore`]) en la posición, solo si el bloque ya existe en el
+    ///   mapa. upstream fija `CONTENT_AIR` (126), pero ese id pertenece al
+    ///   registro de contenidos del juego (`lworldgen` usa su propio registro
+    ///   `10..=15`) y `lclient` no depende de `lworldgen`; `MapNode::IGNORE`
+    ///   es el nodo "vacío" canónico de `lcore`/`lmap`. Cuando el cliente
+    ///   tenga registro de contenidos, el AIR se resolverá desde ahí. Si el
+    ///   bloque no existe, la eliminación es un no-op (no se crea un bloque
+    ///   solo para vaciarlo; el `Map::removeNode` upstream tampoco crea
+    ///   bloques). El bloque NO se elimina del mapa (puede contener otros
+    ///   nodos).
+    /// - [`ServerMessage::Hello`] / [`ServerMessage::Accept`] /
+    ///   [`ServerMessage::Denied`] / [`ServerMessage::Unknown`]: no afectan
+    ///   al mundo; se loguean y se devuelven `Ok(())`. Un `Denied` fuera del
+    ///   handshake (el servidor expulsa al cliente) conviene tratarlo como
+    ///   cierre: el bucle del doc de [`crate`] hace `break`.
+    ///
+    /// # Errors
+    ///
+    /// Devuelve [`Error::Map`] si un `BlockData` trae datos bulk inválidos
+    /// (longitud equivocada) o un `AddNode`/`RemoveNode` tuviera coords
+    /// locales imposibles (imposible por construcción: `split_node_position`
+    /// siempre devuelve `0..=15`). La conexión NO se cierra por estos errores.
+    pub fn apply_message(&mut self, msg: &ServerMessage) -> Result<()> {
+        match msg {
+            ServerMessage::BlockData(block) => self.apply_block_data(block),
+            ServerMessage::AddNode(add) => self.apply_add_node(add),
+            ServerMessage::RemoveNode(remove) => self.apply_remove_node(remove),
+            ServerMessage::Hello(_) => {
+                debug!("TOCLIENT_HELLO recibido fuera del handshake; ignorado");
+                Ok(())
+            }
+            ServerMessage::Accept(_) => {
+                debug!("TOCLIENT_AUTH_ACCEPT recibido fuera del handshake; ignorado");
+                Ok(())
+            }
+            ServerMessage::Denied(denied) => {
+                warn!(
+                    code = denied.code,
+                    reason = %denied.reason,
+                    "el servidor negó el acceso durante la sesión"
+                );
+                Ok(())
+            }
+            ServerMessage::Unknown(cmd) => {
+                warn!(
+                    cmd,
+                    name = command_name(*cmd),
+                    "comando desconocido del servidor; ignorado"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Envia una petición de edición de nodo al servidor
+    /// (`TOSERVER_EDIT_NODE`, id de extensión `0x8001`).
+    ///
+    /// Semántica: "poner el contenido `content` en la posición absoluta
+    /// `pos`" ([`ToServerEditNode`]). El servidor
+    /// resuelve el nombre contra su registro de contenidos, valida (contenido
+    /// registrado, rango, permisos), aplica el cambio a su `Map` y difunde el
+    /// resultado con `TOCLIENT_ADDNODE`/`TOCLIENT_REMOVENODE` —este cliente
+    /// los aplica con [`Client::apply_message`]. Si el servidor deniega la
+    /// edición NO responde nada (decisión documentada en
+    /// [`lnet::TOSERVER_EDIT_NODE`]); este método solo reporta fallos locales
+    /// de envío.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Protocol`]: el cliente no está conectado.
+    /// - [`Error::Core`]: bincode no pudo serializar el mensaje.
+    /// - [`Error::Io`]: error de escritura (la conexión se cierra).
+    pub async fn send_edit(&mut self, pos: V3S, content: &str) -> Result<()> {
+        let msg = ToServerEditNode {
+            pos,
+            content: content.to_owned(),
+        };
+        let frame = encode_frame(TOSERVER_EDIT_NODE, &msg)?;
+        self.send_frame(frame).await?;
+        debug!(%pos, content, "edición de nodo enviada al servidor");
+        Ok(())
+    }
+
+    /// Escribe un frame ya codificado (`lnet::encode_frame`) en la conexión.
+    ///
+    /// Sin conexión devuelve [`Error::Protocol`]; un error de escritura cierra
+    /// la conexión (el stream ya no es utilizable) y se loguea.
+    async fn send_frame(&mut self, frame: Vec<u8>) -> Result<()> {
+        let Some(mut stream) = self.stream.take() else {
+            return Err(Error::Protocol(
+                "no conectado a ningún servidor".to_string(),
+            ));
+        };
+        match framing::write_frame(&mut stream, &frame).await {
+            Ok(()) => {
+                self.stream = Some(stream);
+                Ok(())
+            }
+            Err(err) => {
+                warn!(%err, "error de E/S escribiendo un frame al servidor; la conexión se cierra");
+                // El stream local se descarta al salir: conexión cerrada.
+                Err(err.into())
+            }
+        }
+    }
+
+    /// Aplica un `TOCLIENT_BLOCKDATA` al mundo (ver [`Client::apply_message`]).
+    fn apply_block_data(&mut self, block: &ToClientBlockData) -> Result<()> {
+        // El bloque se crea si no existe: el mapa del cliente es esparso y
+        // este método es el único camino para materializar bloques nuevos.
+        let arc = self.map.get_or_create_block(block.pos);
+        let mut guard = write_block(&arc);
+        // Anchos (2, 1): formato de cable de TOCLIENT_BLOCKDATA (el
+        // serialize_bulk(2,1) de lmap = 16 KiB/bloque; ver lmap::serialization).
+        guard.deserialize_bulk(&block.data, 2, 1)?;
+        debug!(pos = %block.pos, "bloque recibido y deserializado en el mundo local");
+        Ok(())
+    }
+
+    /// Aplica un `TOCLIENT_ADDNODE` al mundo (ver [`Client::apply_message`]).
+    fn apply_add_node(&mut self, add: &ToClientAddNode) -> Result<()> {
+        let (block_pos, local) = split_node_position(add.pos);
+        // El bloque se crea si no existe (documentado en apply_message).
+        let arc = self.map.get_or_create_block(block_pos);
+        let mut guard = write_block(&arc);
+        guard.set_node(
+            local,
+            MapNode {
+                param0: add.param0,
+                param1: add.param1,
+                param2: add.param2,
+            },
+        )?;
+        debug!(pos = %add.pos, "nodo añadido al mundo local");
+        Ok(())
+    }
+
+    /// Aplica un `TOCLIENT_REMOVENODE` al mundo (ver [`Client::apply_message`]).
+    fn apply_remove_node(&mut self, remove: &ToClientRemoveNode) -> Result<()> {
+        let (block_pos, local) = split_node_position(remove.pos);
+        match self.map.get_block(block_pos) {
+            Ok(arc) => {
+                let mut guard = write_block(&arc);
+                // Subset fase 4: "AIR" == MapNode::IGNORE (ver el doc de
+                // Client::apply_message para la decisión completa).
+                guard.set_node(local, MapNode::IGNORE)?;
+                debug!(pos = %remove.pos, "nodo eliminado del mundo local (fijado a IGNORE)");
+                Ok(())
+            }
+            // get_block solo falla con BlockNotFound: el bloque nunca se
+            // recibió (o fue retirado); no hay nada que eliminar y NO se crea
+            // un bloque solo para vaciarlo (no-op documentado).
+            Err(_) => {
+                debug!(
+                    pos = %remove.pos,
+                    "REMOVENODE sobre un bloque ausente del mapa; ignorado"
+                );
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lcore::NodeId;
+    use lnet::{AUTH_MECHANISM_SRP, SERVER_ACCESSDENIED_SHUTDOWN};
+    use std::sync::Arc;
+
+    /// Cliente sin conexión (mundo vacío): permite probar la aplicación del
+    /// mundo y los caminos de error sin abrir sockets.
+    fn detached() -> Client {
+        Client {
+            config: ClientConfig::default(),
+            stream: None,
+            map: Map::new(),
+            hello: None,
+            auth_accept: None,
+        }
+    }
+
+    fn hello_sample() -> ToClientHello {
+        ToClientHello {
+            serialization_ver: SERIALIZATION_VERSION,
+            compression_mode: 0,
+            proto_version: PROTOCOL_VERSION_MAX,
+            auth_methods: AUTH_MECHANISM_NONE,
+            legacy_player_name_casing: "rust_client".to_owned(),
+        }
+    }
+
+    fn accept_sample() -> ToClientAuthAccept {
+        ToClientAuthAccept {
+            position: lcore::V3F::ZERO,
+            map_seed: 0xBEEF,
+            recommended_send_interval: 0.1,
+            sudo_auth_methods: AUTH_MECHANISM_NONE,
+        }
+    }
+
+    // -- split_node_position -------------------------------------------
+
+    #[test]
+    fn split_node_position_basics() {
+        // Origen y borde superior del bloque 0.
+        assert_eq!(split_node_position(V3S::ZERO), (V3S::ZERO, V3S::ZERO));
+        assert_eq!(
+            split_node_position(V3S::new(15, 15, 15)),
+            (V3S::ZERO, V3S::new(15, 15, 15))
+        );
+        // Múltiplos exactos de 16: el bloque empieza en la posición.
+        assert_eq!(
+            split_node_position(V3S::new(16, 32, 48)),
+            (V3S::new(1, 2, 3), V3S::ZERO)
+        );
+        // Caso mixto (el mismo del test de integración): (20,4,50) →
+        // bloque (1,0,3), local (4,4,2).
+        assert_eq!(
+            split_node_position(V3S::new(20, 4, 50)),
+            (V3S::new(1, 0, 3), V3S::new(4, 4, 2))
+        );
+    }
+
+    #[test]
+    fn split_node_position_negative_uses_floor_division() {
+        // Posiciones negativas: división por PISO (como el >> 4 aritmético
+        // de upstream), no truncación hacia cero.
+        // -1 → bloque -1, local 15 (con truncación sería bloque 0, local -1:
+        // inválido).
+        assert_eq!(
+            split_node_position(V3S::new(-1, 0, 0)),
+            (V3S::new(-1, 0, 0), V3S::new(15, 0, 0))
+        );
+        assert_eq!(
+            split_node_position(V3S::new(-16, 0, 0)),
+            (V3S::new(-1, 0, 0), V3S::ZERO)
+        );
+        assert_eq!(
+            split_node_position(V3S::new(-17, 0, 0)),
+            (V3S::new(-2, 0, 0), V3S::new(15, 0, 0))
+        );
+        // Los tres ejes a la vez.
+        assert_eq!(
+            split_node_position(V3S::new(-1, -1, -1)),
+            (V3S::new(-1, -1, -1), V3S::new(15, 15, 15))
+        );
+    }
+
+    #[test]
+    fn split_node_position_at_i16_extremes() {
+        // i16::MIN / i16::MAX: la aritmética de split_node_position no debe
+        // desbordar (en debug, desbordar paniquea; estos casos lo cubren).
+        assert_eq!(
+            split_node_position(V3S::new(i16::MIN, i16::MIN, i16::MIN)),
+            (
+                V3S::new(-2048, -2048, -2048),
+                V3S::new(0, 0, 0) // -32768 = -2048 * 16
+            )
+        );
+        assert_eq!(
+            split_node_position(V3S::new(i16::MAX, i16::MAX, i16::MAX)),
+            (
+                V3S::new(2047, 2047, 2047),
+                V3S::new(15, 15, 15) // 32767 = 2047 * 16 + 15
+            )
+        );
+    }
+
+    // -- apply_block_data ------------------------------------------------
+
+    #[test]
+    fn apply_block_data_deserializes_bulk_into_world() {
+        let mut client = detached();
+        let mut source = MapBlock::new();
+        source
+            .set_node(
+                V3S::new(1, 2, 3),
+                MapNode {
+                    param0: 300,
+                    param1: 0x3c,
+                    param2: 200,
+                },
+            )
+            .unwrap();
+        source
+            .set_node(V3S::ZERO, MapNode::new(NodeId(11)))
+            .unwrap();
+        let data = source.serialize_bulk(2, 1).unwrap();
+        assert_eq!(data.len(), 16384);
+
+        let msg = ServerMessage::BlockData(ToClientBlockData {
+            pos: V3S::new(4, 5, 6),
+            data,
+        });
+        client.apply_message(&msg).unwrap();
+
+        // El bloque se materializó en la posición del mensaje.
+        assert_eq!(client.world().block_count(), 1);
+        let block = client.world().get_block(V3S::new(4, 5, 6)).unwrap();
+        let guard = block.read().unwrap();
+        assert_eq!(guard.get_node(V3S::ZERO).unwrap(), MapNode::new(NodeId(11)));
+        assert_eq!(
+            guard.get_node(V3S::new(1, 2, 3)).unwrap(),
+            MapNode {
+                param0: 300,
+                param1: 0x3c,
+                param2: 200,
+            }
+        );
+    }
+
+    #[test]
+    fn apply_block_data_with_bad_bulk_length_fails_without_breaking() {
+        let mut client = detached();
+        let msg = ServerMessage::BlockData(ToClientBlockData {
+            pos: V3S::ZERO,
+            data: vec![0u8; 100], // no son los 16384 del bulk (2, 1)
+        });
+        let err = client.apply_message(&msg).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Map(lmap::Error::InvalidBulkLength {
+                expected: 16384,
+                got: 100
+            })
+        ));
+        // Atomicidad de lmap: el bloque quedó creado pero intacto (vacío).
+        assert_eq!(client.world().block_count(), 1);
+        let block = client.world().get_block(V3S::ZERO).unwrap();
+        let guard = block.read().unwrap();
+        assert!(guard.nodes().iter().all(|n| *n == MapNode::IGNORE));
+    }
+
+    // -- apply_add_node ----------------------------------------------------
+
+    #[test]
+    fn apply_add_node_creates_block_with_derived_local_coords() {
+        let mut client = detached();
+        let msg = ServerMessage::AddNode(ToClientAddNode {
+            // El campo `block` de lnet se ignora: se deriva de `pos`. Se
+            // envía a propósito inconsistente para probarlo.
+            block: V3S::new(9, 9, 9),
+            pos: V3S::new(20, 4, 50),
+            param0: 14,
+            param1: 1,
+            param2: 2,
+        });
+        client.apply_message(&msg).unwrap();
+
+        assert_eq!(client.world().block_count(), 1);
+        let block = client.world().get_block(V3S::new(1, 0, 3)).unwrap();
+        let guard = block.read().unwrap();
+        assert_eq!(
+            guard.get_node(V3S::new(4, 4, 2)).unwrap(),
+            MapNode {
+                param0: 14,
+                param1: 1,
+                param2: 2,
+            }
+        );
+        // Los vecinos inmediatos siguen "ignore".
+        assert_eq!(guard.get_node(V3S::new(4, 4, 3)).unwrap(), MapNode::IGNORE);
+    }
+
+    #[test]
+    fn apply_add_node_with_negative_position() {
+        // pos -1 → bloque -1, local 15 (división por piso).
+        let mut client = detached();
+        let msg = ServerMessage::AddNode(ToClientAddNode {
+            block: V3S::ZERO,
+            pos: V3S::new(-1, -16, 0),
+            param0: 7,
+            param1: 0,
+            param2: 0,
+        });
+        client.apply_message(&msg).unwrap();
+        let block = client.world().get_block(V3S::new(-1, -1, 0)).unwrap();
+        let guard = block.read().unwrap();
+        assert_eq!(
+            guard.get_node(V3S::new(15, 0, 0)).unwrap(),
+            MapNode::new(NodeId(7))
+        );
+    }
+
+    // -- apply_remove_node ------------------------------------------------
+
+    #[test]
+    fn apply_remove_node_sets_ignore_on_existing_block() {
+        let mut client = detached();
+        // Primero materializa el bloque con un nodo real.
+        let mut source = MapBlock::new();
+        source
+            .set_node(V3S::new(1, 2, 3), MapNode::new(NodeId(12)))
+            .unwrap();
+        let block_msg = ServerMessage::BlockData(ToClientBlockData {
+            pos: V3S::ZERO,
+            data: source.serialize_bulk(2, 1).unwrap(),
+        });
+        client.apply_message(&block_msg).unwrap();
+
+        // Ahora la eliminación: el nodo pasa a IGNORE y el bloque NO se
+        // elimina del mapa.
+        let remove_msg = ServerMessage::RemoveNode(ToClientRemoveNode {
+            block: V3S::ZERO,
+            pos: V3S::new(1, 2, 3),
+        });
+        client.apply_message(&remove_msg).unwrap();
+
+        assert_eq!(client.world().block_count(), 1);
+        let block = client.world().get_block(V3S::ZERO).unwrap();
+        let guard = block.read().unwrap();
+        assert_eq!(guard.get_node(V3S::new(1, 2, 3)).unwrap(), MapNode::IGNORE);
+        // El resto del bloque no se toca.
+        assert_eq!(guard.get_node(V3S::ZERO).unwrap(), MapNode::IGNORE);
+    }
+
+    #[test]
+    fn apply_remove_node_on_missing_block_is_noop() {
+        let mut client = detached();
+        let msg = ServerMessage::RemoveNode(ToClientRemoveNode {
+            block: V3S::ZERO,
+            pos: V3S::ZERO,
+        });
+        client.apply_message(&msg).unwrap();
+        // No se crea un bloque solo para vaciarlo.
+        assert_eq!(client.world().block_count(), 0);
+        assert!(client.world().get_block(V3S::ZERO).is_err());
+    }
+
+    // -- apply_message: mensajes no-mundo ---------------------------------
+
+    #[test]
+    fn apply_message_ignores_non_world_messages() {
+        let mut client = detached();
+        // Hello/Accept/Denied/Unknown no tocan el mundo ni fallan.
+        client
+            .apply_message(&ServerMessage::Hello(hello_sample()))
+            .unwrap();
+        client
+            .apply_message(&ServerMessage::Accept(accept_sample()))
+            .unwrap();
+        client
+            .apply_message(&ServerMessage::Denied(ToClientAccessDenied {
+                code: SERVER_ACCESSDENIED_SHUTDOWN,
+                reason: "bye".to_owned(),
+                reconnect: false,
+            }))
+            .unwrap();
+        client
+            .apply_message(&ServerMessage::Unknown(0x7777))
+            .unwrap();
+        assert_eq!(client.world().block_count(), 0);
+    }
+
+    // -- conexión ausente / close ------------------------------------------
+
+    #[tokio::test]
+    async fn read_without_connection_fails_cleanly() {
+        let mut client = detached();
+        assert!(!client.is_connected());
+        let err = client.read_message().await.unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        let err = client
+            .read_message_with(Duration::from_millis(10))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+    }
+
+    #[tokio::test]
+    async fn send_edit_without_connection_fails_cleanly() {
+        let mut client = detached();
+        let err = client
+            .send_edit(V3S::ZERO, "default:stone")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+    }
+
+    #[test]
+    fn close_is_idempotent() {
+        let mut client = detached();
+        client.close();
+        client.close();
+        assert!(!client.is_connected());
+    }
+
+    // -- validación del HELLO y ACCESS_DENIED ------------------------------
+
+    #[test]
+    fn validate_hello_accepts_the_phase4_subset() {
+        validate_hello(&hello_sample()).unwrap();
+    }
+
+    #[test]
+    fn validate_hello_rejects_newer_serialization() {
+        let mut hello = hello_sample();
+        hello.serialization_ver = SERIALIZATION_VERSION + 1;
+        let err = validate_hello(&hello).unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        assert!(err.to_string().contains("serialization version"));
+    }
+
+    #[test]
+    fn validate_hello_rejects_proto_out_of_range() {
+        let mut too_new = hello_sample();
+        too_new.proto_version = PROTOCOL_VERSION_MAX + 1;
+        assert!(matches!(validate_hello(&too_new), Err(Error::Protocol(_))));
+
+        let mut too_old = hello_sample();
+        too_old.proto_version = PROTOCOL_VERSION_MIN - 1;
+        assert!(matches!(validate_hello(&too_old), Err(Error::Protocol(_))));
+    }
+
+    #[test]
+    fn validate_hello_rejects_compression_and_auth_mechanisms() {
+        let mut compressed = hello_sample();
+        compressed.compression_mode = 1;
+        let err = validate_hello(&compressed).unwrap_err();
+        assert!(err.to_string().contains("compression"));
+
+        let mut srp = hello_sample();
+        srp.auth_methods = AUTH_MECHANISM_SRP;
+        let err = validate_hello(&srp).unwrap_err();
+        assert!(err.to_string().contains("auth methods"));
+    }
+
+    #[test]
+    fn access_denied_error_maps_code_and_reason() {
+        let denied = ToClientAccessDenied {
+            code: SERVER_ACCESSDENIED_SHUTDOWN,
+            reason: "server closing".to_owned(),
+            reconnect: true,
+        };
+        let err = access_denied_error(denied);
+        match err {
+            Error::AccessDenied { code, reason } => {
+                assert_eq!(code, SERVER_ACCESSDENIED_SHUTDOWN);
+                assert_eq!(reason, "server closing");
+            }
+            other => panic!("se esperaba AccessDenied, got {other:?}"),
+        }
+    }
+
+    // -- recuperación de veneno en los locks de bloque ---------------------
+
+    #[test]
+    fn write_block_recovers_from_poison() {
+        let lock = Arc::new(RwLock::new(MapBlock::new()));
+        {
+            let mut guard = lock.write().unwrap();
+            guard.set_node(V3S::ZERO, MapNode::new(NodeId(5))).unwrap();
+        }
+        // Envenenar el lock desde otro hilo: paniquea teniéndolo.
+        let poison_arc = Arc::clone(&lock);
+        let handle = std::thread::spawn(move || {
+            let _guard = poison_arc.write().unwrap();
+            panic!("pánico simulado con el lock tomado");
+        });
+        let _ = handle.join(); // Err: el hilo hijo paniqueó; el lock queda envenenado.
+
+        // write_block debe recuperar el estado en vez de paniquear.
+        let guard = write_block(&lock);
+        assert_eq!(guard.get_node(V3S::ZERO).unwrap(), MapNode::new(NodeId(5)));
+    }
+}

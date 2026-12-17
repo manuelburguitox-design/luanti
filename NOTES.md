@@ -566,6 +566,30 @@ Comandos de edición de nodos:
   Actions; el workspace principal estaba en desarrollo por los agentes de
   `lmods`/`lclient`).
 
+### Crate `lclient` — fase 4 (2026-12-17)
+
+Cliente headless (el renderizador GPU se difiere a fase 5 — este entorno
+no tiene display):
+
+- `Client::connect` hace el handshake completo: `TOSERVER_INIT` →
+  `TOCLIENT_HELLO` (validado en el cliente: ser_ver, rango proto,
+  compresión, auth NONE; `ACCESS_DENIED` → `Error::AccessDenied`) →
+  `TOCLIENT_AUTH_ACCEPT` (guarda map_seed/intervalo) → `TOSERVER_INIT2`
+  (`lang: None`, formato 5.7.0). `send_edit` manda `TOSERVER_EDIT_NODE`
+  (0x8001) contra la API real de `lnet` (commit `ee1bfc8`).
+- Mundo local: `BLOCKDATA` → `deserialize_bulk(2,1)` → `Map` local;
+  `ADDNODE` deriva el bloque con `div_euclid(16)` y lo aplica (crea el
+  bloque si falta; tests con negativos y extremos `i16`, sin desbordar);
+  `REMOVENODE` escribe `MapNode::IGNORE` (el bloque no se elimina — el
+  subset está documentado en el código).
+- Framing propio (`framing.rs`): prefijo `u16` BE sin depender de
+  `lserver` (unificar en `lnet` = fase 5). Timeouts en todo
+  (`read_timeout`): servidor mudo → `Error::Timeout` sin colgar, y el
+  timeout cierra la conexión (un frame a medias desincronizaría el
+  stream; buffering reanudable diferido).
+- Filtro de calidad: 46 tests (39 unitarios + 5 integración con servidor
+  mock autoproducido + 2 doctests), clippy 0 warnings, fmt OK.
+
 ## Plan de migración (fases)
 
 - [x] Fase 0: backups, vaciado del repo viejo y fork.

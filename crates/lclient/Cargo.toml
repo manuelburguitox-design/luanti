@@ -1,0 +1,20 @@
+[package]
+name = "lclient"
+description = "Cliente headless del motor Luanti en Rust: handshake TCP completo, recepción y aplicación del mundo (bloques y nodos) y envío de ediciones de nodo (fase 4; el renderizador GPU se difiere a la fase 5)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lcore = { path = "../lcore" }
+lmap = { path = "../lmap" }
+lnet = { path = "../lnet" }
+# Runtime async: TCP del cliente, timeouts de lectura y tests con servidor
+# mock (las mismas features que usa el resto del workspace).
+tokio = { workspace = true }
+# Logs estructurados del handshake y del bucle de recepción (misma política
+# que lserver: los errores se loguean, nunca hay pánico).
+tracing = { workspace = true }
+# Errores tipados del cliente (mismo estilo que lmap::Error).
+thiserror = { workspace = true }
