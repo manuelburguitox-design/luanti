@@ -1,0 +1,12 @@
+[package]
+name = "lmap"
+description = "Mapa de voxels del motor Luanti en Rust: bloques cúbicos 16³ con nodos de 3 parámetros, registro de contenidos y almacenamiento esparso"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lcore = { path = "../lcore" }
+serde = { workspace = true }
+thiserror = { workspace = true }

@@ -74,6 +74,26 @@ fork.
   (ownership por crate, filtros de calidad: tests, clippy sin warnings, sin
   stubs, sin `unwrap` en libs).
 
+### Crate `lmap` (2026-12-17)
+
+Mapa de voxels: MapBlock 16³, registro de contenidos, Map esparso.
+
+- **Índice de nodo**: prevalece el upstream `src/mapblock.h` —
+  `z*256 + y*16 + x` (`ystride=16`, `zstride=256`). El contrato de
+  `AGENTS.md` sugería otro orden; se verificó la fuente upstream y el código
+  documenta la corrección. Lección: cuando el contrato y upstream discrepan,
+  manda upstream (`AGENTS.md` §4).
+- **`Error` propio de `lmap`**: `lcore::Error` no tiene variante "contenido
+  duplicado"; en vez de modificar `lcore` (ya commiteado), `lmap` define un
+  enum con los mismos mensajes más `DuplicateContent`, con
+  `#[from] lcore::Error`.
+- **`NodeId 0 = "ignore"`** (contrato de `lcore`) difiere de upstream
+  (`CONTENT_IGNORE=127`, `CONTENT_AIR=126`, `CONTENT_UNKNOWN=125` en
+  `src/mapnode.h`). Documentado en el código; se revisitará en fase 2 por
+  compatibilidad de protocolo.
+- Filtro de calidad: 19 tests unitarios + 1 doctest, clippy 0 warnings,
+  fmt OK.
+
 ## Plan de migración (fases)
 
 - [x] Fase 0: backups, vaciado del repo viejo y fork.
