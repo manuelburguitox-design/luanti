@@ -1,0 +1,752 @@
+//! Integración de mods del servidor (fase 4): hilo dedicado, host y difusión.
+//!
+//! # Por qué un hilo dedicado
+//!
+//! [`lmods::ModInstance`] NO es `Send` (`luau::Lua` usa `Rc` internos), así
+//! que el [`lmods::ModRegistry`] y sus instancias deben vivir en un único
+//! hilo. Este módulo lanza un `std::thread` dedicado (`"lserver-mods"`) que
+//! **posee el registro**; el resto del servidor se comunica con él por
+//! [`ModTask`] (canal `std::sync::mpsc`: los DATOS son `Send`, las
+//! instancias no). La ejecución de comandos (`SetNode`, `ScheduleTimer`,…)
+//! y las consultas síncronas (`GetNode`, `GetTime`) ocurren en ese hilo
+//! contra el [`crate::Inner`] compartido (`Map` y `NodeTimers` detrás de
+//! `Mutex`, `Send + Sync`) y el canal de difusión
+//! ([`tokio::sync::broadcast`], `Send`).
+//!
+//! # Ciclo de vida
+//!
+//! 1. [`Server::run`](crate::Server::run) lanza el hilo ANTES del bucle de
+//!    aceptación (decisión: los constructores `new`/`bind` NO lanzan hilos;
+//!    `run` es el arranque del ciclo de vida).
+//! 2. El hilo crea el [`ModRegistry`] con [`lmods::luau::LuauRuntime::default`]
+//!    y [`ServerHost`], hace `load_all` (un directorio ausente o un mod roto
+//!    se loguean y el servidor sigue SIN ese mod — el arranque nunca falla
+//!    por mods), despacha [`lmods::ModEvent::Init`] a todos y drena los
+//!    comandos encolados por `on_init`. Loguea los nombres cargados.
+//! 3. Bucle: recibe [`ModTask`] (con cortes de 50 ms para poder revisar el
+//!    watcher) y sondea al [`lmods::watcher::ModWatcher`] (hot reload).
+//! 4. Shutdown: [`Server::run`] envía [`ModTask::Shutdown`] y espera el join
+//!    (vía `spawn_blocking`); el hilo despacha [`lmods::ModEvent::Shutdown`]
+//!    a los scripts y termina.
+//!
+//! # Comandos de los mods
+//!
+//! Tras cada evento despachado, el hilo drena
+//! [`lmods::ModRegistry::drain_all_commands`] y ejecuta cada orden con
+//! [`ModHostAccess::execute_command`] de [`ServerHost`] (segunda barrera de
+//! capacidad + aplicación al mundo). [`ServerHost::query`] responde las
+//! consultas síncronas (`GetNode` lee el `Map`; `GetTime` lee el reloj de
+//! [`lmap::NodeTimers`]).
+//!
+//! # Hot reload (convención documentada)
+//!
+//! El watcher (notify 9 con fallback a polling, ver
+//! [`lmods::watcher::ModWatcher`]) reporta nombres de mods cambiados; el hilo
+//! llama a [`lmods::ModRegistry::reload`], que despacha `Shutdown` a la
+//! instancia VIEJA y crea la nueva, y DESPUÉS el hilo despacha
+//! [`lmods::ModEvent::Reload`] a la instancia NUEVA (convención: `Reload`
+//! tras el swap, no `Init` — el script recién creado puede reaccionar al
+//! cambio). Si el reload falla (script roto), la instancia anterior queda
+//! intacta (garantía de `ModRegistry::reload`) y se loguea.
+//!
+//! # Difusión
+//!
+//! Los `SetNode` ejecutados se difunden con `TOCLIENT_ADDNODE` por el canal
+//! [`Inner::broadcast`](crate::server::Inner) del servidor (las conexiones
+//! lo escriben en sus sockets; ver `outbound_pump` en `crate::server`). El
+//! chat por cable se difiere a la fase 5: el subset de `lnet` no define
+//! mensaje de chat, así que `ModCommand::Chat` solo se loguea.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use lcore::{NodeId, V3S};
+use lmods::api::{ModCommand, ModEvent, ModQuery, ModQueryResult};
+use lmods::luau::LuauRuntime;
+use lmods::manifest::Capability;
+use lmods::registry::ModRegistry;
+use lmods::runtime::ModHostAccess;
+use lmods::watcher::{ModWatcher, DEFAULT_POLL_INTERVAL};
+use tracing::{debug, info, warn};
+
+use crate::server::{
+    apply_node, broadcast_node, lock_map, lock_shared, lock_timers, read_block, resolve_content,
+    split_node_position, Inner,
+};
+use crate::timers;
+
+/// Corto de bloqueo del bucle del hilo de mods: procesa tareas y sondea el
+/// watcher con esta latencia máxima (el watcher ya trae su propio debounce).
+const MOD_THREAD_SLICE: Duration = Duration::from_millis(50);
+
+/// Tarea que el resto del servidor envía al hilo dedicado de mods.
+///
+/// Los datos viajan por `std::sync::mpsc` (sin bloqueo: el canal es
+/// acotado-por-demanda y el hilo lo drena en ≤ [`MOD_THREAD_SLICE`]); las
+/// instancias de mods NUNCA cruzan el canal (no son `Send`).
+#[derive(Clone, Debug)]
+pub(crate) enum ModTask {
+    /// Un node timer expiró en `pos` (el loop de tick lo dispara): el hilo
+    /// despacha [`ModEvent::Timer`] a los mods y drena sus comandos.
+    Timer {
+        /// Posición del nodo cuyo timer expiró.
+        pos: V3S,
+    },
+    /// Apagado: despachar [`ModEvent::Shutdown`] a los mods y terminar.
+    Shutdown,
+}
+
+/// Manija del hilo dedicado de mods que guarda [`Server`].
+///
+/// Permite enviar [`ModTask`] (clon del sender) y detener el hilo de forma
+/// coordinada al apagar el servidor.
+pub(crate) struct ModThreadHandle {
+    tx: Sender<ModTask>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl ModThreadHandle {
+    /// Clon del sender de tareas (lo recibe el loop de tick de mundo).
+    pub(crate) fn sender(&self) -> Sender<ModTask> {
+        self.tx.clone()
+    }
+
+    /// Detiene el hilo: envía [`ModTask::Shutdown`] y espera el join.
+    ///
+    /// El hilo termina en ≤ [`MOD_THREAD_SLICE`] + el tiempo de despachar
+    /// `Shutdown` a los scripts; se llama desde `spawn_blocking` (el join no
+    /// bloquea el runtime de tokio). Si el hilo ya murió (p. ej. fallo de
+    /// spawn), `join` es `None` y el envío simplemente falla (logueado).
+    pub(crate) fn stop(mut self) {
+        if let Err(err) = self.tx.send(ModTask::Shutdown) {
+            debug!(%err, "el hilo de mods ya no acepta Shutdown");
+        }
+        if let Some(join) = self.join.take() {
+            if let Err(err) = join.join() {
+                // El pánico de un hilo viaja como `Box<dyn Any + Send>` (sin
+                // Display): se loguea con formato de depuración.
+                warn!(err = ?err, "el hilo de mods terminó con pánico");
+            }
+        }
+    }
+}
+
+/// Acceso del servidor a los mods: ejecuta comandos y responde consultas.
+///
+/// Vive en el hilo dedicado de mods (lo invoca el runtime durante
+/// `dispatch_event` y el drenaje) pero toca el estado compartido del
+/// servidor: [`Inner`] es `Send + Sync` (mapa y timers detrás de `Mutex`,
+/// difusión `broadcast`). Además guarda las capacidades declaradas por cada
+/// mod cargado ([`Self::capabilities`]) para la **segunda barrera** de
+/// comandos: el runtime ya filtra los comandos sin capacidad antes de
+/// encolarlos, y [`ModHostAccess::execute_command`] la vuelve a comprobar
+/// antes de aplicar (defensa en profundidad, contrato de `lmods`).
+pub(crate) struct ServerHost {
+    inner: Arc<Inner>,
+    /// Capacidades declaradas por mod (actualizadas por el hilo de mods
+    /// después de cada `load`/`reload` exitoso; un mod ausente se deniega:
+    /// default seguro). Detrás de `Mutex` con recuperación de veneno
+    /// (misma política que el resto del servidor).
+    capabilities: Mutex<HashMap<String, Vec<Capability>>>,
+}
+
+impl ServerHost {
+    /// Crea el host sobre el estado compartido del servidor.
+    pub(crate) fn new(inner: Arc<Inner>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            capabilities: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Registra (o actualiza) las capacidades declaradas de un mod.
+    ///
+    /// Lo llama el hilo de mods después de cargar o recargar el mod con
+    /// éxito; es la fuente de la segunda barrera de comandos.
+    pub(crate) fn remember_capabilities(&self, mod_name: &str, capabilities: Vec<Capability>) {
+        lock_shared("capacidades de mods", &self.capabilities)
+            .insert(mod_name.to_owned(), capabilities);
+    }
+
+    /// Segunda barrera: ¿el mod declara la capacidad requerida?
+    fn has_capability(&self, mod_name: &str, capability: Capability) -> bool {
+        let caps = lock_shared("capacidades de mods", &self.capabilities);
+        caps.get(mod_name)
+            .is_some_and(|list| list.contains(&capability))
+    }
+
+    /// Nombre del contenido en `pos` (consulta `GetNode`).
+    ///
+    /// [`ModQueryResult::NotFound`] si el bloque no existe, el nodo es
+    /// [`NodeId::IGNORE`] o el contenido no está registrado en el registro
+    /// del servidor; si no, el nombre sale del registro de contenidos.
+    fn get_node(&self, pos: V3S) -> ModQueryResult {
+        let (block_pos, local) = split_node_position(pos);
+        let block = {
+            let map = lock_map(&self.inner.map);
+            match map.get_block(block_pos) {
+                Ok(block) => block,
+                // Bloque inexistente: no hay nada que leer (no se crea).
+                Err(_) => return ModQueryResult::NotFound,
+            }
+        };
+        let node = match read_block(&block).get_node(local) {
+            Ok(node) => node,
+            Err(err) => {
+                debug!(%pos, %err, "lectura de nodo fuera de rango en consulta de mod");
+                return ModQueryResult::NotFound;
+            }
+        };
+        if node.content() == NodeId::IGNORE {
+            return ModQueryResult::NotFound;
+        }
+        match self.inner.contents.get(node.content()) {
+            Ok(definition) => ModQueryResult::Node(definition.name.clone()),
+            Err(err) => {
+                // Contenido no registrado en un nodo del mapa: caso raro
+                // (edición externa); se loguea y se reporta "no encontrado".
+                debug!(%pos, content = ?node.content(), %err, "contenido no registrado en consulta");
+                ModQueryResult::NotFound
+            }
+        }
+    }
+}
+
+impl ModHostAccess for ServerHost {
+    fn execute_command(&self, mod_name: &str, cmd: ModCommand) -> lmods::Result<()> {
+        // Segunda barrera de capacidad (defensa en profundidad): el runtime
+        // ya filtró los comandos sin capacidad antes de encolarlos; aquí se
+        // vuelve a comprobar contra las capacidades declaradas del mod.
+        let capability = cmd.capability();
+        if !self.has_capability(mod_name, capability) {
+            warn!(
+                mod = mod_name,
+                %capability,
+                "comando de mod denegado: capacidad no declarada (segunda barrera)"
+            );
+            // Se devuelve Ok: la orden fue "atendida" (denegada y logueada);
+            // lmods::Error no tiene variante para fallos del host (ver el
+            // reporte de la fase 4) y loguear + seguir es la política de
+            // aislamiento de lmods (un mod no tumbara al resto).
+            return Ok(());
+        }
+        match cmd {
+            ModCommand::SetNode { pos, content } => {
+                let Some(id) = resolve_content(&self.inner, &content) else {
+                    warn!(
+                        mod = mod_name,
+                        %pos,
+                        content = %content,
+                        "SetNode denegado: contenido no registrado"
+                    );
+                    return Ok(());
+                };
+                debug!(mod = mod_name, %pos, %content, ?id, "SetNode de mod aplicado");
+                apply_node(&self.inner, pos, id);
+                broadcast_node(&self.inner, pos, id);
+            }
+            ModCommand::ScheduleTimer { pos, delay } => {
+                if let Err(err) = timers::schedule(&self.inner, pos, delay) {
+                    warn!(mod = mod_name, %pos, delay, %err, "ScheduleTimer rechazado");
+                }
+            }
+            ModCommand::Chat { message } => {
+                // La difusión de chat por cable se difiere a la fase 5: el
+                // subset de lnet no define mensaje de chat (ver NOTES.md).
+                // Por ahora el chat de los mods solo se loguea.
+                info!(mod = mod_name, %message, "chat de mod (difusión por cable: fase 5)");
+            }
+            ModCommand::Log { message } => {
+                info!(mod = mod_name, %message, "log de mod");
+            }
+        }
+        Ok(())
+    }
+
+    fn query(&self, mod_name: &str, q: &ModQuery) -> ModQueryResult {
+        let result = match q {
+            ModQuery::GetNode { pos } => self.get_node(*pos),
+            ModQuery::GetTime => {
+                // Reloj de mundo: el mismo que avanza el loop de tick.
+                ModQueryResult::Time(lock_timers(&self.inner.timers).time())
+            }
+        };
+        // Traza de auditoría de las consultas síncronas de los mods.
+        debug!(mod = mod_name, ?result, "consulta de mod resuelta");
+        result
+    }
+}
+
+/// Lanza el hilo dedicado de mods para el estado compartido dado.
+///
+/// Carga los mods de `inner.config.mods_dir` de forma ASÍNCRONA (el hilo
+/// loguea los nombres cargados al terminar; `run` solo loguea el lanzamiento
+/// — decisión documentada en la cabecera del módulo: no se bloquea el
+/// arranque esperando la carga). Un directorio ausente o ilegible se loguea
+/// y el servidor sigue sin mods.
+///
+/// El watcher de hot reload se intenta con notify 9
+/// ([`ModWatcher::spawn`]); si el backend falla (entornos sin inotify) se
+/// reintenta con el watcher de polling ([`ModWatcher::spawn_polling`]) y, si
+/// este también falla, el servidor sigue con hot reload desactivado (logueado).
+pub(crate) fn spawn_mod_thread(inner: &Arc<Inner>) -> ModThreadHandle {
+    let host = ServerHost::new(Arc::clone(inner));
+    let dir = inner.config.mods_dir.clone();
+    let watcher = spawn_watcher(&dir);
+    let (tx, rx) = mpsc::channel();
+
+    let thread_host = Arc::clone(&host);
+    let thread_dir = dir.clone();
+    let join = std::thread::Builder::new()
+        .name("lserver-mods".into())
+        .spawn(move || mod_thread_loop(thread_host, thread_dir, rx, watcher));
+
+    match join {
+        Ok(join) => ModThreadHandle {
+            tx,
+            join: Some(join),
+        },
+        Err(err) => {
+            // El SO no pudo crear el hilo: el servidor sigue sin mods
+            // (logueado). El sender existe pero su receptor murió: los
+            // envíos posteriores fallarán y se loguean.
+            warn!(%err, dir = %dir.display(), "no se pudo lanzar el hilo de mods; el servidor sigue sin mods");
+            ModThreadHandle { tx, join: None }
+        }
+    }
+}
+
+/// Crea el watcher de hot reload: notify 9 y, si falla, polling.
+fn spawn_watcher(dir: &std::path::Path) -> Option<ModWatcher> {
+    match ModWatcher::spawn(dir.to_path_buf()) {
+        Ok(watcher) => Some(watcher),
+        Err(err) => {
+            warn!(%err, "el watcher event-driven falló; se intenta el de polling");
+            match ModWatcher::spawn_polling(dir.to_path_buf(), DEFAULT_POLL_INTERVAL) {
+                Ok(watcher) => {
+                    info!("hot reload de mods activo con polling");
+                    Some(watcher)
+                }
+                Err(err) => {
+                    warn!(%err, "sin watcher de archivos: hot reload desactivado");
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Bucle del hilo dedicado de mods: carga, lifecycle y tareas.
+///
+/// `host` mantiene vivo el estado compartido del servidor (mapa, timers,
+/// difusión) que las VMs tocan a través de [`ModHostAccess`]; el registro
+/// (y las VMs Luau, atadas a este hilo) nace y muere aquí.
+fn mod_thread_loop(
+    host: Arc<ServerHost>,
+    dir: PathBuf,
+    rx: Receiver<ModTask>,
+    watcher: Option<ModWatcher>,
+) {
+    let mut registry = ModRegistry::new(
+        Arc::new(LuauRuntime::default()),
+        Arc::clone(&host) as Arc<dyn ModHostAccess>,
+        dir.clone(),
+    );
+
+    // Carga inicial: un directorio ausente/ilegible o un mod roto se
+    // loguean y el servidor sigue (con los mods que sí cargaron).
+    match registry.load_all() {
+        Ok(count) => info!(
+            count,
+            runtime = registry.runtime_name(),
+            "mods cargados del directorio"
+        ),
+        Err(err) => warn!(
+            %err,
+            dir = %dir.display(),
+            "no se pudo leer el directorio de mods; el servidor sigue sin mods"
+        ),
+    }
+    let names = registry.loaded_names();
+    info!(mods = ?names, "mods activos");
+    for name in &names {
+        if let Some(loaded) = registry.get(name) {
+            host.remember_capabilities(name, loaded.manifest().capabilities.clone());
+        }
+    }
+
+    // Init a todos + drenaje de las órdenes encoladas por on_init.
+    if let Err(err) = registry.dispatch_event(&ModEvent::Init) {
+        warn!(%err, "errores despachando ModEvent::Init");
+    }
+    drain_and_execute(&mut registry, &host);
+
+    // Bucle de tareas: recv con corto para sondea el watcher.
+    loop {
+        let mut quit = false;
+        match rx.recv_timeout(MOD_THREAD_SLICE) {
+            Ok(ModTask::Timer { pos }) => {
+                if let Err(err) = registry.dispatch_event(&ModEvent::Timer { pos }) {
+                    warn!(%pos, %err, "errores despachando ModEvent::Timer");
+                }
+                drain_and_execute(&mut registry, &host);
+            }
+            Ok(ModTask::Shutdown) => {
+                debug!("shutdown recibido en el hilo de mods");
+                quit = true;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                debug!("canal de tareas cerrado; el hilo de mods termina");
+                quit = true;
+            }
+        }
+
+        // Hot reload: el watcher reporta mods cambiados (su propio hilo
+        // trae el debounce); se procesan aquí, en el hilo que posee el
+        // registro.
+        if let Some(watcher) = &watcher {
+            while let Some(name) = watcher.try_recv() {
+                reload_mod(&mut registry, &host, &name);
+            }
+        }
+
+        if quit {
+            break;
+        }
+    }
+
+    // Shutdown: best effort a los scripts (el error se loguea; las
+    // instancias mueran o no, el estado del mundo vive en Rust).
+    if let Err(err) = registry.dispatch_event(&ModEvent::Shutdown) {
+        warn!(%err, "errores despachando ModEvent::Shutdown");
+    }
+    info!("hilo de mods detenido");
+    // `host` se suelta aquí: el registro (y las VMs Luau) mueren con el
+    // hilo, que es su único hilo legítimo.
+}
+
+/// Recarga un mod (hot reload) y despacha [`ModEvent::Reload`] a la nueva
+/// instancia (convención documentada en la cabecera del módulo).
+///
+/// Si el reload falla (archivos rotos o script que no compila), la instancia
+/// anterior queda intacta (garantía de [`ModRegistry::reload`]) y el error se
+/// loguea. Después del drenaje, las capacidades declaradas se actualizan.
+fn reload_mod(registry: &mut ModRegistry, host: &ServerHost, name: &str) {
+    info!(mod = name, "recargando mod (hot reload)");
+    if let Err(err) = registry.reload(name) {
+        warn!(mod = name, %err, "reload fallido; se conserva la instancia anterior");
+        return;
+    }
+    if let Some(loaded) = registry.get(name) {
+        host.remember_capabilities(name, loaded.manifest().capabilities.clone());
+    }
+    // Convención: Reload (no Init) a la instancia NUEVA tras el swap.
+    if let Some(instance) = registry.instance_mut(name) {
+        if let Err(err) = instance.dispatch_event(&ModEvent::Reload) {
+            warn!(mod = name, %err, "errores despachando ModEvent::Reload");
+        }
+    }
+    drain_and_execute(registry, host);
+}
+
+/// Drena la cola de comandos de todos los mods y ejecuta cada orden con el
+/// host (que revalida la capacidad: segunda barrera).
+fn drain_and_execute(registry: &mut ModRegistry, host: &ServerHost) {
+    for (mod_name, cmd, capability) in registry.drain_all_commands() {
+        if let Err(err) = host.execute_command(&mod_name, cmd) {
+            warn!(mod = %mod_name, %capability, %err, "error ejecutando comando de mod");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ServerConfig;
+    use lcore::NodeId;
+
+    /// `Inner` de prueba sin mods (registro vacío).
+    fn test_inner() -> Arc<Inner> {
+        Arc::new(Inner::new(ServerConfig::with_port(0)))
+    }
+
+    /// Segunda barrera: un mod SIN la capacidad `node_edit` que intente
+    /// `SetNode` queda denegado (logueado, `Ok`) y el mapa no cambia.
+    #[test]
+    fn host_denies_set_node_without_capability() {
+        let inner = test_inner();
+        let host = ServerHost::new(Arc::clone(&inner));
+        host.remember_capabilities("sin_edit", vec![Capability::ServerLog]);
+
+        host.execute_command(
+            "sin_edit",
+            ModCommand::SetNode {
+                pos: V3S::new(1, 2, 3),
+                content: "stone".to_owned(),
+            },
+        )
+        .expect("la denegación no es un error del host");
+
+        // El mapa quedó intacto (ningún bloque creado).
+        assert_eq!(lock_map(&inner.map).block_count(), 0);
+    }
+
+    /// Un mod cuyo nombre no está registrado (capacidades desconocidas) se
+    /// deniega por defecto (default seguro).
+    #[test]
+    fn host_denies_unknown_mod() {
+        let inner = test_inner();
+        let host = ServerHost::new(inner);
+        host.execute_command(
+            "fantasma",
+            ModCommand::SetNode {
+                pos: V3S::ZERO,
+                content: "stone".to_owned(),
+            },
+        )
+        .expect("denegado sin pánico");
+    }
+
+    /// Con la capacidad correcta, `SetNode` aplica el nodo al mapa Y difunde
+    /// el frame ADDNODE por el canal del servidor.
+    #[test]
+    fn host_set_node_applies_and_broadcasts() {
+        let inner = test_inner();
+        let host = ServerHost::new(Arc::clone(&inner));
+        host.remember_capabilities("editor", vec![Capability::NodeEdit]);
+        let mut rx = inner.broadcast.subscribe();
+
+        let pos = V3S::new(8, 60, 8);
+        host.execute_command(
+            "editor",
+            ModCommand::SetNode {
+                pos,
+                content: "stone".to_owned(),
+            },
+        )
+        .expect("comando con capacidad");
+
+        // El nodo quedó en el mapa.
+        let (block_pos, local) = split_node_position(pos);
+        let block = lock_map(&inner.map)
+            .get_block(block_pos)
+            .expect("bloque creado");
+        assert_eq!(
+            read_block(&block)
+                .get_node(local)
+                .expect("coordenada")
+                .content(),
+            lworldgen::ID_STONE
+        );
+        // Y se difundió el ADDNODE.
+        let frame = rx.try_recv().expect("ADDNODE difundido");
+        let (cmd, payload) = lnet::decode_frame(&frame).expect("frame");
+        assert_eq!(cmd, lnet::TOCLIENT_ADDNODE);
+        let message: lnet::ToClientAddNode = lnet::decode_message(&payload).expect("payload");
+        assert_eq!(message.pos, pos);
+        assert_eq!(NodeId(message.param0), lworldgen::ID_STONE);
+    }
+
+    /// `SetNode` con contenido desconocido: denegado (mapa intacto, nada
+    /// difundido) sin paniquear.
+    #[test]
+    fn host_set_node_rejects_unknown_content() {
+        let inner = test_inner();
+        let host = ServerHost::new(Arc::clone(&inner));
+        host.remember_capabilities("editor", vec![Capability::NodeEdit]);
+        let mut rx = inner.broadcast.subscribe();
+
+        host.execute_command(
+            "editor",
+            ModCommand::SetNode {
+                pos: V3S::ZERO,
+                content: "contenido_fantasma".to_owned(),
+            },
+        )
+        .expect("denegado sin pánico");
+        assert_eq!(lock_map(&inner.map).block_count(), 0);
+        assert!(rx.try_recv().is_err(), "nada difundido");
+    }
+
+    /// `ScheduleTimer` con capacidad `timers` programa en el registro de
+    /// node timers del servidor.
+    #[test]
+    fn host_schedule_timer_adds_node_timer() {
+        let inner = test_inner();
+        let host = ServerHost::new(Arc::clone(&inner));
+        host.remember_capabilities("timerito", vec![Capability::Timers]);
+
+        host.execute_command(
+            "timerito",
+            ModCommand::ScheduleTimer {
+                pos: V3S::new(1, 1, 1),
+                delay: 2.0,
+            },
+        )
+        .expect("comando con capacidad");
+        assert_eq!(lock_timers(&inner.timers).len(), 1);
+    }
+
+    /// Consulta `GetTime`: el reloj de mundo de `NodeTimers`.
+    #[test]
+    fn host_query_get_time_reads_world_clock() {
+        let inner = test_inner();
+        let host = ServerHost::new(Arc::clone(&inner));
+        lock_timers(&inner.timers)
+            .advance(1.5)
+            .expect("delta válido");
+        assert_eq!(
+            host.query("cualquiera", &ModQuery::GetTime),
+            ModQueryResult::Time(1.5)
+        );
+    }
+
+    /// Consulta `GetNode`: nombre del contenido en el mapa; `NotFound` si el
+    /// bloque no existe o el nodo es IGNORE.
+    #[test]
+    fn host_query_get_node_reads_map() {
+        let inner = test_inner();
+        let host = ServerHost::new(Arc::clone(&inner));
+
+        // Bloque inexistente → NotFound.
+        assert_eq!(
+            host.query(
+                "lector",
+                &ModQuery::GetNode {
+                    pos: V3S::new(9, 9, 9)
+                }
+            ),
+            ModQueryResult::NotFound
+        );
+
+        // Bloque con piedra en (0,0,0) → el nombre sale del registro.
+        let block = {
+            let mut map = lock_map(&inner.map);
+            map.get_or_create_block(V3S::ZERO)
+        };
+        crate::server::write_block(&block)
+            .set_node(V3S::ZERO, lmap::MapNode::new(lworldgen::ID_STONE))
+            .expect("coordenada válida");
+        assert_eq!(
+            host.query("lector", &ModQuery::GetNode { pos: V3S::ZERO }),
+            ModQueryResult::Node("stone".to_owned())
+        );
+
+        // Nodo IGNORE → NotFound.
+        crate::server::write_block(&block)
+            .set_node(V3S::new(1, 0, 0), lmap::MapNode::IGNORE)
+            .expect("coordenada válida");
+        assert_eq!(
+            host.query(
+                "lector",
+                &ModQuery::GetNode {
+                    pos: V3S::new(1, 0, 0)
+                }
+            ),
+            ModQueryResult::NotFound
+        );
+    }
+
+    /// El hilo dedicado de mods completo con un mod Luau real: `on_init`
+    /// encola `schedule_timer`, el hilo lo ejecuta contra los node timers;
+    /// después un `ModTask::Timer` dispara `on_timer`, que encola `set_node`,
+    /// y el nodo queda en el mapa + difundido.
+    #[test]
+    fn mod_thread_lifecycle_with_real_luau_mod() {
+        let dir = std::env::temp_dir().join(format!("lserver-mods-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("timerito")).expect("crear dir del mod");
+        std::fs::write(
+            dir.join("timerito/mod.toml"),
+            "name = \"timerito\"\ncapabilities = [\"node_edit\", \"timers\", \"server_log\"]\nscripts = [\"init.luau\"]",
+        )
+        .expect("escribir manifest");
+        std::fs::write(
+            dir.join("timerito/init.luau"),
+            r#"
+return {
+    on_init = function()
+        host.command("log", "timerito listo")
+        host.command("schedule_timer", 3, 4, 5, 0.5)
+    end,
+    on_timer = function(x, y, z)
+        host.command("set_node", x, y, z, "stone")
+    end,
+}
+"#,
+        )
+        .expect("escribir script");
+
+        let inner = test_inner();
+        // Sin watcher (el test controla los eventos a mano).
+        let (tx, rx) = mpsc::channel();
+        let host = ServerHost::new(Arc::clone(&inner));
+        let cleanup_dir = dir.clone();
+        let handle_thread = std::thread::spawn({
+            let host = Arc::clone(&host);
+            move || mod_thread_loop(host, dir, rx, None)
+        });
+
+        // El hilo carga el mod y ejecuta el schedule_timer de on_init.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while lock_timers(&inner.timers).is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "el schedule_timer de on_init nunca llegó a los node timers"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(lock_timers(&inner.timers).len(), 1);
+
+        // Suscripción a la difusión ANTES de disparar el timer: así el
+        // frame del set_node de on_timer llega seguro (sin carrera de
+        // subscribe-vs-send).
+        let pos = V3S::new(3, 4, 5);
+        let mut rx_broadcast = inner.broadcast.subscribe();
+        tx.send(ModTask::Timer { pos }).expect("tarea enviada");
+
+        // on_timer encola set_node → el hilo lo aplica y difunde. El test
+        // es un `#[test]` normal (no async), así que sondea con try_recv.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let frame = loop {
+            match rx_broadcast.try_recv() {
+                Ok(frame) => break frame,
+                Err(_) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "el set_node de on_timer nunca se difundió"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        };
+        let (cmd, payload) = lnet::decode_frame(&frame).expect("frame");
+        assert_eq!(cmd, lnet::TOCLIENT_ADDNODE);
+        let message: lnet::ToClientAddNode = lnet::decode_message(&payload).expect("payload");
+        assert_eq!(message.pos, pos);
+        assert_eq!(NodeId(message.param0), lworldgen::ID_STONE);
+        // Y el nodo quedó aplicado en el mapa del servidor.
+        let (block_pos, local) = split_node_position(pos);
+        let block = lock_map(&inner.map)
+            .get_block(block_pos)
+            .expect("bloque creado por el mod");
+        assert_eq!(
+            read_block(&block)
+                .get_node(local)
+                .expect("coordenada")
+                .content(),
+            lworldgen::ID_STONE
+        );
+
+        // Parada coordinada: Shutdown despacha on_shutdown y el hilo muere.
+        drop(rx_broadcast);
+        tx.send(ModTask::Shutdown).expect("shutdown enviado");
+        handle_thread.join().expect("el hilo no debe paniquear");
+        let _ = std::fs::remove_dir_all(&cleanup_dir);
+    }
+}

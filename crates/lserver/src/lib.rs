@@ -6,7 +6,7 @@
 //! el almacenamiento lateral de luz solar `llight`) y atiende conexiones de
 //! clientes.
 //!
-//! ## Protocolo de conexión (fase 3)
+//! ## Protocolo de conexión (fases 3-4)
 //!
 //! Sobre TCP viajan los *frames* de `lnet`: `u16` big-endian (id de comando)
 //! seguido del payload `bincode` (ver [`lnet::encode_frame`]). Para delimitar
@@ -37,13 +37,42 @@
 //!    (generación paralela con rayon —[`lworldgen::TerrainGenerator::generate_blocks_parallel`]—,
 //!    luz solar lateral con [`llight`] y bloques reutilizados entre
 //!    conexiones) cuando `ServerConfig::gen_radius > 0` (ver [`streaming`]).
-//! 4. Tras el handshake el subset no define más comandos: cualquier frame
-//!    posterior cierra la conexión.
+//! 4. Tras el handshake, `TOSERVER_EDIT_NODE` (extensión `0x8001`, fase 4):
+//!    el servidor resuelve el nombre del contenido contra su registro,
+//!    aplica el nodo al `Map` (creando el bloque si falta) y difunde
+//!    `TOCLIENT_ADDNODE` a TODOS los clientes suscritos (el editor
+//!    incluido). Las denegaciones (contenido desconocido) son silenciosas
+//!    para el cliente y se loguean (decisión documentada en `lnet`).
+//!    Cualquier otro frame posterior cierra la conexión.
 //!
 //! Ante un frame malformado, un payload inválido, un id de comando
 //! desconocido o un error de decoding, la conexión se cierra limpiamente: el
 //! error se loguea con `tracing` y la tarea muere sola. El servidor
 //! **nunca** hace pánico por datos de un cliente.
+//!
+//! ## Mods y difusión (fase 4)
+//!
+//! * **Hilo dedicado de mods**: [`Server::run`] lanza un `std::thread` que
+//!   posee el [`lmods::ModRegistry`] (`ModInstance` no es `Send`: el `Rc` de
+//!   `luau::Lua` ata las VMs a su hilo). Carga los mods de
+//!   [`ServerConfig::mods_dir`], despacha `Init`/`Timer`/`Reload`/
+//!   `Shutdown` y ejecuta los comandos que encolan los scripts
+//!   (`SetNode` → `Map` + difusión; `ScheduleTimer` → node timers;
+//!   `Chat`/`Log` → `tracing`; el chat por cable es fase 5). Un directorio
+//!   de mods ausente o un mod roto se loguean: el arranque nunca falla por
+//!   mods.
+//! * **Difusión**: un canal `tokio::sync::broadcast` de frames ya codificados
+//!   (`Inner::broadcast`). Cada conexión se suscribe ANTES del streaming del
+//!   spawn y una tarea "bomba de salida" los escribe en su socket después
+//!   del streaming (orden: bloques primero, ediciones después). Los bloques
+//!   del streaming inicial NO cambian de camino.
+//! * **Node timers → mods**: las posiciones expiradas del loop de tick se
+//!   despachan como `ModEvent::Timer { pos }` al hilo de mods (`on_timer` de
+//!   los scripts) y sus comandos se drenan y ejecutan ahí.
+//! * **Hot reload**: `lmods::watcher::ModWatcher` (notify 9 con fallback a
+//!   polling) sobre `mods_dir` → `ModRegistry::reload` + `ModEvent::Reload`
+//!   a la instancia nueva (convención documentada en el módulo interno
+//!   `mods`).
 //!
 //! ## Multihilo (fase 3)
 //!
@@ -99,8 +128,15 @@ pub(crate) mod streaming;
 pub(crate) mod lighting;
 
 /// Node timers del mundo y loop de tick de 10 Hz (módulo interno de la
-/// fase 3).
+/// fase 3; fase 4: despacha eventos `Timer` al hilo de mods).
 pub(crate) mod timers;
+
+/// Integración de mods del servidor (fase 4): hilo dedicado que posee el
+/// `ModRegistry` de `lmods`, `ModHostAccess` del servidor (ejecución de
+/// comandos y consultas) y watcher de hot reload. Módulo interno: la API
+/// pública de mods del servidor es `ServerConfig::mods_dir` + el ciclo de
+/// vida de `Server::run`.
+pub(crate) mod mods;
 
 /// Re-export de la configuración del servidor (ver [`config`]).
 pub use config::ServerConfig;

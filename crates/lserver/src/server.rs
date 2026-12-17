@@ -16,29 +16,46 @@
 //! * **Iluminación paralela** (ver [`crate::lighting`]): luz solar por
 //!   bloque del área de spawn con `llight` + rayon, almacenamiento lateral
 //!   ([`Server::sunlight`]); el formato de cable no cambia.
+//! * **Fase 4 — mods y edición de nodos**:
+//!   * El hilo dedicado de mods (módulo interno `crate::mods`) carga `lmods` desde
+//!     [`ServerConfig::mods_dir`], despacha `Init`/`Timer`/`Reload`/
+//!     `Shutdown` y drena los comandos de los scripts ejecutándolos contra
+//!     el `Map` y los node timers del [`Inner`].
+//!   * `TOSERVER_EDIT_NODE` (`0x8001`) tras el handshake: el servidor
+//!     resuelve el nombre contra el registro de contenidos, aplica el nodo
+//!     al `Map` y difunde `TOCLIENT_ADDNODE` a TODOS los clientes (el
+//!     editor incluido). Las denegaciones son silenciosas para el cliente y
+//!     se loguean (decisión documentada en `lnet::TOSERVER_EDIT_NODE`).
+//!   * Difusión: un canal `tokio::sync::broadcast` de frames ya codificados;
+//!     cada conexión se suscribe ANTES del streaming del spawn y una tarea
+//!     "bomba de salida" (`outbound_pump`) los escribe en su socket. Los
+//!     bloques del streaming inicial NO cambian de camino (se escriben
+//!     directo en la conexión, en orden canónico).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use lcore::{Error, Result, V3F, V3S};
+use lcore::{Error, NodeId, Result, MAP_BLOCK_SIZE, V3F, V3S};
 use llight::SunlightMask;
-use lmap::{ContentDefinitions, Map, MapBlock, NodeTimers};
+use lmap::{ContentDefinitions, Map, MapBlock, MapNode, NodeTimers};
 use lnet::{
     command_name, decode_frame, decode_message, encode_frame, ToClientAccessDenied,
-    ToClientAuthAccept, ToClientHello, ToServerInit, ToServerInit2, AUTH_MECHANISM_NONE,
-    SERVER_ACCESSDENIED_WRONG_VERSION, TOCLIENT_ACCESS_DENIED, TOCLIENT_AUTH_ACCEPT,
-    TOCLIENT_HELLO, TOSERVER_INIT, TOSERVER_INIT2,
+    ToClientAddNode, ToClientAuthAccept, ToClientHello, ToServerEditNode, ToServerInit,
+    ToServerInit2, AUTH_MECHANISM_NONE, SERVER_ACCESSDENIED_WRONG_VERSION, TOCLIENT_ACCESS_DENIED,
+    TOCLIENT_ADDNODE, TOCLIENT_AUTH_ACCEPT, TOCLIENT_HELLO, TOSERVER_EDIT_NODE, TOSERVER_INIT,
+    TOSERVER_INIT2,
 };
 use lworldgen::{TerrainGenerator, WorldGenSettings};
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use tokio::sync::{broadcast, oneshot, Notify};
 use tracing::{debug, error, info, warn};
 
 use crate::config::{ServerConfig, DEFAULT_RECOMMENDED_SEND_INTERVAL};
 use crate::framing;
+use crate::mods;
 use crate::streaming;
 use crate::timers;
 
@@ -50,7 +67,7 @@ use crate::timers;
 /// loguea, en vez de propagar el fallo.
 ///
 /// [`PoisonError::into_inner`]: std::sync::PoisonError::into_inner
-fn lock_shared<'a, T>(name: &str, lock: &'a Mutex<T>) -> MutexGuard<'a, T> {
+pub(crate) fn lock_shared<'a, T>(name: &str, lock: &'a Mutex<T>) -> MutexGuard<'a, T> {
     match lock.lock() {
         Ok(guard) => guard,
         Err(poisoned) => {
@@ -111,6 +128,12 @@ pub(crate) fn write_block(block: &RwLock<MapBlock>) -> RwLockWriteGuard<'_, MapB
 /// mundo), el almacenamiento lateral de máscaras de luz solar por bloque
 /// ([`llight::SunlightMask`]) y la marca [`Self::shutting_down`] que detiene
 /// el loop de tick de mundo con el shutdown.
+///
+/// Fase 4 añade: el canal de difusión [`Self::broadcast`] (frames de
+/// `lnet` ya codificados que las conexiones suscritas escriben en sus
+/// sockets) y la resolución nombre → [`NodeId`]
+/// ([`Self::content_names`]) que usan las ediciones de clientes y los
+/// comandos `SetNode` de los mods.
 pub(crate) struct Inner {
     /// Configuración del servidor.
     pub(crate) config: ServerConfig,
@@ -131,7 +154,31 @@ pub(crate) struct Inner {
     /// Máscaras de luz solar por posición de bloque (almacenamiento lateral
     /// fase 3; el cable no cambia).
     pub(crate) sunlight: Mutex<HashMap<V3S, SunlightMask>>,
+    /// Difusión de frames salientes (fase 4): cada frame es la salida de
+    /// [`lnet::encode_frame`] (id + payload, sin el prefijo de longitud del
+    /// [`crate::framing`], que añade la bomba de salida de cada conexión).
+    /// Las conexiones se suscriben con [`broadcast::Sender::subscribe`]
+    /// antes del streaming del spawn; el servidor difunde `ADDNODE`/
+    /// `REMOVENODE` aquí (edición de clientes y `SetNode` de mods).
+    pub(crate) broadcast: broadcast::Sender<Vec<u8>>,
+    /// Resolución nombre → [`NodeId`] del registro de contenidos (fase 4):
+    /// la usan `TOSERVER_EDIT_NODE` y el comando `SetNode` de los mods.
+    /// [`ContentDefinitions`] no tiene iteración, así que se construye
+    /// escaneando el espacio de `NodeId` una sola vez al crear el `Inner`
+    /// (ver [`build_content_names`]).
+    pub(crate) content_names: HashMap<String, NodeId>,
 }
+
+/// Capacidad del canal de difusión de frames (fase 4), en frames por
+/// suscriptor.
+///
+/// Los frames difundidos son `ADDNODE`/`REMOVENODE` (bytes pequeños); una
+/// capacidad de 128 da margen a ráfagas de edición (mods + varios clientes)
+/// sin retener memoria relevante. Un suscriptor que se atrase más allá
+/// recibe [`broadcast::error::RecvError::Lagged`] y la bomba de salida lo
+/// loguea (los frames más viejos se pierden para ÉSE cliente; el mundo del
+/// servidor manda).
+pub(crate) const BROADCAST_CAPACITY: usize = 128;
 
 impl Inner {
     /// Construye el estado compartido: registra los contenidos de mundo y
@@ -149,6 +196,8 @@ impl Inner {
             ..Default::default()
         };
         let gen = TerrainGenerator::new(&settings);
+        let content_names = build_content_names(&contents);
+        let (broadcast, _) = broadcast::channel(BROADCAST_CAPACITY);
         Self {
             config,
             map: Mutex::new(Map::new()),
@@ -158,7 +207,133 @@ impl Inner {
             shutting_down: AtomicBool::new(false),
             timers: Mutex::new(NodeTimers::new()),
             sunlight: Mutex::new(HashMap::new()),
+            broadcast,
+            content_names,
         }
+    }
+}
+
+/// Construye la resolución nombre → [`NodeId`] del registro de contenidos
+/// (fase 4).
+///
+/// [`ContentDefinitions`] solo expone `NodeId → definición` (sin iteración),
+/// así que se escanea el espacio completo de `NodeId` (`0..=u16::MAX`,
+/// 65536 búsquedas baratas en un `HashMap`) UNA sola vez al crear el
+/// estado compartido. Nombres vacíos se ignoran (definiciones sin nombre);
+/// un nombre duplicado entre dos ids conserva el id MÁS BAJO (el escaneo es
+/// ascendente) y se loguea.
+fn build_content_names(contents: &ContentDefinitions) -> HashMap<String, NodeId> {
+    let mut names: HashMap<String, NodeId> = HashMap::new();
+    for id in 0..=u16::MAX {
+        let id = NodeId(id);
+        let Ok(definition) = contents.get(id) else {
+            continue;
+        };
+        if definition.name.is_empty() {
+            continue;
+        }
+        match names.entry(definition.name.clone()) {
+            std::collections::hash_map::Entry::Occupied(previous) => {
+                warn!(
+                    name = %definition.name,
+                    kept = ?previous.get(),
+                    discarded = ?id,
+                    "nombre de contenido duplicado en el registro; se conserva el id más bajo"
+                );
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(id);
+            }
+        }
+    }
+    names
+}
+
+/// Divide una posición ABSOLUTA de nodo en (bloque, coords locales).
+///
+/// Equivalente al `>> 4` de Luanti: el bloque es la división por piso de
+/// cada eje entre [`MAP_BLOCK_SIZE`] y las coords locales quedan en
+/// `0..=15`. `div_euclid` con divisor positivo es división por piso
+/// (correcta también para coordenadas negativas) y toda la aritmética cabe
+/// en `i16` sin desbordar (mismo cálculo que `lclient::split_node_position`;
+/// la unificación en `lnet`/`lcore` es fase 5).
+pub(crate) fn split_node_position(pos: V3S) -> (V3S, V3S) {
+    let block = V3S::new(
+        pos.x.div_euclid(MAP_BLOCK_SIZE),
+        pos.y.div_euclid(MAP_BLOCK_SIZE),
+        pos.z.div_euclid(MAP_BLOCK_SIZE),
+    );
+    let local = V3S::new(
+        pos.x - block.x * MAP_BLOCK_SIZE,
+        pos.y - block.y * MAP_BLOCK_SIZE,
+        pos.z - block.z * MAP_BLOCK_SIZE,
+    );
+    (block, local)
+}
+
+/// Resuelve un nombre de contenido contra el registro del servidor.
+///
+/// `None` si el nombre no está registrado (la edición se deniega: silencio
+/// para el cliente, log en el servidor).
+pub(crate) fn resolve_content(inner: &Inner, content: &str) -> Option<NodeId> {
+    inner.content_names.get(content).copied()
+}
+
+/// Aplica `id` como contenido del nodo en la posición absoluta `pos`.
+///
+/// Crea el bloque si falta (`get_or_create_block`) y escribe el nodo bajo el
+/// `RwLock` del bloque. Locks breves y en orden fijo (mapa → bloque), igual
+/// que el streaming: nunca se sostiene un lock a través de un `.await`.
+/// Un fallo de escritura (imposible con coords locales válidas) se loguea;
+/// nunca hay pánico.
+pub(crate) fn apply_node(inner: &Inner, pos: V3S, id: NodeId) {
+    let (block_pos, local) = split_node_position(pos);
+    let block = {
+        let mut map = lock_map(&inner.map);
+        map.get_or_create_block(block_pos)
+    };
+    let mut guard = write_block(&block);
+    if let Err(err) = guard.set_node(local, MapNode::new(id)) {
+        warn!(%pos, %id, %err, "no se pudo aplicar el nodo al mapa");
+    }
+}
+
+/// Codifica el frame `TOCLIENT_ADDNODE` que difunde el nodo `id` en `pos`.
+///
+/// `param1`/`param2` van a 0 (subset: la semántica CPT_*/facedir de
+/// `src/nodedef.h` upstream es fase posterior; el nodo se transmite con su
+/// contenido y params por defecto). `None` solo si bincode fallara
+/// (imposible para este tipo plano; se loguea y se difunde nada).
+pub(crate) fn add_node_frame(pos: V3S, id: NodeId) -> Option<Vec<u8>> {
+    let (block, _) = split_node_position(pos);
+    let message = ToClientAddNode {
+        block,
+        pos,
+        param0: id.0,
+        param1: 0,
+        param2: 0,
+    };
+    match encode_frame(TOCLIENT_ADDNODE, &message) {
+        Ok(frame) => Some(frame),
+        Err(err) => {
+            error!(%pos, %id, %err, "no se pudo codificar el frame ADDNODE difundido");
+            None
+        }
+    }
+}
+
+/// Difunde un nodo recién aplicado a TODAS las conexiones suscritas.
+///
+/// Sin suscriptores (o con el canal cerrado) es un no-op: el cambio ya vive
+/// en el `Map` del servidor y los nuevos clientes lo reciben por el
+/// streaming/bloques. Errores de difusión se loguean a `debug` (no hay nada
+/// que reparar).
+pub(crate) fn broadcast_node(inner: &Inner, pos: V3S, id: NodeId) {
+    let Some(frame) = add_node_frame(pos, id) else {
+        return;
+    };
+    if let Err(err) = inner.broadcast.send(frame) {
+        debug!(%pos, %err, "difusión ADDNODE sin suscriptores (o canal cerrado)");
     }
 }
 
@@ -173,18 +348,27 @@ impl Inner {
 /// ([`timers::world_tick_loop`]) y termina hasta que se señaliza el apagado
 /// con [`Server::shutdown`] o [`Server::shutdown_handle`].
 ///
-/// Por conexión (fase 3): compuerta de versión en `TOSERVER_INIT` (ver
+/// Por conexión (fases 2-4): compuerta de versión en `TOSERVER_INIT` (ver
 /// [`ServerConfig`]), respuesta `TOCLIENT_HELLO` (auth `NONE` solamente) o
 /// rechazo `TOCLIENT_ACCESS_DENIED`, `TOCLIENT_AUTH_ACCEPT` inmediato,
 /// espera del `TOSERVER_INIT2` del cliente y streaming paralelo del área de
 /// spawn con `TOCLIENT_BLOCKDATA` cuando `config.gen_radius > 0`. Tras el
-/// handshake el subset no define más comandos.
+/// handshake, `TOSERVER_EDIT_NODE` (fase 4) edita nodos y se difunde
+/// `TOCLIENT_ADDNODE` a todos; cualquier otro comando cierra la conexión.
+///
+/// [`Server::run`] lanza además el hilo dedicado de mods (fase 4, módulo
+/// interno `crate::mods`): carga los mods de `config.mods_dir`, despacha
+/// `Init`/`Timer`/`Reload`/`Shutdown` y ejecuta los comandos que encolan
+/// los scripts. El apagado los detiene limpiamente.
 ///
 /// Ninguna entrada de un cliente puede provocar pánico: todo error se
 /// loguea y la conexión muere sola.
 pub struct Server {
     inner: Arc<Inner>,
     listener: Option<TcpListener>,
+    /// Hilo dedicado de mods (fase 4), lanzado por [`Server::run`].
+    /// `None` antes de `run` o tras el apagado (ya detenido).
+    mod_thread: Option<mods::ModThreadHandle>,
 }
 
 impl Server {
@@ -193,11 +377,14 @@ impl Server {
     /// Registra los contenidos de mundo (`lworldgen::register_contents`) y
     /// construye el generador de terreno determinista a partir de
     /// `config.seed`. El listener no se bindea hasta [`Server::bind`] o
-    /// [`Server::run`].
+    /// [`Server::run`], y los mods NO se cargan hasta [`Server::run`]
+    /// (decisión documentada en el módulo interno `crate::mods`: los
+    /// constructores no lanzan hilos).
     pub fn new(config: ServerConfig) -> Self {
         Self {
             inner: Arc::new(Inner::new(config)),
             listener: None,
+            mod_thread: None,
         }
     }
 
@@ -326,17 +513,22 @@ impl Server {
 
     /// Bucle principal del servidor.
     ///
-    /// Si aún no hay listener, bindea con `config.bind_addr`. Lanza el loop
-    /// de tick de mundo ([`timers::world_tick_loop`], node timers) y acepta
-    /// conexiones concurrentemente con `tokio::spawn` (cada tarea recibe un
-    /// clon del [`Arc<Inner>`] con el mundo compartido) hasta recibir la
-    /// señal de shutdown ([`Server::shutdown`]). Los errores de aceptación
-    /// se loguean y se reintenta; nunca hacen pánico.
+    /// Si aún no hay listener, bindea con `config.bind_addr`. Lanza el hilo
+    /// dedicado de mods (fase 4: carga los mods de `config.mods_dir` de
+    /// forma asíncrona —el hilo loguea los nombres cargados—) y el loop de
+    /// tick de mundo ([`timers::world_tick_loop`], node timers + eventos
+    /// `Timer` hacia los mods), y acepta conexiones concurrentemente con
+    /// `tokio::spawn` (cada tarea recibe un clon del [`Arc<Inner>`] con el
+    /// mundo compartido) hasta recibir la señal de shutdown
+    /// ([`Server::shutdown`]). Los errores de aceptación se loguean y se
+    /// reintenta; nunca hacen pánico.
     ///
     /// Al terminar el bucle de aceptación detiene el loop de tick con el
     /// mismo [`Notify`] (marca [`Inner::shutting_down`] + `notify_waiters`;
     /// la marca es la red de seguridad si el loop aún no esperaba) y espera
-    /// a que su tarea termine (≤ un periodo de tick).
+    /// a que su tarea termine (≤ un periodo de tick). Después detiene el
+    /// hilo de mods (evento `Shutdown` a los scripts + join, vía
+    /// `spawn_blocking` para no bloquear el runtime).
     pub async fn run(&mut self) -> Result<()> {
         let listener = match self.listener.take() {
             Some(listener) => listener,
@@ -346,11 +538,21 @@ impl Server {
         info!(
             %addr,
             gen_radius = self.config().gen_radius,
+            mods_dir = %self.config().mods_dir.display(),
             "lserver escuchando conexiones"
         );
 
+        // Hilo dedicado de mods (fase 4): carga asíncrona desde mods_dir;
+        // un directorio ausente o mods rotos se loguean y el servidor
+        // sigue sin mods (nunca se falla el arranque por esto).
+        self.mod_thread = Some(mods::spawn_mod_thread(&self.inner));
+        info!("hilo de mods lanzado (la carga y los nombres cargados se loguean allí)");
+
         // Loop de tick de mundo (fase 3): se detiene con el mismo shutdown.
-        let tick_task = tokio::spawn(timers::world_tick_loop(Arc::clone(&self.inner)));
+        // Fase 4: las posiciones expiradas se despachan además como
+        // ModEvent::Timer al hilo de mods.
+        let mod_tx = self.mod_thread.as_ref().map(mods::ModThreadHandle::sender);
+        let tick_task = tokio::spawn(timers::world_tick_loop(Arc::clone(&self.inner), mod_tx));
 
         loop {
             tokio::select! {
@@ -388,6 +590,16 @@ impl Server {
         // (interval + marca); se espera para no dejar tareas colgando.
         if let Err(err) = tick_task.await {
             warn!(%err, "la tarea del world tick terminó anormalmente");
+        }
+
+        // Detener el hilo de mods (fase 4): evento Shutdown a los scripts,
+        // drenaje pendiente descartado y join. El join se espera vía
+        // spawn_blocking (el hilo duerme en cortes de ≤ 50 ms, así que el
+        // join es rápido y no se bloquea el runtime de tokio).
+        if let Some(handle) = self.mod_thread.take() {
+            if let Err(err) = tokio::task::spawn_blocking(move || handle.stop()).await {
+                warn!(%err, "no se pudo esperar al hilo de mods al detenerlo");
+            }
         }
 
         info!("lserver detenido");
@@ -450,7 +662,7 @@ fn check_version(server: &ServerConfig, client: &ToServerInit) -> VersionCheck {
     VersionCheck::Accept { proto_version: hi }
 }
 
-/// Atiende una conexión de cliente a través del handshake de la fase 3.
+/// Atiende una conexión de cliente a través del handshake y la fase 4.
 ///
 /// Etapas (ver [`ServerConfig`] para la compuerta de versión):
 ///
@@ -466,9 +678,19 @@ fn check_version(server: &ServerConfig, client: &ToServerInit) -> VersionCheck {
 ///    cierre.
 /// 3. **Streaming**: solo tras el `INIT2`, el área de spawn
 ///    ([`streaming::stream_spawn_area`], generación paralela) si
-///    `gen_radius > 0`.
-/// 4. **Cierre**: el subset no define más comandos; el siguiente frame
-///    (conocido o no) cierra la conexión.
+///    `gen_radius > 0`. Antes del streaming la conexión ya está SUSCRITA al
+///    canal de difusión (fase 4): las ediciones aplicadas mientras se
+///    envían los bloques se encolan para este cliente en vez de perderse.
+/// 4. **Edición de nodos (fase 4)**: tras el streaming arranca la bomba de
+///    salida ([`outbound_pump`]: escribe los frames difundidos en el
+///    socket, así el cliente recibe primero los bloques y después los
+///    `ADDNODE`) y el bucle de lectura acepta [`TOSERVER_EDIT_NODE`]:
+///    resuelve el contenido, aplica el nodo al `Map` y difunde
+///    `TOCLIENT_ADDNODE` a TODOS los clientes (el editor incluido). Las
+///    denegaciones (contenido desconocido) son silenciosas para el cliente y
+///    se loguean (decisión documentada en `lnet::TOSERVER_EDIT_NODE`).
+///    Cualquier otro comando, frame malformado, payload inválido o EOF
+///    cierra la conexión.
 ///
 /// Comando desconocido, frame malformado, payload inválido o EOF en esta
 /// etapa: se loguea y la conexión se cierra — nunca pánico. Devuelve `Ok(())`
@@ -522,27 +744,142 @@ async fn serve_client(stream: TcpStream, inner: Arc<Inner>) -> Result<()> {
         "TOSERVER_INIT2 recibido; el cliente ACKeó AUTH_ACCEPT"
     );
 
+    // Fase 4: suscripción a la difusión ANTES del streaming: cualquier
+    // edición aplicada mientras se envían los bloques queda encolada para
+    // esta conexión (el broadcast retiene los frames por suscriptor).
+    let broadcast_rx = inner.broadcast.subscribe();
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+
     // Etapa 3: streaming del área de spawn (si está activado): generación
-    // paralela + luz solar + TOCLIENT_BLOCKDATA en orden canónico.
+    // paralela + luz solar + TOCLIENT_BLOCKDATA en orden canónico. Los
+    // bloques del streaming NO pasan por el canal de difusión (camino
+    // propio documentado): así el orden canónico es el único camino.
     if inner.config.gen_radius > 0 {
         streaming::stream_spawn_area(&mut writer, &inner).await?;
     }
 
-    // Etapa 4: el subset fase 3 no define más comandos tras el handshake.
-    // El siguiente frame (EOF propagado por read_frame) cierra la conexión;
-    // nunca pánico.
-    let frame = framing::read_frame(&mut reader).await?;
-    let (cmd, _) =
-        decode_frame(&frame).map_err(|err| Error::Protocol(format!("malformed frame: {err}")))?;
-    warn!(
-        cmd,
-        name = command_name(cmd),
-        "comando tras el handshake (fuera del subset fase 3)"
+    // Etapa 4 (fase 4): bomba de salida + bucle de edición de nodos. La
+    // bomba escribe en el socket los frames que otros (u otra conexión, o
+    // los mods) difundan; arranca DESPUÉS del streaming para que el cliente
+    // reciba primero los bloques y después los ADDNODE encolados.
+    let pump = tokio::spawn(outbound_pump(writer, broadcast_rx, cancel_rx));
+
+    loop {
+        let frame = match framing::read_frame(&mut reader).await {
+            Ok(frame) => frame,
+            Err(err) => {
+                // EOF del cliente o error de E/S: la conexión termina
+                // limpiamente (logueado; nunca pánico).
+                debug!(%err, "lectura terminada tras el handshake; cerrando la conexión");
+                break;
+            }
+        };
+        let (cmd, payload) = match decode_frame(&frame) {
+            Ok(parts) => parts,
+            Err(err) => {
+                warn!(%err, "frame malformado tras el handshake; cerrando la conexión");
+                break;
+            }
+        };
+        if cmd != TOSERVER_EDIT_NODE {
+            warn!(
+                cmd,
+                name = command_name(cmd),
+                "comando tras el handshake (fuera del subset fase 4); cerrando la conexión"
+            );
+            break;
+        }
+        let edit: ToServerEditNode = match decode_message(&payload) {
+            Ok(edit) => edit,
+            Err(err) => {
+                warn!(%err, "payload inválido de TOSERVER_EDIT_NODE; cerrando la conexión");
+                break;
+            }
+        };
+        handle_client_edit(&inner, &edit);
+    }
+
+    // Señalizar la parada de la bomba: al soltar cancel_tx su `select!`
+    // ve el canal cerrado, sale, suelta el write half (cierra el socket
+    // de escritura). Se espera a que termine para no dejar la tarea colgando.
+    drop(cancel_tx);
+    if let Err(err) = pump.await {
+        warn!(%err, "la bomba de salida terminó anormalmente");
+    }
+    Ok(())
+}
+
+/// Procesa un `TOSERVER_EDIT_NODE` de un cliente (fase 4).
+///
+/// Validación: el nombre de contenido debe estar registrado en el registro
+/// del servidor (la posición es `i16` por naturaleza —[`V3S`]—, así que no
+/// hay rango que validar más). Si se acepta: el nodo se aplica al `Map`
+/// (creando el bloque si falta) y se difunde `TOCLIENT_ADDNODE` a TODAS las
+/// conexiones suscritas, incluido el editor. Si se deniega (contenido
+/// desconocido): silencio para el cliente y log en el servidor (decisión
+/// documentada en `lnet::TOSERVER_EDIT_NODE`: upstream no tiene comando
+/// "edición denegada").
+fn handle_client_edit(inner: &Inner, edit: &ToServerEditNode) {
+    let Some(id) = resolve_content(inner, &edit.content) else {
+        warn!(
+            pos = %edit.pos,
+            content = %edit.content,
+            "edición denegada: contenido no registrado (silenciosa para el cliente)"
+        );
+        return;
+    };
+    info!(
+        pos = %edit.pos,
+        content = %edit.content,
+        ?id,
+        "edición de nodo de cliente aplicada"
     );
-    Err(Error::Protocol(format!(
-        "command {cmd} ({}) after handshake is outside the phase-3 subset",
-        command_name(cmd)
-    )))
+    apply_node(inner, edit.pos, id);
+    broadcast_node(inner, edit.pos, id);
+}
+
+/// Bomba de salida de una conexión (fase 4).
+///
+/// Escribe en el socket de la conexión los frames que llegan por el canal de
+/// difusión ([`Inner::broadcast`]), precedidos de su longitud `u16` BE
+/// ([`framing`]). Termina cuando:
+///
+/// * la conexión principal suelta `cancel` (EOF, error o cierre): la bomba
+///   sale y el write half se suelta (cierra la escritura del socket);
+/// * el canal de difusión se cierra (el servidor se apaga);
+/// * un frame no se puede escribir (cliente muerto): se loguea y se sale.
+///
+/// Un suscriptor atrasado recibe [`broadcast::error::RecvError::Lagged`]: se
+/// loguea y se continúa con los frames más recientes (el mundo del servidor
+/// manda; ver [`BROADCAST_CAPACITY`]).
+async fn outbound_pump(
+    mut writer: OwnedWriteHalf,
+    mut rx: broadcast::Receiver<Vec<u8>>,
+    mut cancel: oneshot::Receiver<()>,
+) {
+    loop {
+        tokio::select! {
+            _ = &mut cancel => {
+                debug!("bomba de salida detenida (conexión terminada)");
+                break;
+            }
+            received = rx.recv() => match received {
+                Ok(frame) => {
+                    if let Err(err) = framing::write_frame(&mut writer, &frame).await {
+                        debug!(%err, "no se pudo enviar un frame difundido; cerrando la conexión");
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(count)) => {
+                    warn!(count, "difusión atrasada para una conexión; se descartan los frames más viejos");
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    debug!("canal de difusión cerrado; bomba de salida detenida");
+                    break;
+                }
+            },
+        }
+    }
 }
 
 /// Procesa un `TOSERVER_INIT`: compuerta de versión, `TOCLIENT_HELLO` +
@@ -950,5 +1287,143 @@ mod tests {
         }
         // Una posición ajena al lote no tiene máscara.
         assert!(server.sunlight(V3S::new(100, 0, 100)).is_none());
+    }
+
+    /// `split_node_position` divide en (bloque, local) con división por piso
+    /// (casos negativos y extremos i16, sin desbordar).
+    #[test]
+    fn split_node_position_matches_floor_division() {
+        assert_eq!(split_node_position(V3S::ZERO), (V3S::ZERO, V3S::ZERO));
+        assert_eq!(
+            split_node_position(V3S::new(15, 15, 15)),
+            (V3S::ZERO, V3S::new(15, 15, 15))
+        );
+        // -1 → bloque -1, local 15 (división por piso, como el >> 4 upstream).
+        assert_eq!(
+            split_node_position(V3S::new(-1, 0, 0)),
+            (V3S::new(-1, 0, 0), V3S::new(15, 0, 0))
+        );
+        assert_eq!(
+            split_node_position(V3S::new(i16::MIN, i16::MIN, i16::MIN)),
+            (V3S::new(-2048, -2048, -2048), V3S::ZERO)
+        );
+    }
+
+    /// El registro de contenidos construye la resolución nombre → id: los
+    /// contenidos de mundo son resolvibles por nombre y `IGNORE` (sin
+    /// registro) no aparece.
+    #[test]
+    fn content_names_resolve_world_contents() {
+        let inner = Inner::new(ServerConfig::with_port(0));
+        let stone = inner
+            .content_names
+            .get("stone")
+            .copied()
+            .expect("stone registrado por lworldgen");
+        assert_eq!(stone, lworldgen::ID_STONE);
+        for name in ["air", "dirt", "grass", "water", "bedrock"] {
+            assert!(
+                inner.content_names.contains_key(name),
+                "contenido de mundo '{name}' debe ser resoluble"
+            );
+        }
+        // Nombre desconocido: None (la edición se deniega).
+        assert!(resolve_content(&inner, "no_existe").is_none());
+        assert_eq!(resolve_content(&inner, "stone"), Some(stone));
+    }
+
+    /// `apply_node` escribe el nodo en el mapa compartido (creando el bloque
+    /// si falta) y `add_node_frame` codifica el frame de difusión con los
+    /// params del nodo.
+    #[test]
+    fn apply_node_writes_map_and_frame_encodes_node() {
+        let inner = Inner::new(ServerConfig::with_port(0));
+        let pos = V3S::new(20, 4, 50);
+        let stone = lworldgen::ID_STONE;
+        apply_node(&inner, pos, stone);
+
+        // El nodo quedó en el mapa (bloque derivado + coords locales).
+        let (block_pos, local) = split_node_position(pos);
+        let map = lock_map(&inner.map);
+        let block = map.get_block(block_pos).expect("bloque creado");
+        let node = read_block(&block).get_node(local).expect("coordenada");
+        assert_eq!(node.content(), stone);
+        drop(map);
+
+        // El frame de difusión decodifica al nodo aplicado.
+        let frame = add_node_frame(pos, stone).expect("frame codificable");
+        let (cmd, payload) = lnet::decode_frame(&frame).expect("frame válido");
+        assert_eq!(cmd, TOCLIENT_ADDNODE);
+        let message: ToClientAddNode = lnet::decode_message(&payload).expect("payload");
+        assert_eq!(message.pos, pos);
+        assert_eq!(message.block, block_pos);
+        assert_eq!(NodeId(message.param0), stone);
+    }
+
+    /// `broadcast_node` difunde el frame ADDNODE a los suscriptores del
+    /// canal (sin suscriptores es un no-op silencioso: el cambio ya vive en
+    /// el mapa).
+    #[test]
+    fn broadcast_node_delivers_to_subscribers() {
+        let inner = Inner::new(ServerConfig::with_port(0));
+        let mut rx = inner.broadcast.subscribe();
+        let pos = V3S::new(1, 2, 3);
+        broadcast_node(&inner, pos, lworldgen::ID_DIRT);
+        let frame = rx.try_recv().expect("el suscriptor recibe el frame");
+        let (cmd, payload) = lnet::decode_frame(&frame).expect("frame válido");
+        assert_eq!(cmd, TOCLIENT_ADDNODE);
+        let message: ToClientAddNode = lnet::decode_message(&payload).expect("payload");
+        assert_eq!(message.pos, pos);
+        assert_eq!(NodeId(message.param0), lworldgen::ID_DIRT);
+
+        // Sin suscriptores: no panifica (el sender devuelve Err y se loguea).
+        broadcast_node(&inner, pos, lworldgen::ID_DIRT);
+    }
+
+    /// `handle_client_edit`: contenido registrado → aplica + difunde;
+    /// contenido desconocido → denegación silenciosa (nada difundido, mapa
+    /// intacto).
+    #[test]
+    fn handle_client_edit_applies_or_denies_silently() {
+        let inner = Inner::new(ServerConfig::with_port(0));
+        let mut rx = inner.broadcast.subscribe();
+
+        // Edición buena: se aplica y se difunde.
+        let pos = V3S::new(5, 60, 5);
+        handle_client_edit(
+            &inner,
+            &ToServerEditNode {
+                pos,
+                content: "stone".to_owned(),
+            },
+        );
+        let frame = rx.try_recv().expect("edición buena difunde");
+        let (_, payload) = lnet::decode_frame(&frame).expect("frame");
+        let message: ToClientAddNode = lnet::decode_message(&payload).expect("payload");
+        assert_eq!(message.pos, pos);
+        assert_eq!(NodeId(message.param0), lworldgen::ID_STONE);
+
+        // Edición con contenido desconocido: denegada (nada nuevo difundido).
+        handle_client_edit(
+            &inner,
+            &ToServerEditNode {
+                pos,
+                content: "contenido_fantasma".to_owned(),
+            },
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "la denegación no debe difundir nada"
+        );
+    }
+
+    /// La config por defecto trae el directorio de mods "mods" y el builder
+    /// lo cambia (cobertura de `with_mods_dir` desde el crate del servidor).
+    #[test]
+    fn config_exposes_mods_dir() {
+        let config = ServerConfig::default();
+        assert_eq!(config.mods_dir, std::path::PathBuf::from("mods"));
+        let config = config.with_mods_dir("/tmp/x");
+        assert_eq!(config.mods_dir, std::path::PathBuf::from("/tmp/x"));
     }
 }

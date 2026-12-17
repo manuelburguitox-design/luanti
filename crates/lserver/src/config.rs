@@ -3,10 +3,11 @@
 //! [`ServerConfig`] reúne los parámetros ajustables del servidor: la
 //! dirección de bind de red, el rango de protocolo de red y la versión del
 //! formato de serialización que el servidor soporta (compuerta de versión
-//! del handshake `TOSERVER_INIT`, fase 2), la semilla del mundo y el radio
-//! de streaming del área de spawn.
+//! del handshake `TOSERVER_INIT`, fase 2), la semilla del mundo, el radio
+//! de streaming del área de spawn y el directorio de mods (fase 4).
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 /// Puerto por defecto del servidor Luanti.
 ///
@@ -40,6 +41,13 @@ pub const DEFAULT_GEN_RADIUS: u16 = 2;
 /// Semilla del mundo por defecto para la generación de terreno
 /// (`lworldgen`).
 pub const DEFAULT_SEED: u64 = 0;
+
+/// Directorio de mods por defecto (fase 4), relativo al CWD del proceso.
+///
+/// Si el directorio no existe, el servidor loguea y arranca SIN mods: un
+/// directorio de mods ausente o ilegible NUNCA hace fallar el arranque
+/// (ver [`ServerConfig::mods_dir`]).
+pub const DEFAULT_MODS_DIR: &str = "mods";
 
 /// Intervalo de envío recomendado que anuncia `TOCLIENT_AUTH_ACCEPT`
 /// (fase 3).
@@ -95,9 +103,15 @@ pub const DEFAULT_WORLD_TICK_INTERVAL: std::time::Duration = std::time::Duration
 ///    `TOCLIENT_BLOCKDATA` si [`ServerConfig::gen_radius`] > 0 (generación
 ///    paralela con rayon; ver [`crate::streaming`]).
 ///
-/// Tras el handshake el subset no define más comandos: cualquier frame
-/// posterior cierra la conexión (logueada, nunca pánico).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Tras el handshake, el subset fase 4 acepta [`lnet::TOSERVER_EDIT_NODE`]
+/// (edición de nodos: el servidor aplica el cambio al `Map` y difunde
+/// `TOCLIENT_ADDNODE` a todos los clientes; ver [`crate::server`]).
+/// Cualquier otro frame posterior cierra la conexión (logueada, nunca
+/// pánico).
+///
+/// Nota: ya no deriva `Copy` porque [`ServerConfig::mods_dir`] es un
+/// [`PathBuf`]; la config se mueve o se comparte por referencia.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     /// Dirección IP y puerto a los que se bindea el listener TCP.
     pub bind_addr: SocketAddr,
@@ -119,11 +133,21 @@ pub struct ServerConfig {
     pub gen_radius: u16,
     /// Semilla del mundo para la generación de terreno (`lworldgen`).
     pub seed: u64,
+    /// Directorio de mods que carga el servidor al arrancar (fase 4).
+    ///
+    /// [`crate::Server::run`] lanza el hilo dedicado de mods (módulo
+    /// interno `crate::mods`), que carga los subdirectorios con `mod.toml`
+    /// desde aquí vía [`lmods::ModRegistry::load_all`]. Si el directorio no
+    /// existe (o no se puede leer), se loguea y el servidor sigue SIN
+    /// mods: el arranque nunca falla por esto. Por defecto
+    /// [`DEFAULT_MODS_DIR`] (`"mods"`, relativo al CWD).
+    pub mods_dir: PathBuf,
 }
 
 impl Default for ServerConfig {
     /// Configuración por defecto: `127.0.0.1:30000`, protocolo `1..=8`,
-    /// serialización 1, radio de streaming 2 y semilla 0.
+    /// serialización 1, radio de streaming 2, semilla 0 y directorio de
+    /// mods [`DEFAULT_MODS_DIR`].
     fn default() -> Self {
         Self {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)),
@@ -132,6 +156,7 @@ impl Default for ServerConfig {
             serialization_ver: DEFAULT_SERIALIZATION_VER,
             gen_radius: DEFAULT_GEN_RADIUS,
             seed: DEFAULT_SEED,
+            mods_dir: PathBuf::from(DEFAULT_MODS_DIR),
         }
     }
 }
@@ -182,6 +207,16 @@ impl ServerConfig {
     /// encadenar.
     pub fn with_seed(mut self, seed: u64) -> Self {
         self.seed = seed;
+        self
+    }
+
+    /// Fija el directorio de mods (fase 4) y devuelve la configuración
+    /// para encadenar.
+    ///
+    /// Si el directorio no existe, el servidor loguea y arranca sin mods
+    /// (el arranque nunca falla por esto); ver [`ServerConfig::mods_dir`].
+    pub fn with_mods_dir(mut self, mods_dir: impl Into<PathBuf>) -> Self {
+        self.mods_dir = mods_dir.into();
         self
     }
 }
@@ -252,5 +287,23 @@ mod tests {
     #[test]
     fn with_gen_radius_zero_disables_streaming() {
         assert_eq!(ServerConfig::default().with_gen_radius(0).gen_radius, 0);
+    }
+
+    #[test]
+    fn default_mods_dir_is_relative_mods() {
+        assert_eq!(ServerConfig::default().mods_dir, PathBuf::from("mods"));
+        assert_eq!(DEFAULT_MODS_DIR, "mods");
+    }
+
+    #[test]
+    fn with_mods_dir_is_chainable() {
+        let config = ServerConfig::with_port(0)
+            .with_mods_dir("/tmp/mis-mods")
+            .with_seed(7);
+        assert_eq!(config.mods_dir, PathBuf::from("/tmp/mis-mods"));
+        assert_eq!(config.seed, 7);
+        // Acepta cualquier `Into<PathBuf>` (String, &str, PathBuf).
+        let config = ServerConfig::default().with_mods_dir(PathBuf::from("a/b"));
+        assert_eq!(config.mods_dir, PathBuf::from("a/b"));
     }
 }

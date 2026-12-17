@@ -3,8 +3,9 @@
 //! El servidor posee un registro [`lmap::NodeTimers`] (reloj de mundo en
 //! segundos, `f32`) detrás de un `Mutex` (veneno recuperado, nunca propagado)
 //! y un loop de tick tokio que lo avanza y dispara los timers expirados. Las
-//! posiciones expiradas se loguean con `tracing` (aún no hay acción de
-//! gameplay: el subset fase 3 no modifica nodos).
+//! posiciones expiradas se loguean con `tracing` y (fase 4) se despachan
+//! como [`ModTask::Timer`] al hilo dedicado de mods, donde los scripts las
+//! manejan con `on_timer(x, y, z)` y sus comandos encolados se ejecutan.
 //!
 //! # API testeable (reloj inyectable)
 //!
@@ -28,6 +29,7 @@
 //! paniquea.
 
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
 use lcore::V3S;
@@ -35,6 +37,7 @@ use tokio::time::{interval, Instant};
 use tracing::{debug, info, warn};
 
 use crate::config::DEFAULT_WORLD_TICK_INTERVAL;
+use crate::mods::ModTask;
 use crate::server::{lock_timers, Inner};
 
 /// Programa un node timer en `pos` que expira en `time + delay`.
@@ -60,7 +63,8 @@ pub(crate) fn tick(inner: &Inner, dtime: f32) -> lmap::Result<Vec<V3S>> {
 }
 
 /// Loop de tick de mundo: avanza el reloj de node timers a
-/// [`DEFAULT_WORLD_TICK_INTERVAL`] (10 Hz) y loguea las posiciones expiradas.
+/// [`DEFAULT_WORLD_TICK_INTERVAL`] (10 Hz), loguea las posiciones expiradas
+/// y (fase 4) las despacha como [`ModTask::Timer`] al hilo dedicado de mods.
 ///
 /// Se lanza con [`tokio::spawn`] desde [`crate::Server::run`] y se detiene
 /// con el shutdown (ver la cabecera del módulo para la mecánica
@@ -69,15 +73,19 @@ pub(crate) fn tick(inner: &Inner, dtime: f32) -> lmap::Result<Vec<V3S>> {
 /// 1. Espera el tick de `tokio::time::interval` o la señal de shutdown.
 /// 2. Mide el delta real desde el tick anterior (el primer tick es
 ///    inmediato; su delta es ≈ 0) y avanza el reloj con [`tick`].
-/// 3. Loguea con `info!` las posiciones expiradas (raro en este subset: aún
-///    no hay gameplay que programe timers; el log es la acción observble
-///    actual).
+/// 3. Loguea con `info!` las posiciones expiradas y, por cada una, envía
+///    [`ModTask::Timer { pos }`] por el canal del hilo de mods (fase 4: el
+///    handler `on_timer(x, y, z)` de los scripts reacciona ahí; el hilo lo
+///    despacha y drena los comandos encolados). `mod_tx = None` desactiva
+///    el despacho (tests sin mods).
 ///
 /// Nunca paniquea: un fallo de `advance` (imposible con deltas medidos, que
-/// son ≥ 0) se loguea y el loop continúa.
-pub(crate) async fn world_tick_loop(inner: Arc<Inner>) {
+/// son ≥ 0) se loguea y el loop continúa; un canal de mods caído también se
+/// loguea (el tick sigue).
+pub(crate) async fn world_tick_loop(inner: Arc<Inner>, mod_tx: Option<Sender<ModTask>>) {
     debug!(
         period_ms = DEFAULT_WORLD_TICK_INTERVAL.as_millis(),
+        mods = mod_tx.is_some(),
         "world tick loop iniciado"
     );
     let mut interval = interval(DEFAULT_WORLD_TICK_INTERVAL);
@@ -99,9 +107,15 @@ pub(crate) async fn world_tick_loop(inner: Arc<Inner>) {
                 last = now;
                 match tick(&inner, dtime) {
                     Ok(fired) if !fired.is_empty() => {
-                        // Subset fase 3: solo se loguea (aún no hay acción
-                        // de gameplay que ejecute con las posiciones).
                         info!(count = fired.len(), ?fired, "node timers expirados");
+                        // Fase 4: despachar ModEvent::Timer al hilo de mods.
+                        if let Some(tx) = &mod_tx {
+                            for pos in &fired {
+                                if let Err(err) = tx.send(ModTask::Timer { pos: *pos }) {
+                                    warn!(%pos, %err, "el hilo de mods ya no acepta eventos Timer");
+                                }
+                            }
+                        }
                     }
                     Ok(_) => {}
                     Err(err) => warn!(%err, "fallo avanzando el reloj de node timers"),
@@ -188,7 +202,7 @@ mod tests {
     #[tokio::test]
     async fn world_tick_loop_stops_on_shutdown() {
         let inner = test_inner();
-        let task = tokio::spawn(world_tick_loop(Arc::clone(&inner)));
+        let task = tokio::spawn(world_tick_loop(Arc::clone(&inner), None));
         // Dejar que el loop arranque (su primer tick es inmediato).
         tokio::time::sleep(Duration::from_millis(150)).await;
         // Misma secuencia de parada que usa Server::run.
@@ -204,7 +218,7 @@ mod tests {
     #[tokio::test]
     async fn world_tick_loop_advances_world_clock() {
         let inner = test_inner();
-        let task = tokio::spawn(world_tick_loop(Arc::clone(&inner)));
+        let task = tokio::spawn(world_tick_loop(Arc::clone(&inner), None));
         // ≥ 3 periodos de 100 ms: el reloj debe haber avanzado.
         tokio::time::sleep(Duration::from_millis(350)).await;
         inner.shutting_down.store(true, Ordering::Relaxed);
@@ -215,6 +229,40 @@ mod tests {
             time > 0.0,
             "el loop debe haber avanzado el reloj (obtuvo {time})"
         );
+    }
+
+    /// Fase 4: las posiciones expiradas se despachan como `ModTask::Timer`
+    /// por el canal del hilo de mods (una tarea por posición disparada).
+    #[tokio::test]
+    async fn world_tick_loop_dispatches_timer_events_to_mods() {
+        let inner = test_inner();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let task = tokio::spawn(world_tick_loop(Arc::clone(&inner), Some(tx)));
+
+        // Timer con delay pequeño: expira en los primeros ticks del loop.
+        let pos = V3S::new(7, 8, 9);
+        schedule(&inner, pos, 0.05).expect("delay válido");
+
+        // Sondeo NO bloqueante: un recv bloqueante de std en el cuerpo del
+        // test (runtime current-thread) mataría al loop despachado.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let fired = loop {
+            match rx.try_recv() {
+                Ok(task) => break task,
+                Err(_) => {
+                    assert!(Instant::now() < deadline, "debe llegar el ModTask::Timer");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        match fired {
+            ModTask::Timer { pos: fired_pos } => assert_eq!(fired_pos, pos),
+            other => panic!("tarea inesperada: {other:?}"),
+        }
+
+        inner.shutting_down.store(true, Ordering::Relaxed);
+        inner.shutdown.notify_waiters();
+        let _ = timeout(Duration::from_secs(2), task).await;
     }
 
     /// El registro de timers arranca vacío y la marca de apagado a `false`.

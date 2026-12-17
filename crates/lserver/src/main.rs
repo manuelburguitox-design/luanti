@@ -59,6 +59,13 @@ async fn main() {
         }
     };
     info!(%addr, "lserver listo; Ctrl-C para apagar");
+    // Fase 4: el directorio de mods se carga de forma asíncrona en el hilo
+    // dedicado de mods que lanza Server::run; los nombres de los mods
+    // cargados los loguea ese hilo al terminar la carga.
+    info!(
+        mods_dir = %server.config().mods_dir.display(),
+        "directorio de mods configurado (la carga y los mods cargados se loguean en el hilo de mods)"
+    );
 
     let shutdown = server.shutdown_handle();
     let mut run = tokio::spawn(async move { server.run().await });
