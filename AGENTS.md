@@ -3,6 +3,10 @@
 Instrucciones para los agentes que implementan crates del motor. Leer entero
 antes de escribir código y cumplirlo estrictamente.
 
+> Nota: el contrato de la sección 5 se corrigió tras la fase 1 conforme a lo
+> verificado en el código upstream (fuente de verdad, §4). Los cambios están
+> documentados en `NOTES.md`.
+
 ## 1. Ownership (ESTRICTO)
 
 - Cada agente posee **un crate**: todo lo que esté bajo `crates/<nombre>/`.
@@ -42,9 +46,16 @@ antes de escribir código y cumplirlo estrictamente.
 El motor C++ original fue eliminado del árbol, pero puede consultarse upstream:
 `https://raw.githubusercontent.com/luanti-org/luanti/master/src/<archivo>`.
 Archivos clave: `src/mapblock.h`, `src/map.h`, `src/nodedef.h`,
+`src/mapnode.h`, `src/network/networkprotocol.h`,
 `src/network/connection.h`, y `doc/protocol.txt` (en este repo). Si dudas de
 una semántica (orden de índices, bits de params, ids de mensajes), verifícala
-allí y cital la fuente en el doc comment.
+allí y cital la fuente en el doc comment. **Cuando este contrato y upstream
+discrepen, manda upstream** (así ocurrió en fase 1 con el índice de MapBlock
+y con `TOCLIENT_HELLO`; ver `NOTES.md`).
+
+Ojo: `doc/protocol.txt` de este repo es un borrador de 2011 que solo describe
+la capa MTP/UDP; NO define ids de comando. Los ids viven en
+`src/network/networkprotocol.h` upstream.
 
 ## 5. Contrato de crates (API que cada uno debe expone)
 
@@ -52,47 +63,64 @@ allí y cital la fuente en el doc comment.
 
 - `V3S { x, y, z: i16 }` — coordenadas de bloque (como `v3s16` de Luanti).
 - `V3F { x, y, z: f32 }` — posiciones de mundo (como `v3f`).
-- `NodeId(pub u16)`, `NodeId::IGNORE` (id 0 = "ignore").
+- `NodeId(pub u16)`, `NodeId::IGNORE` (id 0 = "ignore"; upstream usa 127,
+  ver `NOTES.md`).
 - `MAP_BLOCK_SIZE: i16 = 16`, `MAP_BLOCK_AREA: i32 = 4096`.
 - `Error` / `Result<T>`.
 
-### `lmap` (dep: lcore)
+### `lmap` (dep: lcore) — implementado en fase 1
 
-- `DrawType` enum (mínimo: `Air`, `Solid`, `Simple`, `Fluid`, `Glasslike`,
-  como los drawtypes `ND_*` de Luanti).
+- `DrawType` enum (17 variantes como los `NDT_*`/`ND_*` de Luanti).
 - `ContentDefinition { name, description, solid, walkable, pointable,
-  diggable, drawtype, .. }` (subset del `ContentDefinition` de Luanti).
+  diggable, drawtype, light_source }` (subset del `ContentFeatures` upstream).
 - `ContentDefinitions`: registro `NodeId -> ContentDefinition` con `register`
-  y `get`.
-- `MapBlock`: 16³ nodos con 3 capas de parámetros (param0/1/2) como Luanti;
-  índice de nodo `(z * 16 + x) * 16 + y` (verificar en `src/mapblock.h`);
-  `get_node`/`set_node` con coordenadas locales `V3S`.
+  y `get` (errores `DuplicateContent`/`UnknownContent`).
+- `MapNode { param0: u16, param1: u8, param2: u8 }`, 4 bytes como upstream
+  (`src/mapnode.h`).
+- `MapBlock`: 16³ nodos; índice de nodo **`(z * 16 + y) * 16 + x`**,
+  verificado en `src/mapblock.h` (`z*zstride + y*ystride + x`, con
+  `ystride=16`, `zstride=256`); `get_node`/`set_node` con coordenadas
+  locales `V3S` y errores `OutOfRange` (nunca pánico).
 - `Map`: almacenamiento esparso `HashMap<V3S, Arc<RwLock<MapBlock>>>` con
   `get_block`, `get_or_create_block`, `remove_block`.
-- La semántica de param1/param2 (CPT_*, facedir, etc.) está en
-  `src/nodedef.h`: implementar lo básico y documentar lo pendiente.
+- Error propio del crate (`lmap::Error`, thiserror) con `#[from]
+  lcore::Error`. La semántica de param1/param2 (CPT_*, facedir, etc.) está
+  en `src/nodedef.h`: documentada como pendiente para fases posteriores.
 
-### `lnet` (dep: lcore)
+### `lnet` (dep: lcore) — implementado en fase 1
 
 - Framing: cada paquete = `u16` big-endian (id de comando) + payload `bincode`.
-- `encode_frame(cmd: u16, value: &impl Serialize) -> Vec<u8>`.
-- `decode_frame(bytes: &[u8]) -> Result<(u16, Vec<u8>)>` (separa cabecera) y
-  decoding tipado `decode_message<T: DeserializeOwned>(...)`.
-- Comandos (usar los ids de `doc/protocol.txt`, verificarlos allí): subset fase
-  1: `TOSERVER_INIT`, `TOCLIENT_INIT`, `TOCLIENT_ACCESS_DENIED`, keepalive.
-- Los structs de mensajes derivan `Serialize`/`Deserialize`.
-- Tests round-trip: encode → decode → igualdad.
+- `encode_frame(cmd: u16, value: &impl Serialize) -> lcore::Result<Vec<u8>>`
+  (devuelve `Result`: bincode puede fallar y no se permite pánico).
+- `decode_frame(bytes: &[u8]) -> lcore::Result<(u16, Vec<u8>)>` y
+  `decode_message<T: DeserializeOwned>(payload: &[u8]) -> lcore::Result<T>`.
+- Comandos (verificados en `src/network/networkprotocol.h` upstream, tags
+  5.7.0 y master): subset fase 1: `TOSERVER_INIT` (0x02), `TOCLIENT_HELLO`
+  (0x02; sucesor del obsoleto `TOCLIENT_INIT`, id 0x10 "Obsolete") y
+  `TOCLIENT_ACCESS_DENIED` (0x0A). Sin keepalive: la confiabilidad la da la
+  capa MTP (`doc/protocol.txt`).
+- Mensajes: `ToServerInit`, `ToClientHello`, `ToClientAccessDenied` +
+  constantes `SERVER_ACCESSDENIED_*` (0..13). Todos derivan
+  `Serialize`/`Deserialize`.
 
-### `lserver` (deps: lcore, lmap, lnet)
+### `lserver` (deps: lcore, lmap, lnet) — implementado en fase 1
 
-- Struct `Server`: posee un `Map` y la configuración (dirección de bind, puerto).
-- Listener TCP con tokio, por defecto `127.0.0.1:30000` (puerto de Luanti).
-- Por conexión: leer frames; al recibir `TOSERVER_INIT` responder
-  `TOCLIENT_INIT`; ante mensaje desconocido o frame malformado: loguear y
-  cerrar la conexión (nunca hacer pánico).
-- Binario `src/main.rs` con `tracing-subscriber` (env filter).
+- Struct `Server`: posee un `lmap::Map` y la `ServerConfig` (por defecto
+  `127.0.0.1:30000`, puerto de Luanti; `with_port(0)` para tests).
+- Listener TCP con tokio; `run()` acepta concurrentemente (una tarea por
+  conexión) hasta shutdown gracioso con `Notify`.
+- Delimitación sobre TCP: cada frame de `lnet` viaja precedido de su
+  longitud en `u16` BE (módulo `lserver::framing`; igual que el prefijo de
+  tamaño del protocolo TCP de Luanti, `src/network/connection.h`).
+- Al recibir `TOSERVER_INIT` responder `TOCLIENT_HELLO`; ante mensaje
+  desconocido, payload inválido o frame malformado: loguear y cerrar la
+  conexión (nunca hacer pánico).
+- Binario `src/main.rs` con `tracing-subscriber` (env filter `RUST_LOG`);
+  Ctrl-C -> shutdown gracioso (`run()` en `tokio::spawn` porque `select!`
+  cancela el futuro de la rama no elegida).
 - Test de integración en `tests/`: levantar el server en puerto efímero,
-  conectar por TCP, mandar `TOSERVER_INIT` y asertar respuesta `TOCLIENT_INIT`.
+  conectar por TCP, mandar `TOSERVER_INIT` y asertar respuesta
+  `TOCLIENT_HELLO`.
 
 ## 6. Reporte final
 

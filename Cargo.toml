@@ -11,10 +11,9 @@ license = "LGPL-2.1-or-later"
 repository = "https://github.com/manuelburguitox-design/luanti"
 
 # Dependencias fijadas aquí para que todos los crates compartan versión.
+# Las dependencias internas entre crates (lcore, lmap, lnet, lserver) se
+# declaran con rutas relativas en cada crate (ver AGENTS.md §1).
 [workspace.dependencies]
-# internas
-lcore = { path = "crates/lcore", version = "0.1.0" }
-# externas
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 bincode = "1.3"

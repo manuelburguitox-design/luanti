@@ -117,6 +117,44 @@ tipados del handshake.
 - Filtro de calidad: 14 tests unitarios + 1 doctest, clippy 0 warnings,
   fmt OK.
 
+### Crate `lserver` (2026-12-17)
+
+Servidor dedicado: listener TCP (tokio), handshake, mapa del mundo.
+
+- **`TOCLIENT_HELLO` en vez de `TOCLIENT_INIT`**: nombre vigente upstream
+  desde la versión de protocolo 25 (verificado contra la API real de `lnet`
+  y `networkprotocol.h`). El test de integración asiértla.
+- **Prefijo de longitud `u16` BE por frame**: los frames de `lnet` no son
+  auto-delimitantes en TCP; `lserver::framing` antepone la longitud, igual
+  que el prefijo de tamaño de los paquetes TCP de Luanti
+  (`src/network/connection.h`). El tope de 65535 bytes evita asignaciones
+  descomunales por datos maliciosos.
+- **Shutdown gracioso con `Notify`**: `notify_one` guarda un permiso, así no
+  hay carrera si la señal llega antes de que `run()` espere.
+- **Bug detectado en pruebas de humo**: `select!` cancela el futuro de la
+  rama no elegida — Ctrl-C cancelaba `run()` sin dejarlo terminar su bucle.
+  Fix: `run()` vive en `tokio::spawn` y el shutdown se señaliza con la
+  manija `Notify`.
+- **Feature `signal` de tokio** agregada solo en `crates/lserver/Cargo.toml`
+  (la necesita el binario para `ctrl_c`); la raíz no se tocó.
+- Filtro de calidad: 15 tests (10 unitarios + 4 integración + 1 doctest),
+  clippy 0 warnings, fmt OK.
+
+## 2026-12-17 — Integración de la fase 1
+
+- Workspace verificado end-to-end por el integrador: `cargo fmt --all
+  --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo build --workspace` y `cargo test --workspace` → **56 tests en
+  verde** (lcore 9; lmap 19 + 1 doctest; lnet 14 + 1 doctest; lserver 10
+  unitarios + 4 integración + 1 doctest).
+- Entrada `lcore` eliminada del `[workspace.dependencies]` de la raíz: las
+  dependencias internas usan rutas relativas (`AGENTS.md` §1) y la entrada
+  sobrante generaba el warning `unused_workspace_dependencies` de cargo.
+- `Cargo.lock` commiteado (workspace con binario; builds reproducibles).
+- Contrato de la fase 1 corregido en `AGENTS.md` conforme a lo verificado
+  upstream (índice de MapBlock, ids de comando reales, `TOCLIENT_HELLO`,
+  framing TCP con prefijo de longitud).
+
 ## Plan de migración (fases)
 
 - [x] Fase 0: backups, vaciado del repo viejo y fork.

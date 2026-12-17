@@ -33,6 +33,16 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 El CI (GitHub Actions) ejecuta los mismos chequeos en cada push.
 
+### Ejecutar el servidor dedicado
+
+```sh
+cargo run -p lserver
+```
+
+Escucha en `127.0.0.1:30000` (puerto de Luanti) por defecto. Los logs se
+controlan con `RUST_LOG`, p. ej. `RUST_LOG=info cargo run -p lserver`.
+Ctrl-C apaga el servidor de forma graciosa.
+
 ## Contribuir
 
 Lee [`NOTES.md`](NOTES.md) (bitácora y decisiones de la migración) y
