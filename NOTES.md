@@ -200,6 +200,26 @@ Mensajes de transferencia de bloques:
 - Filtro de calidad: 22 tests unitarios + 1 doctest, clippy 0 warnings,
   fmt OK.
 
+### Crate `lworldgen` — fase 2 (2026-12-17)
+
+Generación de mundo determinista (crate nuevo):
+
+- **Modelo**: fBm 2D de Perlin (`noise` 0.9, 4 octavas, frecuencia 1/128)
+  mapea alturas al rango [24, 56]; plano de bedrock en `wy <= 3`, piedra,
+  tierra (4 nodos), césped en superficie y agua hasta el nivel del mar (30).
+  Las alturas se calculan en `i64` (sin desbordar con coords i16 extremas).
+- **Hallazgo real**: el `Fbm` de `noise` siembra cada octava con
+  `seed + octave`, así que semillas consecutivas (1 y 2) compartían 3 de 4
+  octavas y generaban mundos casi idénticos. Corregido con un finalizador
+  de avalancha splitmix64 (`mix_seed`); cubierto por tests.
+- Ids de contenido 10..=15 (air/stone/dirt/grass/water/bedrock), sin
+  colisión con los contenidos de prueba de `lmap` (1..=6, testeado);
+  `register_contents` da propiedades razonables (bedrock no cavable, agua
+  `Fluid`).
+- Invariantes del modelo verificadas en tiempo de compilación
+  (`const assert!`): editar mal una constante deja de compilar el crate.
+- Filtro de calidad: 15 tests + 1 doctest, clippy 0 warnings, fmt OK.
+
 ## Plan de migración (fases)
 
 - [x] Fase 0: backups, vaciado del repo viejo y fork.
