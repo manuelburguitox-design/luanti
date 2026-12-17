@@ -8,7 +8,12 @@
 //! `TOCLIENT_AUTH_REJECT`, el rechazo viaja en [`ToClientAccessDenied`];
 //! fase 4: edición de nodos — [`ToServerEditNode`] con el comando de
 //! extensión propio [`TOSERVER_EDIT_NODE`]; upstream no define un comando
-//! simple de colocación/cavado, ver [`commands`] para la verificación).
+//! simple de colocación/cavado, ver [`commands`] para la verificación;
+//! fase 5: chat cliente↔servidor — [`ToServerChatMessage`] y
+//! [`ToClientChatMessage`] con los ids de extensión [`TOSERVER_CHAT_MESSAGE`]
+//! y [`TOCLIENT_CHAT_MESSAGE`]; upstream define comandos de chat (`0x32`/
+//! `0x2F`) pero con forma de cable distinta, ver [`commands`] para la
+//! verificación).
 //!
 //! ## Formato sobre el cable
 //!

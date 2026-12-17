@@ -1,6 +1,8 @@
 //! Mensajes del protocolo de red: handshake (fase 1), transferencia de
-//! bloques (fase 2), aceptación de auth con `INIT2` (fase 3) y edición de
-//! nodos (fase 4, [`ToServerEditNode`], subset propio Rust↔Rust).
+//! bloques (fase 2), aceptación de auth con `INIT2` (fase 3), edición de
+//! nodos (fase 4, [`ToServerEditNode`]) y chat cliente↔servidor (fase 5,
+//! [`ToServerChatMessage`]/[`ToClientChatMessage`]; subset propio
+//! Rust↔Rust gateado por el ajuste `chat.enabled`).
 //!
 //! Las structs reflejan los campos que el Luanti upstream escribe/lee para
 //! cada mensaje, verificados en `src/network/networkprotocol.h` y en los
@@ -350,6 +352,56 @@ pub struct ToServerEditNode {
     pub content: String,
 }
 
+/// Payload de [`crate::TOSERVER_CHAT_MESSAGE`] (cliente → servidor,
+/// id de extensión `0x8002`).
+///
+/// Mensaje de chat que el cliente envía al servidor. Subset propio
+/// Rust↔Rust de la fase 5: el upstream define `TOSERVER_CHAT_MESSAGE`
+/// (`0x32`) pero su cable (`u16 length` + `wstring message`, sin remitente
+/// explícito — el emisor es la conexión autenticada implícitamente) no
+/// coincide con este subset; verificación completa y justificación en
+/// [`crate::commands`] (sección "Chat").
+///
+/// Gateado por el ajuste `chat.enabled` (fase 5: toda feature nueva es
+/// opt-in por defecto). El gate y la validación los aplica `lserver` en
+/// wave-2 — `lnet` solo define el mecanismo de cable.
+///
+/// Validación que aplica `lserver` (wave-2), NO este crate:
+///
+/// * Longitud de `content`: límite sugerido y documentado de **512 bytes UTF-8**; los mensajes más largos se deniegan (silencio para el cliente + log del servidor, espejando la política de [`crate::TOSERVER_EDIT_NODE`]). El cable bincode de `lnet` no impone límite propio: transporta el contenido íntegro (testeado con unicode largo).
+/// * Identidad del emisor: `sender` debe coincidir con el nombre del jugador autenticado en la conexión; un cliente no debe poder hacer pasar un mensaje por otro emisor (el servidor lo corrige o deniega).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToServerChatMessage {
+    /// Remitente del mensaje: nombre del jugador que lo envía. El servidor
+    /// (wave-2) debe validar que corresponda con la conexión autenticada.
+    pub sender: String,
+    /// Contenido del mensaje: texto plano en UTF-8. Límite sugerido de
+    /// 512 bytes, aplicado por `lserver` (wave-2).
+    pub content: String,
+}
+
+/// Payload de [`crate::TOCLIENT_CHAT_MESSAGE`] (servidor → cliente,
+/// id de extensión `0x8003`).
+///
+/// Mensaje de chat que el servidor difunde a los clientes: chat de
+/// jugadores y mensajes `Chat` encolados por mods (que en fase 4 solo se
+/// logueaban). Subset propio Rust↔Rust de la fase 5: el upstream define
+/// `TOCLIENT_CHAT_MESSAGE` (`0x2F`) con maquinaria `version`/`message_type`/
+/// timestamp y el nombre del jugador incrustado en el texto del mensaje;
+/// este subset lleva emisor y contenido separados. Verificación completa en
+/// [`crate::commands`] (sección "Chat").
+///
+/// Gateado por el ajuste `chat.enabled` (aplica `lserver`, wave-2). El
+/// contenido ya viene validado/formateado por el servidor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToClientChatMessage {
+    /// Remitente del mensaje (nombre del jugador o del sistema/mod).
+    pub sender: String,
+    /// Contenido del mensaje: texto plano en UTF-8, ya validado por el
+    /// servidor (wave-2).
+    pub content: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -681,6 +733,127 @@ mod tests {
             .expect_err("truncated");
         assert!(matches!(err, lcore::Error::Protocol(_)));
         let err = decode_message::<ToServerEditNode>(&[]).expect_err("empty");
+        assert!(matches!(err, lcore::Error::Protocol(_)));
+    }
+
+    fn sample_server_chat() -> ToServerChatMessage {
+        ToServerChatMessage {
+            sender: "alice".to_owned(),
+            content: "hola, mundo".to_owned(),
+        }
+    }
+
+    fn sample_client_chat() -> ToClientChatMessage {
+        ToClientChatMessage {
+            sender: "servidor".to_owned(),
+            content: "bienvenida".to_owned(),
+        }
+    }
+
+    #[test]
+    fn toserver_chat_message_round_trip() {
+        let msg = sample_server_chat();
+        let frame = encode_frame(commands::TOSERVER_CHAT_MESSAGE, &msg).expect("encode");
+        let (cmd, payload) = decode_frame(&frame).expect("decode frame");
+        assert_eq!(cmd, commands::TOSERVER_CHAT_MESSAGE);
+        let decoded: ToServerChatMessage = decode_message(&payload).expect("decode");
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn toclient_chat_message_round_trip() {
+        let msg = sample_client_chat();
+        let frame = encode_frame(commands::TOCLIENT_CHAT_MESSAGE, &msg).expect("encode");
+        let (cmd, payload) = decode_frame(&frame).expect("decode frame");
+        assert_eq!(cmd, commands::TOCLIENT_CHAT_MESSAGE);
+        let decoded: ToClientChatMessage = decode_message(&payload).expect("decode");
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn chat_message_frame_headers_are_extension_ids_big_endian() {
+        // 0x8002 → (0x80, 0x02) y 0x8003 → (0x80, 0x03): el bit alto marca
+        // extensión propia, igual que TOSERVER_EDIT_NODE.
+        let frame =
+            encode_frame(commands::TOSERVER_CHAT_MESSAGE, &sample_server_chat()).expect("encode");
+        assert_eq!(frame[0], 0x80);
+        assert_eq!(frame[1], 0x02);
+        let frame =
+            encode_frame(commands::TOCLIENT_CHAT_MESSAGE, &sample_client_chat()).expect("encode");
+        assert_eq!(frame[0], 0x80);
+        assert_eq!(frame[1], 0x03);
+    }
+
+    #[test]
+    fn chat_message_empty_content_round_trip() {
+        // Caso borde: contenido vacío en ambas direcciones. El servidor
+        // (wave-2) puede denegarlo, pero el mensaje debe viajar íntegro.
+        let to_server = ToServerChatMessage {
+            sender: "alice".to_owned(),
+            content: String::new(),
+        };
+        let frame = encode_frame(commands::TOSERVER_CHAT_MESSAGE, &to_server).expect("encode");
+        let (_, payload) = decode_frame(&frame).expect("decode frame");
+        let decoded: ToServerChatMessage = decode_message(&payload).expect("decode");
+        assert_eq!(decoded, to_server);
+        assert!(decoded.content.is_empty());
+
+        let to_client = ToClientChatMessage {
+            sender: String::new(),
+            content: String::new(),
+        };
+        let frame = encode_frame(commands::TOCLIENT_CHAT_MESSAGE, &to_client).expect("encode");
+        let (_, payload) = decode_frame(&frame).expect("decode frame");
+        let decoded: ToClientChatMessage = decode_message(&payload).expect("decode");
+        assert_eq!(decoded, to_client);
+        assert!(decoded.content.is_empty());
+    }
+
+    #[test]
+    fn chat_message_long_unicode_content_round_trip() {
+        // Caso borde: contenido unicode largo, por encima del límite
+        // sugerido de 512 bytes UTF-8. El límite LO APLICA lserver
+        // (wave-2); el cable de lnet debe transportar el contenido íntegro.
+        let long = "✨🌍ñ".repeat(60); // 9 bytes UTF-8 por repetición
+        assert!(long.len() > 512, "el caso debe superar el límite sugerido");
+
+        let msg = ToServerChatMessage {
+            sender: "alice".to_owned(),
+            content: long.clone(),
+        };
+        let frame = encode_frame(commands::TOSERVER_CHAT_MESSAGE, &msg).expect("encode");
+        let (_, payload) = decode_frame(&frame).expect("decode frame");
+        let decoded: ToServerChatMessage = decode_message(&payload).expect("decode");
+        assert_eq!(decoded, msg);
+        assert_eq!(decoded.content.len(), long.len());
+
+        let msg = ToClientChatMessage {
+            sender: "servidor".to_owned(),
+            content: long,
+        };
+        let frame = encode_frame(commands::TOCLIENT_CHAT_MESSAGE, &msg).expect("encode");
+        let (_, payload) = decode_frame(&frame).expect("decode frame");
+        let decoded: ToClientChatMessage = decode_message(&payload).expect("decode");
+        assert_eq!(decoded.content.len(), msg.content.len());
+    }
+
+    #[test]
+    fn corrupted_chat_message_payload_is_rejected() {
+        // Caso borde: payload truncado y payload vacío en ambas direcciones.
+        let frame =
+            encode_frame(commands::TOSERVER_CHAT_MESSAGE, &sample_server_chat()).expect("encode");
+        let (_, payload) = decode_frame(&frame).expect("decode frame");
+        let err = decode_message::<ToServerChatMessage>(&payload[..payload.len() - 1])
+            .expect_err("truncated");
+        assert!(matches!(err, lcore::Error::Protocol(_)));
+        let err = decode_message::<ToServerChatMessage>(&[]).expect_err("empty");
+        assert!(matches!(err, lcore::Error::Protocol(_)));
+
+        let frame =
+            encode_frame(commands::TOCLIENT_CHAT_MESSAGE, &sample_client_chat()).expect("encode");
+        let (_, payload) = decode_frame(&frame).expect("decode frame");
+        let err = decode_message::<ToClientChatMessage>(&payload[..payload.len() - 1])
+            .expect_err("truncated");
         assert!(matches!(err, lcore::Error::Protocol(_)));
     }
 }

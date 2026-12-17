@@ -683,6 +683,44 @@ iguales).
   conecta, recibe los bloques del spawn, espera el ADDNODE del timer del
   mod y asiért la piedra en su mundo local.
 
+## 2026-12-17 — Fase 5 (en curso): sistema de ajustes + features gateadas
+
+Petición nueva del propietario: **todo lo que se añada va a los ajustes** —
+nada por defecto forzado; los usuarios activan y desactivan cada feature a
+su antojo. Política adoptada: **toda funcionalidad nueva viene APAGADA por
+defecto** (opt-in explícito desde el archivo de configuración).
+
+Alcance (re-acotado para que la fase sea entregable; el resto va a fase 6):
+
+1. **`lsettings` (crate nuevo)** — sistema de ajustes: archivo TOML
+   (`luanti.toml`, ruta configurable; archivo ausente → defaults, el
+   arranque nunca falla), secciones tipadas ([server], [world],
+   [lighting], [chat], [mods]) con `#[serde(default)]` (archivos parciales
+   funcionan), API `load`/`load_or_default`/`save`/`default_toml`. Defaults:
+   todas las features nuevas en `false`/off.
+2. **Iluminación completa (`llight`, gateada por `lighting.enabled =
+   false`)**: luz diurna en `param1` (nibble bajo; el nocturno copia al
+   diurno — el ciclo día/noche es fase 6), sol + propagación lateral con
+   atenuación + emisores de contenido. Subset documentado: propagación
+   dentro del bloque (entre bloques = fase 6).
+3. **Chat por cable (`lnet`, gateado por `chat.enabled = false`)**:
+   mensajes de chat cliente↔servidor (verificar upstream; si no hay comando
+   limpio, extensión propia del rango 0x8000+) y difusión del servidor
+   (incluye los `Chat` de los mods, que hoy solo se loguean).
+4. **Persistencia del mapa (`lpersist`, crate nuevo, gateada por
+   `world.save_enabled = false`)**: archivos por bloque con magic + versión
+   + bulk, escritura atómica (temp + rename), `save_all`/`load_all`.
+
+Diferido a fase 6: renderizador GPU (wgpu — necesita dispositivo real con
+display para testear; este entorno no lo tiene), backend WASM de mods
+(wasmtime — compilación pesada), compatibilidad de cable MTP/UDP con el
+C++, ciclo día/noche, jugadores/auth completos, metadatos de nodos.
+
+**Flujo de verificación en la nube** (petición del propietario: el teléfono
+no compila): los agentes NO corren `cargo build/test/clippy/check` —
+escriben código y `cargo fmt` únicamente; el orquestador verifica en las
+ramas `wip/*` con GitHub Actions y corrige con base en los logs de CI.
+
 ## Plan de migración (fases)
 
 - [x] Fase 0: backups, vaciado del repo viejo y fork.
@@ -696,7 +734,9 @@ iguales).
       se adelantó a la fase 2.) Cliente/renderizador: fase 4.
 - [ ] Fase 4: API de mods (Luau sandboxed, cola de comandos, capacidades,
       hot reload, puerta WASM) + cliente headless + edición de nodos.
-- [ ] Fase 5: renderizador GPU (wgpu), iluminación completa (param1,
-      propagación, día/noche), compatibilidad de cable MTP/UDP con el C++,
-      backend WASM de mods, persistencia (formato de mapa/metas),
-      multijugador, pulido.
+- [ ] Fase 5: sistema de ajustes (`lsettings`, todo opt-in por defecto),
+      iluminación completa gateada, chat por cable, persistencia del mapa
+      (`lpersist`).
+- [ ] Fase 6: renderizador GPU (wgpu), backend WASM de mods, compatibilidad
+      MTP/UDP con el C++, ciclo día/noche, jugadores/auth, metadatos,
+      pulido.

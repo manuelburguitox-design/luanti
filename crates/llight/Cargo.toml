@@ -1,6 +1,6 @@
 [package]
 name = "llight"
-description = "Iluminación mínima del motor Luanti en Rust: luz solar por columna de los MapBlocks, paralelizada con rayon"
+description = "Iluminación del motor Luanti en Rust: luz solar por columna, propagación con atenuación y emisores en param1, paralelizada con rayon"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

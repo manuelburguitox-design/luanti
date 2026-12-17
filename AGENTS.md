@@ -5,7 +5,7 @@ antes de escribir código y cumplirlo estrictamente.
 
 > Nota: el contrato de la sección 5 refleja el estado tras la fase 1
 > (corregido conforme a la fuente upstream, §4) más la API de las fases 2
-> y 3. Los cambios están documentados en `NOTES.md`.
+> a 5 (ola 1 de la 5). Los cambios están documentados en `NOTES.md`.
 
 ## 1. Ownership (ESTRICTO)
 
@@ -23,9 +23,10 @@ antes de escribir código y cumplirlo estrictamente.
 
 - Rust estable, edition 2021.
 - Dependencias del workspace: `thiserror`, `serde`, `bincode`, `tokio`,
-  `tracing`, `tracing-subscriber`, `noise`, `rayon`.
-- `lcore`, `lmap`, `lnet`, `lworldgen`, `llight` son librerías; `lserver`
-  es librería + binario.
+  `tracing`, `tracing-subscriber`, `noise`, `rayon`, `toml`, `luau`,
+  `notify`.
+- `lcore`, `lmap`, `lnet`, `lworldgen`, `llight`, `lclient`, `lmods`,
+  `lsettings`, `lpersist` son librerías; `lserver` es librería + binario.
 
 ## 3. Filtro de calidad (obligatorio antes de dar tu crate por terminado)
 
@@ -135,6 +136,12 @@ la capa MTP/UDP; NO define ids de comando. Los ids viven en
   `AUTH_MECHANISM_*` (NONE=0, LEGACY_PASSWORD=1<<0, SRP=1<<1,
   FIRST_SRP=1<<2). `TOCLIENT_AUTH_REJECT` NO existe upstream: el rechazo
   es `TOCLIENT_ACCESS_DENIED` con código.
+- Fase 5 (chat): `TOSERVER_CHAT_MESSAGE` (0x8002) y `TOCLIENT_CHAT_MESSAGE`
+  (0x8003) — extensión propia (los comandos upstream 0x32/0x2F existen pero
+  su cable `wstring`/remitente implícito no encaja en este subset) con
+  `ToServerChatMessage { sender, content }` y `ToClientChatMessage { sender,
+  content }`. El gate `chat.enabled` y la validación (512 bytes, identidad
+  del emisor) las aplica `lserver`.
 
 ### `llight` (deps: lcore, lmap, rayon) — implementado en fase 3
 
@@ -151,6 +158,13 @@ la capa MTP/UDP; NO define ids de comando. Los ids viven en
 - Subset documentado: no considera el bloque de encima (voladizos en
   otros bloques no sombrean); la iluminación completa (param1,
   propagación, día/noche) es fase posterior.
+- Fase 5 — iluminación completa (gateada por `lighting.enabled`, lo
+  aplica `lserver`): `propagate_light(block, contents)` escribe la luz
+  diurna en `param1` (nibble bajo; el nocturno copia al diurno — el ciclo
+  día/noche es fase 6); sol + emisores (`light_source`) + BFS lateral con
+  atenuación -1, determinista; `LIGHT_MAX = 14`; `pack_param1` /
+  `unpack_param1_day` / `unpack_param1_night`. Subset: no cruza bloques
+  (entre bloques = fase 6).
 
 ### `lserver` (deps: lcore, lmap, lnet, lworldgen, llight) — implementado en fases 1-3
 
@@ -190,6 +204,30 @@ la capa MTP/UDP; NO define ids de comando. Los ids viven en
   salida después del streaming); manejo de `TOSERVER_EDIT_NODE` (validar →
   aplicar → difundir; denegaciones silenciosas + log); `mods_dir` en la
   config; hot reload con `ModWatcher`; mod de ejemplo en `mods/example/`.
+
+### `lsettings` — implementado en fase 5
+
+- Sistema de ajustes: archivo TOML (`luanti.toml` por defecto,
+  `DEFAULT_CONFIG_PATH`), secciones `[server]`, `[world]`, `[lighting]`,
+  `[chat]`, `[mods]` con `#[serde(default)]` (archivos parciales funcionan).
+- **Política del propietario: toda funcionalidad nueva viene APAGADA por
+  defecto** (`save_enabled`, `lighting.enabled`, `chat.enabled` = `false`).
+- `Settings::load` (estricta: ausente → `Err`), `load_or_default`
+  (tolerante: el arranque nunca falla), `save`, `default_toml()`.
+- Los valores de política usan `#[serde(default = "fn")]` por campo (los
+  defaults del tipo serían 0/"" — no son la política): al agregar campos de
+  política, seguir ese patrón y compartir la fuente con el `Default`
+  manual del struct.
+
+### `lpersist` — implementado en fase 5
+
+- Persistencia del mapa: un archivo por bloque
+  (`<world_dir>/blocks/<x>_<y>_<z>.bin`) con magic `LRS1` (u32 BE) +
+  `serialize_bulk(2, 1)` de lmap (16388 bytes).
+- `WorldStorage`: `save_block` (atómico: temp + `sync_all` + rename),
+  `load_block`, `save_all(map)`, `load_all() -> Map` (tolerante: archivo
+  corrupto → loguea + salta), `has_block`, `block_file`, `parse_block_name`.
+- El gate `world.save_enabled` (default `false`) lo aplica `lserver`.
 
 ## 6. Reporte final
 

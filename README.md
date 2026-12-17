@@ -5,13 +5,16 @@ reescribir su motor en Rust.
 
 [![CI](https://github.com/manuelburguitox-design/luanti/actions/workflows/ci.yml/badge.svg)](https://github.com/manuelburguitox-design/luanti/actions/workflows/ci.yml)
 
-> **Estado: fases 1-4 completas.** El motor C++ original fue eliminado de la
-> raíz (ver [`NOTES.md`](NOTES.md)); el código original vive upstream y en el
-> historial de este fork. El motor en Rust ya tiene mapa de voxels,
-> protocolo de red, servidor dedicado con generación de mundo **paralela
-> multihilo** (rayon, todos los núcleos), node timers, iluminación solar,
-> cliente headless y **API de mods sandboxed en Luau** (cola de comandos,
-> capacidades por mod, hot reload, puerta a WASM). Renderizador GPU: fase 5.
+> **Estado: fases 1-4 completas, fase 5 en curso.** El motor C++ original
+> fue eliminado de la raíz (ver [`NOTES.md`](NOTES.md)); el código original
+> vive upstream y en el historial de este fork. El motor en Rust ya tiene
+> mapa de voxels, protocolo de red, servidor dedicado con generación de
+> mundo **paralela multihilo** (rayon, todos los núcleos), node timers,
+> iluminación solar, cliente headless y **API de mods sandboxed en Luau**
+> (cola de comandos, capacidades por mod, hot reload, puerta a WASM).
+> **Fase 5 (en curso):** sistema de ajustes (`luanti.toml`, todo opt-in),
+> iluminación completa, chat por cable y persistencia del mapa — todas
+> gateadas por configuración. Renderizador GPU: fase 6.
 
 ## Estructura
 
@@ -25,6 +28,8 @@ reescribir su motor en Rust.
 | `crates/lserver` | Servidor dedicado: TCP + async (tokio), compuerta de versión, streaming paralelo de bloques, node timers, iluminación solar e integración de mods |
 | `crates/lclient` | Cliente headless: handshake completo, mundo local, edición de nodos |
 | `crates/lmods` | API de mods sandboxed: runtime Luau, cola de comandos, capacidades, hot reload |
+| `crates/lsettings` | Sistema de ajustes (`luanti.toml`): toda funcionalidad nueva es opt-in |
+| `crates/lpersist` | Persistencia del mapa: un archivo por bloque (magic LRS1 + bulk), escritura atómica |
 
 `doc/` conserva la documentación original de Luanti como referencia de diseño
 para la reescritura (en especial `doc/protocol.txt`).

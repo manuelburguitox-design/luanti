@@ -1,0 +1,24 @@
+# Configuración de ejemplo — copia este archivo a `luanti.toml` y ajusta.
+#
+# Política del proyecto: toda funcionalidad nueva viene APAGADA por
+# defecto (opt-in). Los valores de este archivo son los defaults del
+# motor (ver `lsettings::default_toml()` y la sección `lsettings` de
+# `NOTES.md`).
+
+[server]
+bind_addr = "127.0.0.1:30000" # dirección IP:puerto del servidor dedicado
+
+[world]
+seed = 0             # semilla del generador de terreno
+gen_radius = 2       # radio (en bloques) del área de spawn
+save_enabled = false # guardar/cargar el mapa en disco (crate lpersist)
+world_dir = "world"  # directorio (relativo) del mundo
+
+[lighting]
+enabled = false # iluminación completa (propagación + param1)
+
+[chat]
+enabled = false # chat por cable cliente<->servidor
+
+[mods]
+dir = "mods" # directorio de mods (runtime Luau sandboxed)

@@ -1,0 +1,13 @@
+[package]
+name = "lsettings"
+description = "Sistema de ajustes del motor Luanti en Rust: configuración TOML tipada (luanti.toml) con políticas opt-in."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

@@ -1,7 +1,7 @@
 //! Ids de comando del protocolo de red de Luanti (fase 1: handshake;
 //! fase 2: transferencia de bloques; fase 3: `INIT2`/aceptación de auth;
-//! fase 4: edición de nodos, con el primer comando del rango de extensión
-//! propio [`EXTENSION_BASE`]).
+//! fase 4: edición de nodos y fase 5: chat cliente↔servidor, con los
+//! comandos del rango de extensión propio [`EXTENSION_BASE`]).
 //!
 //! # Fuentes
 //!
@@ -64,6 +64,47 @@
 //! extensión es [`TOSERVER_EDIT_NODE`]; la difusión del cambio reutiliza los
 //! mensajes de fase 2 [`TOCLIENT_ADDNODE`] (`0x21`) y [`TOCLIENT_REMOVENODE`]
 //! (`0x22`), sin duplicarlos.
+//!
+//! # Chat cliente↔servidor y rango de extensión (fase 5)
+//!
+//! Verificado el 2026-12-17 en `src/network/networkprotocol.h` upstream
+//! (tag `master` y tag `5.7.0`): el protocolo upstream **SÍ** define comandos
+//! de chat:
+//!
+//! * `TOSERVER_CHAT_MESSAGE = 0x32` (cliente → servidor), en ambas tags:
+//!   `u16 length` + `wstring message`. **Sin campo de remitente**: el emisor
+//!   es la conexión autenticada implícitamente.
+//! * `TOCLIENT_CHAT_MESSAGE = 0x2F` (servidor → cliente). En `master`:
+//!   `u8 version (=1)`, `u8 message_type`, `u16 + wstring sendername`
+//!   (comentado "empty, unused"), `u16 + wstring message` (comentado
+//!   "includes the player name") y `u64 unix timestamp`. En 5.7.0:
+//!   `u8 version`, `u8 message_type`, `u16 sendername length`,
+//!   `wstring sendername`, `u16 length`, `wstring message`; además existía
+//!   el obsoleto `TOCLIENT_CHAT_MESSAGE_OLD = 0x30`.
+//!
+//! Aun existiendo, su cable NO es reutilizable limpio para el subset de la
+//! fase 5:
+//!
+//! * El subset fase 5 lleva remitente explícito (`sender`) en ambas
+//!   direcciones; upstream no lo tiene (cliente: conexión implícita;
+//!   servidor: el nombre del jugador va incrustado en el texto del mensaje y
+//!   el campo `sendername` de `master` está marcado "empty, unused"), y
+//!   añade maquinaria `version`/`message_type`/timestamp que el subset no
+//!   modela.
+//! * El texto upstream viaja como `wstring` (cadena ancha, acotada por
+//!   `WIDE_STRING_MAX_LEN = 0xFFFF`; ver `src/util/serialize.h`), no como
+//!   `String` UTF-8 de bincode.
+//! * Este framing es bincode Rust↔Rust desde la fase 1 (la compatibilidad de
+//!   cable con el motor C++ es fase 6 según `NOTES.md`), de modo que
+//!   reutilizar los ids upstream (`0x32`/`0x2F`) con un payload distinto
+//!   sugeriría una compatibilidad de wire que no existe.
+//!
+//! Por eso la fase 5 sigue el precedente de [`TOSERVER_EDIT_NODE`] y define
+//! el chat en el rango de extensión propio: [`TOSERVER_CHAT_MESSAGE`]
+//! (`0x8002`) y [`TOCLIENT_CHAT_MESSAGE`] (`0x8003`). Los nombres coinciden
+//! con los comandos upstream pero los ids NO: no hay colisión de ids
+//! (testeado en `extension_ids_do_not_collide_with_upstream`, cuya lista
+//! incluye `0x2F`, `0x30` y `0x32` de upstream).
 
 /// `TOSERVER_INIT` — primer paquete que envía el cliente tras conectar
 /// (cliente → servidor).
@@ -216,6 +257,46 @@ pub const EXTENSION_BASE: u16 = 0x8000;
 /// comando "edición denegada".
 pub const TOSERVER_EDIT_NODE: u16 = EXTENSION_BASE + 1;
 
+/// `TOSERVER_CHAT_MESSAGE` — mensaje de chat del cliente al servidor
+/// (cliente → servidor). Subset propio de la fase 5, gateado por el ajuste
+/// `chat.enabled` (toda feature nueva es opt-in por defecto; el gate lo
+/// aplica `lserver` en wave-2 — `lnet` es solo el mecanismo de cable).
+///
+/// Id de extensión: [`EXTENSION_BASE`] + 2. El upstream SÍ define un comando
+/// con este nombre (`TOSERVER_CHAT_MESSAGE = 0x32`, verificado el
+/// 2026-12-17 en `src/network/networkprotocol.h`, tags `master` y `5.7.0`),
+/// pero su cable —`u16 length` + `wstring message`, sin remitente explícito—
+/// no coincide con el subset `{ sender, content }` de la fase 5 y este
+/// framing es bincode Rust↔Rust; verificación completa en la sección "Chat"
+/// de la documentación del módulo. Payload: [`crate::ToServerChatMessage`].
+///
+/// Semántica: el cliente envía el contenido (texto plano UTF-8) con el
+/// nombre del emisor. La validación la aplica `lserver` (wave-2): longitud
+/// del contenido (límite sugerido y documentado: 512 bytes UTF-8) y
+/// autenticidad del emisor (debe coincidir con el jugador autenticado de la
+/// conexión). Las denegaciones son silenciosas para el cliente y se loguean
+/// en el servidor (espeja la política de [`TOSERVER_EDIT_NODE`]).
+pub const TOSERVER_CHAT_MESSAGE: u16 = EXTENSION_BASE + 2;
+
+/// `TOCLIENT_CHAT_MESSAGE` — mensaje de chat del servidor al cliente
+/// (servidor → cliente). Subset propio de la fase 5, gateado por el ajuste
+/// `chat.enabled` (ver [`TOSERVER_CHAT_MESSAGE`]).
+///
+/// Id de extensión: [`EXTENSION_BASE`] + 3. El upstream SÍ define un comando
+/// con este nombre (`TOCLIENT_CHAT_MESSAGE = 0x2F`; en `master`: `u8 version
+/// (=1)`, `u8 message_type`, `u16 + wstring sendername` marcado "empty,
+/// unused", `u16 + wstring message` que "includes the player name" y
+/// `u64 unix timestamp`; en 5.7.0 existía además el obsoleto
+/// `TOCLIENT_CHAT_MESSAGE_OLD = 0x30`), pero su cable no coincide con el
+/// subset `{ sender, content }` de la fase 5; verificación completa en la
+/// sección "Chat" de la documentación del módulo. Payload:
+/// [`crate::ToClientChatMessage`].
+///
+/// Semántica: el servidor difunde el mensaje a los clientes (incluidos los
+/// `Chat` encolados por mods, que en fase 4 solo se logueaban). El contenido
+/// ya viene validado/formateado por el servidor (wave-2).
+pub const TOCLIENT_CHAT_MESSAGE: u16 = EXTENSION_BASE + 3;
+
 /// Devuelve un nombre legible de `cmd` para debugging y logs.
 ///
 /// Cubre los ids definidos en este módulo; un id desconocido devuelve
@@ -232,6 +313,8 @@ pub fn command_name(cmd: u16) -> &'static str {
         TOCLIENT_ADDNODE => "TOCLIENT_ADDNODE",
         TOCLIENT_REMOVENODE => "TOCLIENT_REMOVENODE",
         TOSERVER_EDIT_NODE => "TOSERVER_EDIT_NODE",
+        TOSERVER_CHAT_MESSAGE => "TOSERVER_CHAT_MESSAGE",
+        TOCLIENT_CHAT_MESSAGE => "TOCLIENT_CHAT_MESSAGE",
         _ => "UNKNOWN",
     }
 }
@@ -303,9 +386,15 @@ mod tests {
         // Justificación completa en el doc de EXTENSION_BASE.
         assert_eq!(EXTENSION_BASE, 0x8000);
         assert_eq!(TOSERVER_EDIT_NODE, 0x8001);
-        // El bit alto está activo en ambos (marcan extensión propia).
+        // Fase 5: chat cliente↔servidor (ids de extensión; upstream tiene
+        // comandos con los mismos nombres en 0x32/0x2F, ver sección "Chat").
+        assert_eq!(TOSERVER_CHAT_MESSAGE, 0x8002);
+        assert_eq!(TOCLIENT_CHAT_MESSAGE, 0x8003);
+        // El bit alto está activo en todos (marcan extensión propia).
         assert_eq!(EXTENSION_BASE & 0x8000, 0x8000);
         assert_eq!(TOSERVER_EDIT_NODE & 0x8000, 0x8000);
+        assert_eq!(TOSERVER_CHAT_MESSAGE & 0x8000, 0x8000);
+        assert_eq!(TOCLIENT_CHAT_MESSAGE & 0x8000, 0x8000);
     }
 
     #[test]
@@ -314,7 +403,11 @@ mod tests {
         // ToClientCommand de src/network/networkprotocol.h upstream (tag
         // master y tag 5.7.0, consultados el 2026-12-17), incluyendo los
         // obsoletos/legacy (no se reutilizan ni se pisan). El hueco 0x3E no
-        // está definido en ninguna versión y tampoco se usa.
+        // está definido en ninguna versión y tampoco se usa. La lista cubre
+        // además los ids de chat upstream: 0x2F (TOCLIENT_CHAT_MESSAGE),
+        // 0x30 (TOCLIENT_CHAT_MESSAGE_OLD en 5.7.0) y 0x32
+        // (TOSERVER_CHAT_MESSAGE en 5.7.0 / TOCLIENT_ACTIVE_OBJECT_MESSAGES
+        // en master).
         const UPSTREAM_IDS: [u16; 75] = [
             // ToClientCommand (master):
             0x02, 0x03, 0x04, 0x05, 0x0A, 0x20, 0x21, 0x22, 0x27, 0x29, 0x2A, 0x2B, 0x2C, 0x2F,
@@ -331,11 +424,16 @@ mod tests {
             0x28, // TOSERVER_GROUND_ACTION / TOCLIENT_OBJECTDATA
             0x30, // TOSERVER_SIGNTEXT / TOCLIENT_CHAT_MESSAGE_OLD
         ];
+        // Todos los ids de extensión definidos en este módulo.
+        const OWN_IDS: [u16; 3] = [
+            TOSERVER_EDIT_NODE,
+            TOSERVER_CHAT_MESSAGE,
+            TOCLIENT_CHAT_MESSAGE,
+        ];
         for id in UPSTREAM_IDS {
-            assert_ne!(
-                TOSERVER_EDIT_NODE, id,
-                "colisión con un id upstream: {id:#06x}"
-            );
+            for &own in &OWN_IDS {
+                assert_ne!(own, id, "colisión con un id upstream: {id:#06x}");
+            }
             assert!(
                 id < EXTENSION_BASE,
                 "id upstream por encima del rango de extensión: {id:#06x}"
@@ -347,7 +445,19 @@ mod tests {
     fn command_name_covers_edit_node() {
         assert_eq!(command_name(TOSERVER_EDIT_NODE), "TOSERVER_EDIT_NODE");
         // Un id de extensión todavía no definido sigue siendo UNKNOWN.
+        // (0x8002/0x8003 ya NO son libres: son el chat de fase 5; se usa el
+        // extremo alto del rango, que permanece libre.)
         assert_eq!(command_name(EXTENSION_BASE), "UNKNOWN");
-        assert_eq!(command_name(0x8002), "UNKNOWN");
+        assert_eq!(command_name(0xFFFE), "UNKNOWN");
+    }
+
+    #[test]
+    fn command_name_covers_chat_ids() {
+        // Los nombres coinciden con los comandos upstream de chat
+        // (TOSERVER_CHAT_MESSAGE=0x32, TOCLIENT_CHAT_MESSAGE=0x2F) pero los
+        // ids son de extensión (0x8002/0x8003); ver sección "Chat" del
+        // módulo.
+        assert_eq!(command_name(TOSERVER_CHAT_MESSAGE), "TOSERVER_CHAT_MESSAGE");
+        assert_eq!(command_name(TOCLIENT_CHAT_MESSAGE), "TOCLIENT_CHAT_MESSAGE");
     }
 }

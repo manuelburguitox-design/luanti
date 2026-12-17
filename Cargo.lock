@@ -481,6 +481,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "lpersist"
+version = "0.1.0"
+dependencies = [
+ "lcore",
+ "lmap",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "lserver"
 version = "0.1.0"
 dependencies = [
@@ -495,6 +505,16 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "lsettings"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror",
+ "toml",
+ "tracing",
 ]
 
 [[package]]
