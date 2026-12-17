@@ -1,0 +1,12 @@
+[package]
+name = "lworldgen"
+description = "Generación de mundo del motor Luanti en Rust: terreno procedural determinista por semilla (noise)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lcore = { path = "../lcore" }
+lmap = { path = "../lmap" }
+noise = { workspace = true }

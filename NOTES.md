@@ -155,13 +155,40 @@ Servidor dedicado: listener TCP (tokio), handshake, mapa del mundo.
   upstream (índice de MapBlock, ids de comando reales, `TOCLIENT_HELLO`,
   framing TCP con prefijo de longitud).
 
+## 2026-12-17 — Fase 2 (en curso): protocolo completo + generación de mundo
+
+Alcance (se adelanta la generación de mundo —planeada para la fase 3— porque
+sin terreno real la transferencia de MapBlocks no se puede demostrar de
+punta a punta):
+
+1. **Compuerta de versión + `TOCLIENT_ACCESS_DENIED` real** (`lserver`): el
+   servidor declara su rango de protocolo de red y versión de formato de
+   serialización soportados; si no hay intersección con el cliente, rechaza
+   con `WRONG_VERSION` y cierra la conexión.
+2. **Serialización bulk de MapBlocks** (`lmap`): formato espejo del
+   `MapNode::serializeBulk` upstream (contenidos de todos los nodos, luego
+   `param1`, luego `param2`; anchos configurables). Paso hacia la
+   compatibilidad de cable con el motor C++.
+3. **Mensajes de transferencia de bloques** (`lnet`): `TOCLIENT_BLOCKDATA`,
+   `TOCLIENT_ADD_NODE`, `TOCLIENT_REMOVE_NODE`, con ids verificados contra
+   `src/network/networkprotocol.h` upstream.
+4. **Generación de mundo** (`lworldgen`, crate nuevo): terreno determinista
+   por semilla con la crate `noise` (fBm): bedrock, stone, dirt, grass y
+   agua hasta el nivel del mar.
+5. **Streaming del servidor** (`lserver`): tras el handshake, genera el área
+   de spawn y manda sus bloques con `TOCLIENT_BLOCKDATA`.
+
+Diferido a fase 3: handshake `INIT2` completo (negociación de auth),
+iluminación, node timers, cliente.
+
 ## Plan de migración (fases)
 
 - [x] Fase 0: backups, vaciado del repo viejo y fork.
 - [x] Fase 1: eliminar motor C++; fundación Rust (workspace, CI, `lcore`,
       `lmap`, `lnet`, `lserver` con tests y CI en verde).
-- [ ] Fase 2: protocolo completo (handshake INIT2, transferencia de MapBlocks
-      con el formato de `doc/protocol.txt`), serialización compatible.
+- [ ] Fase 2: protocolo completo (compuerta de versión, `ACCESS_DENIED`,
+      transferencia de MapBlocks, serialización bulk) + generación de mundo
+      (`lworldgen`). Handshake `INIT2`/auth diferido a fase 3.
 - [ ] Fase 3: generación de mundo (noise), iluminación, node timers.
 - [ ] Fase 4: cliente (renderizador) y scripting/Lua.
 - [ ] Fase 5: persistencia (formato de mapa/metas), multijugador, pulido.
