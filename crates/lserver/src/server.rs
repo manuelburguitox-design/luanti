@@ -31,6 +31,21 @@
 //!     "bomba de salida" (`outbound_pump`) los escribe en su socket. Los
 //!     bloques del streaming inicial NO cambian de camino (se escriben
 //!     directo en la conexión, en orden canónico).
+//! * **Fase 5 — features opt-in gateadas por [`ServerConfig`]**:
+//!   * `lighting_enabled`: [`llight::propagate_light`] se aplica a los
+//!     bloques del spawn recién generados (ver [`crate::streaming`]) y a
+//!     cada edición de nodo aplicada ([`apply_node`], clientes y mods)
+//!     ANTES de serializar/difundir. Con el flag apagado, `param1` no se
+//!     toca (comportamiento de las fases 3-4).
+//!   * `chat_enabled`: `TOSERVER_CHAT_MESSAGE` (`0x8002`) tras el
+//!     handshake: contenido ≤ [`MAX_CHAT_CONTENT_LEN`] bytes UTF-8, `sender`
+//!     corregido al jugador autenticado de la conexión y difusión
+//!     `TOCLIENT_CHAT_MESSAGE` (`0x8003`) a TODOS los clientes (el emisor
+//!     incluido) por el mismo canal de difusión. Con el flag apagado los
+//!     mensajes se loguean e ignoran (sin difusión).
+//!   * `save_enabled`: [`crate::persistence`] carga el mundo de
+//!     [`ServerConfig::world_dir`] al arrancar y lo guarda al apagar (antes
+//!     del shutdown de mods). Con el flag apagado, cero escrituras en disco.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -42,10 +57,11 @@ use llight::SunlightMask;
 use lmap::{ContentDefinitions, Map, MapBlock, MapNode, NodeTimers};
 use lnet::{
     command_name, decode_frame, decode_message, encode_frame, ToClientAccessDenied,
-    ToClientAddNode, ToClientAuthAccept, ToClientHello, ToServerEditNode, ToServerInit,
-    ToServerInit2, AUTH_MECHANISM_NONE, SERVER_ACCESSDENIED_WRONG_VERSION, TOCLIENT_ACCESS_DENIED,
-    TOCLIENT_ADDNODE, TOCLIENT_AUTH_ACCEPT, TOCLIENT_HELLO, TOSERVER_EDIT_NODE, TOSERVER_INIT,
-    TOSERVER_INIT2,
+    ToClientAddNode, ToClientAuthAccept, ToClientChatMessage, ToClientHello, ToServerChatMessage,
+    ToServerEditNode, ToServerInit, ToServerInit2, AUTH_MECHANISM_NONE,
+    SERVER_ACCESSDENIED_WRONG_VERSION, TOCLIENT_ACCESS_DENIED, TOCLIENT_ADDNODE,
+    TOCLIENT_AUTH_ACCEPT, TOCLIENT_CHAT_MESSAGE, TOCLIENT_HELLO, TOSERVER_CHAT_MESSAGE,
+    TOSERVER_EDIT_NODE, TOSERVER_INIT, TOSERVER_INIT2,
 };
 use lworldgen::{TerrainGenerator, WorldGenSettings};
 use tokio::net::tcp::OwnedWriteHalf;
@@ -56,6 +72,7 @@ use tracing::{debug, error, info, warn};
 use crate::config::{ServerConfig, DEFAULT_RECOMMENDED_SEND_INTERVAL};
 use crate::framing;
 use crate::mods;
+use crate::persistence;
 use crate::streaming;
 use crate::timers;
 
@@ -286,6 +303,13 @@ pub(crate) fn resolve_content(inner: &Inner, content: &str) -> Option<NodeId> {
 /// que el streaming: nunca se sostiene un lock a través de un `.await`.
 /// Un fallo de escritura (imposible con coords locales válidas) se loguea;
 /// nunca hay pánico.
+///
+/// Fase 5 (gate [`ServerConfig::lighting_enabled`]): con el flag activo, la
+/// iluminación completa del bloque editado
+/// ([`llight::propagate_light`]) se recalcula AQUÍ (mismo lock de escritura,
+/// ANTES de difundir `TOCLIENT_ADDNODE` o serializar el bloque), así todo
+/// consumidor posterior del mapa ve `param1` al día. Con el flag apagado
+/// (default) `param1` no se toca: comportamiento de las fases 3-4.
 pub(crate) fn apply_node(inner: &Inner, pos: V3S, id: NodeId) {
     let (block_pos, local) = split_node_position(pos);
     let block = {
@@ -295,6 +319,9 @@ pub(crate) fn apply_node(inner: &Inner, pos: V3S, id: NodeId) {
     let mut guard = write_block(&block);
     if let Err(err) = guard.set_node(local, MapNode::new(id)) {
         warn!(%pos, %id, %err, "no se pudo aplicar el nodo al mapa");
+    }
+    if inner.config.lighting_enabled {
+        llight::propagate_light(&mut guard, &inner.contents);
     }
 }
 
@@ -337,6 +364,94 @@ pub(crate) fn broadcast_node(inner: &Inner, pos: V3S, id: NodeId) {
     }
 }
 
+/// Longitud máxima del contenido de un mensaje de chat, en bytes UTF-8
+/// (fase 5).
+///
+/// `String::len` es la longitud en bytes; el contenido de
+/// [`lnet::ToServerChatMessage`] ya es UTF-8 por tipo, así que la
+/// comprobación de bytes Y de UTF-8 queda cubierta con una sola medida.
+/// El límite lo fija el contrato de la fase 5 (ver
+/// [`lnet::TOSERVER_CHAT_MESSAGE`]); un mensaje mayor se deniega en
+/// silencio (logueado en el servidor).
+pub(crate) const MAX_CHAT_CONTENT_LEN: usize = 512;
+
+/// Difunde un mensaje de chat (`TOCLIENT_CHAT_MESSAGE`) a TODAS las
+/// conexiones suscritas (fase 5).
+///
+/// Usa el mismo canal de difusión que `ADDNODE`/`REMOVENODE` (las bombas de
+/// salida lo escriben en los sockets después del streaming inicial). Sin
+/// suscriptores (o con el canal cerrado) es un no-op logueado a `debug`.
+pub(crate) fn broadcast_chat(inner: &Inner, sender: &str, content: &str) {
+    let message = ToClientChatMessage {
+        sender: sender.to_owned(),
+        content: content.to_owned(),
+    };
+    match encode_frame(TOCLIENT_CHAT_MESSAGE, &message) {
+        Ok(frame) => {
+            if let Err(err) = inner.broadcast.send(frame) {
+                debug!(%err, "difusión de chat sin suscriptores (o canal cerrado)");
+            }
+        }
+        Err(err) => {
+            error!(%err, "no se pudo codificar el frame de chat difundido");
+        }
+    }
+}
+
+/// Procesa un `TOSERVER_CHAT_MESSAGE` de un cliente (fase 5).
+///
+/// Gates y validación, en orden (todos con denegación SILENCIOSA para el
+/// cliente y log en el servidor, política de [`lnet::TOSERVER_EDIT_NODE`]):
+///
+/// 1. [`ServerConfig::chat_enabled`] apagado (default): loguea e ignora —
+///    sin difusión ni cierre de conexión.
+/// 2. Contenido > [`MAX_CHAT_CONTENT_LEN`] bytes UTF-8: denegado.
+/// 3. **Corrección del remitente (decisión documentada)**: si `sender` no
+///    coincide con el nombre del jugador autenticado en la conexión
+///    (`TOSERVER_INIT.player_name`), se loguea y se CORRIGE al autenticado
+///    en vez de denegar: el subset de auth es `NONE` (no hay credenciales
+///    que verificar más allá del nombre de la conexión), y corregir mantiene
+///    la difusión viva ante clientes maliciosos o torpes. Un cliente no puede
+///    hacer pasar un mensaje por otro emisor: el `sender` difundido es SIEMPRE
+///    el de la conexión.
+///
+/// Si pasa todo: se difunde [`lnet::ToClientChatMessage`] con el `sender`
+/// corregido al canal de difusión (TODOS los clientes, incluido el emisor).
+pub(crate) fn handle_chat_message(
+    inner: &Inner,
+    connection_player: &str,
+    msg: &ToServerChatMessage,
+) {
+    if !inner.config.chat_enabled {
+        warn!(
+            sender = %msg.sender,
+            "chat desactivado (chat.enabled = false); mensaje ignorado (sin difusión)"
+        );
+        return;
+    }
+    if msg.content.len() > MAX_CHAT_CONTENT_LEN {
+        warn!(
+            sender = %msg.sender,
+            len = msg.content.len(),
+            limite = MAX_CHAT_CONTENT_LEN,
+            "mensaje de chat denegado: contenido demasiado largo (silencioso para el cliente)"
+        );
+        return;
+    }
+    let sender = if msg.sender == connection_player {
+        connection_player
+    } else {
+        warn!(
+            declared = %msg.sender,
+            authenticated = %connection_player,
+            "chat: sender no coincide con la conexión autenticada; se corrige"
+        );
+        connection_player
+    };
+    info!(%sender, len = msg.content.len(), "mensaje de chat difundido");
+    broadcast_chat(inner, sender, &msg.content);
+}
+
 /// Servidor dedicado del motor.
 ///
 /// Posee el mundo ([`Map`], [`ContentDefinitions`] registrados por
@@ -348,13 +463,15 @@ pub(crate) fn broadcast_node(inner: &Inner, pos: V3S, id: NodeId) {
 /// ([`timers::world_tick_loop`]) y termina hasta que se señaliza el apagado
 /// con [`Server::shutdown`] o [`Server::shutdown_handle`].
 ///
-/// Por conexión (fases 2-4): compuerta de versión en `TOSERVER_INIT` (ver
+/// Por conexión (fases 2-5): compuerta de versión en `TOSERVER_INIT` (ver
 /// [`ServerConfig`]), respuesta `TOCLIENT_HELLO` (auth `NONE` solamente) o
 /// rechazo `TOCLIENT_ACCESS_DENIED`, `TOCLIENT_AUTH_ACCEPT` inmediato,
 /// espera del `TOSERVER_INIT2` del cliente y streaming paralelo del área de
 /// spawn con `TOCLIENT_BLOCKDATA` cuando `config.gen_radius > 0`. Tras el
 /// handshake, `TOSERVER_EDIT_NODE` (fase 4) edita nodos y se difunde
-/// `TOCLIENT_ADDNODE` a todos; cualquier otro comando cierra la conexión.
+/// `TOCLIENT_ADDNODE` a todos, y `TOSERVER_CHAT_MESSAGE` (fase 5, gate
+/// [`ServerConfig::chat_enabled`]) se valida y difunde
+/// `TOCLIENT_CHAT_MESSAGE`; cualquier otro comando cierra la conexión.
 ///
 /// [`Server::run`] lanza además el hilo dedicado de mods (fase 4, módulo
 /// interno `crate::mods`): carga los mods de `config.mods_dir`, despacha
@@ -523,12 +640,23 @@ impl Server {
     /// ([`Server::shutdown`]). Los errores de aceptación se loguean y se
     /// reintenta; nunca hacen pánico.
     ///
+    /// Antes del bucle de aceptación carga el mundo persistido (fase 5,
+    /// gate [`ServerConfig::save_enabled`], ver [`crate::persistence`]):
+    /// ANTES de lanzar el hilo de mods para que los `on_init` vean el mundo
+    /// guardado. Un `world_dir` ausente o ilegible se loguea y el servidor
+    /// arranca con un mundo nuevo (el arranque nunca falla por esto).
+    ///
     /// Al terminar el bucle de aceptación detiene el loop de tick con el
     /// mismo [`Notify`] (marca [`Inner::shutting_down`] + `notify_waiters`;
     /// la marca es la red de seguridad si el loop aún no esperaba) y espera
-    /// a que su tarea termine (≤ un periodo de tick). Después detiene el
-    /// hilo de mods (evento `Shutdown` a los scripts + join, vía
-    /// `spawn_blocking` para no bloquear el runtime).
+    /// a que su tarea termine (≤ un periodo de tick). Después GUARDA el
+    /// mundo (fase 5, mismo gate; DECISIÓN DE ORDEN: el guardado ocurre
+    /// ANTES del shutdown de mods para que el estado del mundo quede
+    /// persistido aunque el cierre de los scripts se cuelgue o falle — el
+    /// coste documentado es que las ediciones de `on_shutdown` NO se
+    /// persisten) y por último detiene el hilo de mods (evento `Shutdown` a
+    /// los scripts + join, vía `spawn_blocking` para no bloquear el
+    /// runtime).
     pub async fn run(&mut self) -> Result<()> {
         let listener = match self.listener.take() {
             Some(listener) => listener,
@@ -539,8 +667,16 @@ impl Server {
             %addr,
             gen_radius = self.config().gen_radius,
             mods_dir = %self.config().mods_dir.display(),
+            lighting_enabled = self.config().lighting_enabled,
+            chat_enabled = self.config().chat_enabled,
+            save_enabled = self.config().save_enabled,
             "lserver escuchando conexiones"
         );
+
+        // Fase 5 (gate world.save_enabled): carga del mundo persistido
+        // ANTES del hilo de mods (los on_init ven el mundo guardado). Con el
+        // flag apagado es un no-op (cero acceso a disco).
+        persistence::load_world(&self.inner);
 
         // Hilo dedicado de mods (fase 4): carga asíncrona desde mods_dir;
         // un directorio ausente o mods rotos se loguean y el servidor
@@ -591,6 +727,13 @@ impl Server {
         if let Err(err) = tick_task.await {
             warn!(%err, "la tarea del world tick terminó anormalmente");
         }
+
+        // Fase 5 (gate world.save_enabled): guardar el mundo ANTES del
+        // shutdown de mods (decisión de orden documentada en run(): el
+        // estado del mundo queda persistido aunque el cierre de los scripts
+        // se cuelgue; las ediciones de on_shutdown NO se persisten). Con el
+        // flag apagado es un no-op (cero escrituras en disco).
+        persistence::save_world(&self.inner);
 
         // Detener el hilo de mods (fase 4): evento Shutdown a los scripts,
         // drenaje pendiente descartado y join. El join se espera vía
@@ -681,16 +824,20 @@ fn check_version(server: &ServerConfig, client: &ToServerInit) -> VersionCheck {
 ///    `gen_radius > 0`. Antes del streaming la conexión ya está SUSCRITA al
 ///    canal de difusión (fase 4): las ediciones aplicadas mientras se
 ///    envían los bloques se encolan para este cliente en vez de perderse.
-/// 4. **Edición de nodos (fase 4)**: tras el streaming arranca la bomba de
-///    salida ([`outbound_pump`]: escribe los frames difundidos en el
-///    socket, así el cliente recibe primero los bloques y después los
-///    `ADDNODE`) y el bucle de lectura acepta [`TOSERVER_EDIT_NODE`]:
-///    resuelve el contenido, aplica el nodo al `Map` y difunde
-///    `TOCLIENT_ADDNODE` a TODOS los clientes (el editor incluido). Las
-///    denegaciones (contenido desconocido) son silenciosas para el cliente y
-///    se loguean (decisión documentada en `lnet::TOSERVER_EDIT_NODE`).
-///    Cualquier otro comando, frame malformado, payload inválido o EOF
-///    cierra la conexión.
+/// 4. **Edición de nodos (fase 4) y chat (fase 5)**: tras el streaming
+///    arranca la bomba de salida ([`outbound_pump`]: escribe los frames
+///    difundidos en el socket, así el cliente recibe primero los bloques y
+///    después los `ADDNODE`/chat encolados) y el bucle de lectura acepta:
+///    * [`TOSERVER_EDIT_NODE`]: resuelve el contenido, aplica el nodo al
+///      `Map` y difunde `TOCLIENT_ADDNODE` a TODOS los clientes (el editor
+///      incluido). Las denegaciones (contenido desconocido) son silenciosas
+///      para el cliente y se loguean (decisión documentada en
+///      `lnet::TOSERVER_EDIT_NODE`).
+///    * [`TOSERVER_CHAT_MESSAGE`] (gate [`ServerConfig::chat_enabled`]):
+///      [`handle_chat_message`] valida (≤ [`MAX_CHAT_CONTENT_LEN`] bytes
+///      UTF-8, `sender` corregido al jugador autenticado de la conexión) y
+///      difunde `TOCLIENT_CHAT_MESSAGE` a todos. Con el flag apagado se
+///      loguea e ignora (la conexión NO se cierra).
 ///
 /// Comando desconocido, frame malformado, payload inválido o EOF en esta
 /// etapa: se loguea y la conexión se cierra — nunca pánico. Devuelve `Ok(())`
@@ -720,6 +867,10 @@ async fn serve_client(stream: TcpStream, inner: Arc<Inner>) -> Result<()> {
     // decoding: se loguea y la conexión muere.
     let init: ToServerInit = decode_message(&payload)
         .map_err(|err| Error::Protocol(format!("invalid TOSERVER_INIT payload: {err}")))?;
+    // Fase 5: jugador autenticado de ESTA conexión (el `player_name` del
+    // `TOSERVER_INIT`): el `sender` de los mensajes de chat se corrige a
+    // este valor (ver handle_chat_message).
+    let player_name = init.player_name.clone();
     handle_init(&inner, &mut writer, &init).await?;
 
     // Etapa 2: TOSERVER_INIT2 (ACK del AUTH_ACCEPT; el servidor no streamea
@@ -781,22 +932,41 @@ async fn serve_client(stream: TcpStream, inner: Arc<Inner>) -> Result<()> {
                 break;
             }
         };
-        if cmd != TOSERVER_EDIT_NODE {
-            warn!(
-                cmd,
-                name = command_name(cmd),
-                "comando tras el handshake (fuera del subset fase 4); cerrando la conexión"
-            );
-            break;
-        }
-        let edit: ToServerEditNode = match decode_message(&payload) {
-            Ok(edit) => edit,
-            Err(err) => {
-                warn!(%err, "payload inválido de TOSERVER_EDIT_NODE; cerrando la conexión");
+        match cmd {
+            TOSERVER_EDIT_NODE => {
+                let edit: ToServerEditNode = match decode_message(&payload) {
+                    Ok(edit) => edit,
+                    Err(err) => {
+                        warn!(%err, "payload inválido de TOSERVER_EDIT_NODE; cerrando la conexión");
+                        break;
+                    }
+                };
+                handle_client_edit(&inner, &edit);
+            }
+            TOSERVER_CHAT_MESSAGE => {
+                // Fase 5 (gate chat.enabled): el handler decide — con el
+                // flag apagado loguea e ignora (la conexión sigue abierta),
+                // con el flag activo valida y difunde. Un payload
+                // indescifrable es violación de protocolo: cierra la
+                // conexión (misma política que EDIT_NODE).
+                let chat: ToServerChatMessage = match decode_message(&payload) {
+                    Ok(chat) => chat,
+                    Err(err) => {
+                        warn!(%err, "payload inválido de TOSERVER_CHAT_MESSAGE; cerrando la conexión");
+                        break;
+                    }
+                };
+                handle_chat_message(&inner, &player_name, &chat);
+            }
+            other => {
+                warn!(
+                    cmd = other,
+                    name = command_name(other),
+                    "comando tras el handshake (fuera del subset); cerrando la conexión"
+                );
                 break;
             }
-        };
-        handle_client_edit(&inner, &edit);
+        }
     }
 
     // Señalizar la parada de la bomba: al soltar cancel_tx su `select!`
@@ -1425,5 +1595,188 @@ mod tests {
         assert_eq!(config.mods_dir, std::path::PathBuf::from("mods"));
         let config = config.with_mods_dir("/tmp/x");
         assert_eq!(config.mods_dir, std::path::PathBuf::from("/tmp/x"));
+    }
+
+    /// Fase 5 (chat): con el flag activo, `handle_chat_message` difunde
+    /// `TOCLIENT_CHAT_MESSAGE` con el `sender` CORREGIDO al jugador
+    /// autenticado de la conexión (aunque el cliente declare otro).
+    #[test]
+    fn chat_message_broadcasts_with_corrected_sender() {
+        let inner = Inner::new(ServerConfig::with_port(0).with_chat_enabled(true));
+        let mut rx = inner.broadcast.subscribe();
+        handle_chat_message(
+            &inner,
+            "alice",
+            &ToServerChatMessage {
+                sender: "mallory".to_owned(),
+                content: "hola mundo".to_owned(),
+            },
+        );
+        let frame = rx.try_recv().expect("el chat se difunde");
+        let (cmd, payload) = lnet::decode_frame(&frame).expect("frame válido");
+        assert_eq!(cmd, TOCLIENT_CHAT_MESSAGE);
+        let message: ToClientChatMessage = lnet::decode_message(&payload).expect("payload");
+        assert_eq!(message.sender, "alice", "sender corregido al autenticado");
+        assert_eq!(message.content, "hola mundo");
+    }
+
+    /// Fase 5 (chat): sender coincide con la conexión → se difunde tal cual.
+    #[test]
+    fn chat_message_matching_sender_is_not_rewritten() {
+        let inner = Inner::new(ServerConfig::with_port(0).with_chat_enabled(true));
+        let mut rx = inner.broadcast.subscribe();
+        handle_chat_message(
+            &inner,
+            "alice",
+            &ToServerChatMessage {
+                sender: "alice".to_owned(),
+                content: "yendo al norte".to_owned(),
+            },
+        );
+        let frame = rx.try_recv().expect("el chat se difunde");
+        let (_, payload) = lnet::decode_frame(&frame).expect("frame válido");
+        let message: ToClientChatMessage = lnet::decode_message(&payload).expect("payload");
+        assert_eq!(message.sender, "alice");
+        assert_eq!(message.content, "yendo al norte");
+    }
+
+    /// Fase 5 (chat): contenido > 512 bytes → denegado en silencio (nada
+    /// difundido); exactamente 512 bytes SÍ se difunde (frontera).
+    #[test]
+    fn chat_content_limit_is_512_bytes() {
+        let inner = Inner::new(ServerConfig::with_port(0).with_chat_enabled(true));
+        let mut rx = inner.broadcast.subscribe();
+
+        // 513 bytes: excede → silencio.
+        let too_long = "x".repeat(MAX_CHAT_CONTENT_LEN + 1);
+        handle_chat_message(
+            &inner,
+            "alice",
+            &ToServerChatMessage {
+                sender: "alice".to_owned(),
+                content: too_long,
+            },
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "el contenido > 512 bytes no debe difundirse"
+        );
+
+        // 512 bytes: la frontera exacta se acepta.
+        let exact = "y".repeat(MAX_CHAT_CONTENT_LEN);
+        handle_chat_message(
+            &inner,
+            "alice",
+            &ToServerChatMessage {
+                sender: "alice".to_owned(),
+                content: exact,
+            },
+        );
+        let frame = rx.try_recv().expect("la frontera exacta se difunde");
+        let (_, payload) = lnet::decode_frame(&frame).expect("frame válido");
+        let message: ToClientChatMessage = lnet::decode_message(&payload).expect("payload");
+        assert_eq!(message.content.len(), MAX_CHAT_CONTENT_LEN);
+    }
+
+    /// Fase 5 (chat): con el flag INACTIVO (default), el mensaje se ignora
+    /// (sin difusión) y la llamada no falla (el llamador loguea y sigue).
+    #[test]
+    fn chat_message_disabled_flag_ignores_silently() {
+        let inner = Inner::new(ServerConfig::with_port(0)); // chat off
+        let mut rx = inner.broadcast.subscribe();
+        handle_chat_message(
+            &inner,
+            "alice",
+            &ToServerChatMessage {
+                sender: "alice".to_owned(),
+                content: "hola".to_owned(),
+            },
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "con chat.enabled = false no debe difundirse nada"
+        );
+    }
+
+    /// Bloque de prueba de la fase 5: `y >= 8` aire (las columnas ven el
+    /// sol) y `y < 8` piedra (opaco). Devuelve el `Arc` del bloque.
+    fn air_over_stone_block(inner: &Inner, pos: V3S) -> std::sync::Arc<RwLock<MapBlock>> {
+        let (block_pos, _) = split_node_position(pos);
+        let mut map = lock_map(&inner.map);
+        let block = map.get_or_create_block(block_pos);
+        let mut guard = write_block(&block);
+        for z in 0..16i16 {
+            for y in 0..16i16 {
+                for x in 0..16i16 {
+                    let content = if y >= 8 {
+                        lworldgen::ID_AIR
+                    } else {
+                        lworldgen::ID_STONE
+                    };
+                    guard
+                        .set_node(V3S::new(x, y, z), lmap::MapNode::new(content))
+                        .expect("coordenada local válida");
+                }
+            }
+        }
+        // El guard suelta el lock de escritura ANTES de mover el Arc
+        // (E0505: el guard mantiene un borrow de `block` hasta su drop).
+        drop(guard);
+        block
+    }
+
+    /// Fase 5 (iluminación): con `lighting_enabled` activo, `apply_node`
+    /// recalcula `param1` del bloque editado: las columnas de aire del
+    /// bloque reciben sol (`param1 != 0`) DESPUÉS de la edición (antes de
+    /// la edición el bloque recién construido está en 0).
+    #[test]
+    fn apply_node_propagates_light_when_enabled() {
+        let inner = Inner::new(ServerConfig::with_port(0).with_lighting_enabled(true));
+        let pos = V3S::new(1, 12, 1); // dentro de la zona de aire
+        let (block_pos, _) = split_node_position(pos);
+        let block = air_over_stone_block(&inner, pos);
+
+        // Antes de editar: param1 sin calcular (0 en el nodo expuesto).
+        assert_eq!(
+            read_block(&block)
+                .get_node(V3S::new(0, 15, 0))
+                .expect("coordenada")
+                .param1,
+            0
+        );
+
+        // La edición dispara la propagación completa del bloque.
+        apply_node(&inner, pos, lworldgen::ID_AIR);
+
+        let map = lock_map(&inner.map);
+        let stored = map.get_block(block_pos).expect("bloque");
+        let node = read_block(&stored)
+            .get_node(V3S::new(0, 15, 0))
+            .expect("coordenada local válida");
+        assert_ne!(
+            node.param1, 0,
+            "la columna de aire debe recibir sol tras propagate_light"
+        );
+    }
+
+    /// Fase 5 (iluminación): con el flag INACTIVO (default), `apply_node`
+    /// deja `param1` intacto (0): comportamiento de las fases 3-4.
+    #[test]
+    fn apply_node_keeps_param1_untouched_when_disabled() {
+        let inner = Inner::new(ServerConfig::with_port(0)); // lighting off
+        let pos = V3S::new(1, 12, 1);
+        let (block_pos, local) = split_node_position(pos);
+        air_over_stone_block(&inner, pos);
+
+        apply_node(&inner, pos, lworldgen::ID_AIR);
+
+        let map = lock_map(&inner.map);
+        let block = map.get_block(block_pos).expect("bloque creado");
+        let exposed = read_block(&block)
+            .get_node(V3S::new(0, 15, 0))
+            .expect("coordenada");
+        assert_eq!(exposed.param1, 0, "flag inactivo: param1 sin tocar");
+        let edited = read_block(&block).get_node(local).expect("coordenada");
+        assert_eq!(edited.content(), lworldgen::ID_AIR);
     }
 }

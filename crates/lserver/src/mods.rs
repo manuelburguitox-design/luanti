@@ -53,9 +53,13 @@
 //!
 //! Los `SetNode` ejecutados se difunden con `TOCLIENT_ADDNODE` por el canal
 //! [`Inner::broadcast`](crate::server::Inner) del servidor (las conexiones
-//! lo escriben en sus sockets; ver `outbound_pump` en `crate::server`). El
-//! chat por cable se difiere a la fase 5: el subset de `lnet` no define
-//! mensaje de chat, así que `ModCommand::Chat` solo se loguea.
+//! lo escriben en sus sockets; ver `outbound_pump` en `crate::server`).
+//!
+//! Fase 5 (gate `chat.enabled`): los `ModCommand::Chat` también se difunden
+//! por ese canal como `TOCLIENT_CHAT_MESSAGE` con `sender` = nombre del mod
+//! (decisión documentada en [`crate::server::broadcast_chat`]); con el flag
+//! apagado (default, política opt-in) solo se loguean (comportamiento de la
+//! fase 4).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -255,10 +259,20 @@ impl ModHostAccess for ServerHost {
                 }
             }
             ModCommand::Chat { message } => {
-                // La difusión de chat por cable se difiere a la fase 5: el
-                // subset de lnet no define mensaje de chat (ver NOTES.md).
-                // Por ahora el chat de los mods solo se loguea.
-                info!(mod = mod_name, %message, "chat de mod (difusión por cable: fase 5)");
+                // Fase 5 (gate chat.enabled): con el flag activo se difunde
+                // TOCLIENT_CHAT_MESSAGE con `sender` = nombre del mod
+                // (decisión documentada: el remitente es el propio mod, no
+                // hay jugador detrás del comando). Con el flag inactivo
+                // (default) solo se loguea: comportamiento de la fase 4.
+                if self.inner.config.chat_enabled {
+                    crate::server::broadcast_chat(&self.inner, mod_name, &message);
+                } else {
+                    info!(
+                        mod = mod_name,
+                        %message,
+                        "chat de mod (difusión desactivada: chat.enabled = false)"
+                    );
+                }
             }
             ModCommand::Log { message } => {
                 info!(mod = mod_name, %message, "log de mod");
@@ -649,6 +663,57 @@ mod tests {
                 }
             ),
             ModQueryResult::NotFound
+        );
+    }
+
+    /// Fase 5 (gate chat.enabled): con el flag ACTIVO, un `Chat` de mod con
+    /// la capacidad se difunde como `TOCLIENT_CHAT_MESSAGE` con
+    /// `sender` = nombre del mod (decisión documentada).
+    #[test]
+    fn host_chat_command_broadcasts_when_enabled() {
+        let inner = Arc::new(Inner::new(
+            ServerConfig::with_port(0).with_chat_enabled(true),
+        ));
+        let host = ServerHost::new(Arc::clone(&inner));
+        host.remember_capabilities("altavoz", vec![Capability::Chat]);
+        let mut rx = inner.broadcast.subscribe();
+
+        host.execute_command(
+            "altavoz",
+            ModCommand::Chat {
+                message: "hola desde el mod".to_owned(),
+            },
+        )
+        .expect("comando con capacidad");
+
+        let frame = rx.try_recv().expect("el chat del mod se difunde");
+        let (cmd, payload) = lnet::decode_frame(&frame).expect("frame válido");
+        assert_eq!(cmd, lnet::TOCLIENT_CHAT_MESSAGE);
+        let message: lnet::ToClientChatMessage = lnet::decode_message(&payload).expect("payload");
+        assert_eq!(message.sender, "altavoz", "sender = nombre del mod");
+        assert_eq!(message.content, "hola desde el mod");
+    }
+
+    /// Fase 5 (gate chat.enabled): con el flag INACTIVO (default), el
+    /// `Chat` de mod solo se loguea (comportamiento de la fase 4): nada se
+    /// difunde y el comando no es un error.
+    #[test]
+    fn host_chat_command_disabled_flag_only_logs() {
+        let inner = Arc::new(Inner::new(ServerConfig::with_port(0))); // chat off
+        let host = ServerHost::new(Arc::clone(&inner));
+        host.remember_capabilities("altavoz", vec![Capability::Chat]);
+        let mut rx = inner.broadcast.subscribe();
+
+        host.execute_command(
+            "altavoz",
+            ModCommand::Chat {
+                message: "hola".to_owned(),
+            },
+        )
+        .expect("logueado sin error");
+        assert!(
+            rx.try_recv().is_err(),
+            "con chat.enabled = false no debe difundirse nada"
         );
     }
 

@@ -6,7 +6,7 @@
 //! el almacenamiento lateral de luz solar `llight`) y atiende conexiones de
 //! clientes.
 //!
-//! ## Protocolo de conexión (fases 3-4)
+//! ## Protocolo de conexión (fases 3-5)
 //!
 //! Sobre TCP viajan los *frames* de `lnet`: `u16` big-endian (id de comando)
 //! seguido del payload `bincode` (ver [`lnet::encode_frame`]). Para delimitar
@@ -43,6 +43,11 @@
 //!    `TOCLIENT_ADDNODE` a TODOS los clientes suscritos (el editor
 //!    incluido). Las denegaciones (contenido desconocido) son silenciosas
 //!    para el cliente y se loguean (decisión documentada en `lnet`).
+//! 5. Fase 5 (gate [`ServerConfig::chat_enabled`]):
+//!    `TOSERVER_CHAT_MESSAGE` (extensión `0x8002`) se valida (contenido
+//!    ≤ 512 bytes UTF-8, `sender` corregido al jugador autenticado de la
+//!    conexión) y se difunde `TOCLIENT_CHAT_MESSAGE` (`0x8003`) a todos los
+//!    clientes; con el flag apagado se loguea e ignora.
 //!    Cualquier otro frame posterior cierra la conexión.
 //!
 //! Ante un frame malformado, un payload inválido, un id de comando
@@ -58,9 +63,9 @@
 //!   [`ServerConfig::mods_dir`], despacha `Init`/`Timer`/`Reload`/
 //!   `Shutdown` y ejecuta los comandos que encolan los scripts
 //!   (`SetNode` → `Map` + difusión; `ScheduleTimer` → node timers;
-//!   `Chat`/`Log` → `tracing`; el chat por cable es fase 5). Un directorio
-//!   de mods ausente o un mod roto se loguean: el arranque nunca falla por
-//!   mods.
+//!   `Chat` → difusión `TOCLIENT_CHAT_MESSAGE` con el gate de fase 5 o
+//!   `tracing`; `Log` → `tracing`). Un directorio de mods ausente o un mod
+//!   roto se loguean: el arranque nunca falla por mods.
 //! * **Difusión**: un canal `tokio::sync::broadcast` de frames ya codificados
 //!   (`Inner::broadcast`). Cada conexión se suscribe ANTES del streaming del
 //!   spawn y una tarea "bomba de salida" los escribe en su socket después
@@ -97,6 +102,33 @@
 //! gameplay). API pública testeable con reloj inyectable:
 //! [`Server::schedule_node_timer`] y [`Server::tick_node_timers`]. El loop
 //! se detiene con el shutdown de [`Server::run`].
+//!
+//! ## Features opt-in de la fase 5 (gates de [`ServerConfig`])
+//!
+//! La política del propietario (toda funcionalidad nueva viene APAGADA por
+//! defecto) se aplica con tres flags en [`ServerConfig`], proyectados desde
+//! [`lsettings::Settings`] con [`ServerConfig::from_settings`] (el binario
+//! los carga de `luanti.toml` con [`lsettings::Settings::load_or_default`]):
+//!
+//! * **[`ServerConfig::lighting_enabled`]**: iluminación completa en
+//!   `param1` ([`llight::propagate_light`]) de los bloques del spawn
+//!   recién generados (ver [`streaming`]) y de cada edición de nodo aplicada
+//!   (clientes y mods, ver [`server`]) ANTES de serializar/difundir: la luz
+//!   viaja al cliente en el bulk de `TOCLIENT_BLOCKDATA`. Subset documentado:
+//!   los `TOCLIENT_ADDNODE` difundidos por edición conservan su cable de la
+//!   fase 4 (`param1 = 0` en el frame); la luz de nodos sueltos por cable es
+//!   fase 6 (vive en el `Map` del servidor).
+//! * **[`ServerConfig::chat_enabled`]**: `TOSERVER_CHAT_MESSAGE` (0x8002)
+//!   tras el handshake: contenido ≤ 512 bytes UTF-8, `sender` corregido al
+//!   jugador autenticado de la conexión y difusión
+//!   `TOCLIENT_CHAT_MESSAGE` (0x8003) a todos los clientes (el emisor
+//!   incluido) + chat de mods con `sender` = nombre del mod. Con el flag
+//!   apagado los mensajes se loguean e ignoran.
+//! * **[`ServerConfig::save_enabled`] + [`ServerConfig::world_dir`]**:
+//!   [`Server::run`] carga el mundo de `world_dir` al arrancar (si existe) y
+//!   lo guarda al apagar, ANTES del shutdown de mods (mecanismo:
+//!   `lpersist`, módulo interno [`persistence`]). Con el flag apagado, cero
+//!   escrituras en disco.
 //!
 //! ## Ejemplo
 //!
@@ -137,6 +169,11 @@ pub(crate) mod timers;
 /// pública de mods del servidor es `ServerConfig::mods_dir` + el ciclo de
 /// vida de `Server::run`.
 pub(crate) mod mods;
+
+/// Persistencia del mundo del servidor (fase 5, gate `world.save_enabled`):
+/// carga al arrancar y guardado al apagar vía `lpersist`. Módulo interno: la
+/// API pública es [`ServerConfig::save_enabled`] + [`ServerConfig::world_dir`].
+pub(crate) mod persistence;
 
 /// Re-export de la configuración del servidor (ver [`config`]).
 pub use config::ServerConfig;

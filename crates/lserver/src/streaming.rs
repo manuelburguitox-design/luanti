@@ -51,6 +51,17 @@
 //! lateralmente en [`crate::Inner::sunlight`] (ver [`crate::lighting`]). El
 //! formato de cable NO cambia: la iluminación aún no se manda al cliente.
 //!
+//! # Iluminación completa (fase 5, gate `lighting.enabled`)
+//!
+//! Con [`ServerConfig::lighting_enabled`](crate::ServerConfig::lighting_enabled)
+//! activo, los bloques recién generados del lote reciben
+//! [`llight::propagate_light`] (paralelo entre bloques, mismo pool de
+//! rayon) ANTES de serializarse/difundirse: la luz diurna viaja en `param1`
+//! del bulk de `TOCLIENT_BLOCKDATA`. Los bloques reutilizados conservan su
+//! `param1` (idempotencia documentada en `llight`). Con el flag apagado
+//! (default, política opt-in) `param1` queda intacto (0 en bloques nuevos):
+//! comportamiento idéntico al de las fases 3-4.
+//!
 //! # Tamaño de los frames
 //!
 //! Con [`BULK_CONTENT_WIDTH`] = 2 y [`BULK_PARAMS_WIDTH`] = 1, el bulk de un
@@ -67,6 +78,8 @@
 //! rayon, no en los hilos de tokio).
 
 use std::sync::{Arc, RwLock};
+
+use rayon::prelude::*;
 
 use lcore::{Error, Result, MAP_BLOCK_SIZE, V3S};
 use lmap::MapBlock;
@@ -260,6 +273,7 @@ pub(crate) fn generate_spawn_blocks(inner: &Inner) -> Vec<(V3S, Arc<RwLock<MapBl
 
     // Fase 3: inserción idempotente en el orden canónico.
     let mut result: Vec<(V3S, Arc<RwLock<MapBlock>>)> = Vec::with_capacity(positions.len());
+    let mut fresh: Vec<Arc<RwLock<MapBlock>>> = Vec::new();
     let mut generated_iter = generated.into_iter();
     for (&pos, slot) in positions.iter().zip(&existing) {
         let block = match slot {
@@ -271,10 +285,30 @@ pub(crate) fn generate_spawn_blocks(inner: &Inner) -> Vec<(V3S, Arc<RwLock<MapBl
                 let generated = generated_iter
                     .next()
                     .unwrap_or_else(|| inner.gen.generate_block(pos));
-                insert_generated_block(inner, pos, generated)
+                let block = insert_generated_block(inner, pos, generated);
+                fresh.push(Arc::clone(&block));
+                block
             }
         };
         result.push((pos, block));
+    }
+
+    // Fase 3.5 (gate lighting.enabled, fase 5): iluminación completa de los
+    // bloques recién insertados — [`llight::propagate_light`] escribe la luz
+    // diurna en `param1` (sol + emisores + propagación lateral) ANTES de
+    // serialize_bulk/difundir (la fase 4 de abajo y el envío de
+    // [`stream_spawn_area`] ya leen bloques iluminados). Paralelo ENTRE
+    // bloques sobre el mismo pool de rayon que el resto del lote; los
+    // bloques reutilizados (existentes) NO se retocan: su `param1` ya viene
+    // de su generación o edición previas (propagate_light es idempotente,
+    // así que una carrera de dos conexiones generando el mismo bloque es
+    // inofensiva). Con el flag apagado (default) `param1` no se toca:
+    // comportamiento de las fases 3-4.
+    if inner.config.lighting_enabled && !fresh.is_empty() {
+        fresh.par_iter().for_each(|block| {
+            let mut guard = write_block(block);
+            llight::propagate_light(&mut guard, &inner.contents);
+        });
     }
 
     // Fase 4: luz solar lateral (fase 3; paralelo entre bloques).
@@ -629,5 +663,71 @@ mod tests {
             }
         }
         assert_eq!(sunlight.len(), spawn_positions(radius, &inner.gen).len());
+    }
+
+    /// Fase 5 (gate `lighting.enabled`): flag ACTIVO → los bloques del
+    /// spawn recién generados llevan la luz en `param1`: los nodos expuestos
+    /// sobre la superficie del bloque tope de la columna (0,0) tienen
+    /// `param1 != 0` (sol → [`llight::LIGHT_MAX`]) y los bloques inferiores
+    /// (todo bedrock/piedra, opacos) quedan en 0. Mismas aserciones estables
+    /// del modelo de terreno que [`spawn_sunlight_matches_terrain_model`].
+    #[test]
+    fn lighting_enabled_lights_exposed_spawn_nodes() {
+        let inner = Inner::new(
+            ServerConfig::with_port(0)
+                .with_gen_radius(1)
+                .with_lighting_enabled(true),
+        );
+        let blocks = generate_spawn_blocks(&inner);
+        assert!(!blocks.is_empty());
+
+        // Bloques inferiores (by = 0): todo opaco → param1 = 0.
+        for (pos, block) in &blocks {
+            if pos.y != 0 {
+                continue;
+            }
+            assert!(
+                read_block(block).nodes().iter().all(|n| n.param1 == 0),
+                "el bloque inferior {pos} debe quedar oscuro (todo opaco)"
+            );
+        }
+
+        // Bloque tope de la columna (0,0): el nodo sobre la superficie de la
+        // esquina (aire o agua, no opacos) recibe sol → param1 != 0. Se
+        // salta el único caso inestable: la superficie justo en el techo del
+        // bloque (el nodo de encima viviría en el bloque siguiente).
+        let h = i32::from(inner.gen.surface_height(0, 0));
+        let top = top_block_index(h as i16);
+        let local_surface = h.rem_euclid(i32::from(MAP_BLOCK_SIZE));
+        if local_surface < i32::from(MAP_BLOCK_SIZE) - 1 {
+            let block = blocks
+                .iter()
+                .find(|(p, _)| *p == V3S::new(0, top, 0))
+                .map(|(_, b)| Arc::clone(b))
+                .expect("el lote incluye el bloque tope de la columna (0,0)");
+            let node = read_block(&block)
+                .get_node(V3S::new(0, local_surface as i16 + 1, 0))
+                .expect("coordenada local válida");
+            assert_ne!(
+                node.param1, 0,
+                "el nodo sobre la superficie de la columna (0,0) debe llevar luz (h={h})"
+            );
+        }
+    }
+
+    /// Fase 5 (gate `lighting.enabled`): flag INACTIVO (default) → los
+    /// bloques recién generados conservan `param1` intacto (0):
+    /// comportamiento idéntico al de las fases 3-4.
+    #[test]
+    fn lighting_disabled_keeps_param1_zero() {
+        let inner = test_inner(); // gen_radius 1, lighting off (default)
+        let blocks = generate_spawn_blocks(&inner);
+        assert!(!blocks.is_empty());
+        for (pos, block) in &blocks {
+            assert!(
+                read_block(block).nodes().iter().all(|n| n.param1 == 0),
+                "el bloque {pos} con el flag inactivo debe conservar param1 = 0"
+            );
+        }
     }
 }

@@ -1,10 +1,11 @@
 //! # lclient — cliente headless del motor Luanti en Rust
 //!
-//! Crate del **cliente headless** de la migración (fase 4, ver `NOTES.md`):
-//! habla el protocolo TCP de [`lnet`] contra un `lserver`, reconstruye el
-//! mundo en un [`lmap::Map`] local y permite editar nodos. El renderizador
-//! GPU se difiere a la fase 5: este entorno no tiene display y código wgpu
-//! sin testear serían stubs, prohibidos por `AGENTS.md` §3.
+//! Crate del **cliente headless** de la migración (fases 4-5, ver
+//! `NOTES.md`): habla el protocolo TCP de [`lnet`] contra un `lserver`,
+//! reconstruye el mundo en un [`lmap::Map`] local, permite editar nodos y —
+//! desde la fase 5 (ola 2)— chatear. El renderizador GPU se difiere a la
+//! fase 6: este entorno no tiene display y código wgpu sin testear serían
+//! stubs, prohibidos por `AGENTS.md` §3.
 //!
 //! ## Handshake (fases 2-3 completas)
 //!
@@ -61,6 +62,17 @@
 //! cliente aplica por [`Client::apply_message`]; una denegación del servidor
 //! es silenciosa por protocolo (decisión documentada en `lnet`).
 //!
+//! ## Chat (fase 5)
+//!
+//! [`Client::send_chat`] envía [`lnet::ToServerChatMessage`] con el comando
+//! de extensión propio [`lnet::TOSERVER_CHAT_MESSAGE`] (`0x8002`); el
+//! remitente es siempre el `player_name` de la configuración. Los mensajes
+//! del servidor llegan como [`ServerMessage::Chat`]
+//! (`TOCLIENT_CHAT_MESSAGE`, `0x8003`). La validación autoritativa —gate
+//! `chat.enabled` (apagado por defecto), límite de
+//! [`CHAT_MAX_CONTENT_BYTES`] bytes e identidad del emisor— la aplica el
+//! SERVIDOR; el cliente solo pre-chequea la longitud.
+//!
 //! ## Errores
 //!
 //! Ninguna operación paniquea (`AGENTS.md` §3): frames malformados, payloads
@@ -108,7 +120,7 @@ pub mod framing;
 /// Mensajes del servidor decodificados ([`ServerMessage`]).
 pub mod message;
 
-pub use client::Client;
+pub use client::{Client, CHAT_MAX_CONTENT_BYTES};
 pub use config::{
     ClientConfig, DEFAULT_PLAYER_NAME, DEFAULT_PORT, DEFAULT_READ_TIMEOUT, PROTOCOL_VERSION_MAX,
     PROTOCOL_VERSION_MIN, SERIALIZATION_VERSION,

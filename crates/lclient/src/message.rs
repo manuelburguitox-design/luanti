@@ -2,8 +2,9 @@
 //!
 //! [`Client::read_message_with`](crate::Client::read_message_with) lee un
 //! frame de `lnet` del stream y lo convierte en un [`ServerMessage`] con
-//! [`ServerMessage::decode`]: los comandos del subset de las fases 1-4 se
-//! decodifican a su struct tipada de `lnet`; cualquier otro id se expone
+//! [`ServerMessage::decode`]: los comandos del subset de las fases 1-5 (el
+//! chat [`ServerMessage::Chat`] es la extensión de la fase 5) se decodifican
+//! a su struct tipada de `lnet`; cualquier otro id se expone
 //! como [`ServerMessage::Unknown`] sin decodificar el payload (un id
 //! desconocido no es un error de protocolo: puede ser un comando de una fase
 //! futura o de una extensión propia, como el rango `0x8000..=0xFFFF` de
@@ -13,8 +14,9 @@ use std::fmt;
 
 use lnet::{
     command_name, decode_message, ToClientAccessDenied, ToClientAddNode, ToClientAuthAccept,
-    ToClientBlockData, ToClientHello, ToClientRemoveNode, TOCLIENT_ACCESS_DENIED, TOCLIENT_ADDNODE,
-    TOCLIENT_AUTH_ACCEPT, TOCLIENT_BLOCKDATA, TOCLIENT_HELLO, TOCLIENT_REMOVENODE,
+    ToClientBlockData, ToClientChatMessage, ToClientHello, ToClientRemoveNode,
+    TOCLIENT_ACCESS_DENIED, TOCLIENT_ADDNODE, TOCLIENT_AUTH_ACCEPT, TOCLIENT_BLOCKDATA,
+    TOCLIENT_CHAT_MESSAGE, TOCLIENT_HELLO, TOCLIENT_REMOVENODE,
 };
 
 use crate::error::{Error, Result};
@@ -22,7 +24,7 @@ use crate::error::{Error, Result};
 /// Mensaje del servidor decodificado tras leer un frame.
 ///
 /// Las variantes cubren los comandos `TOCLIENT_*` del subset de las fases
-/// 1-4 del protocolo (ids verificados en `src/network/networkprotocol.h`
+/// 1-5 del protocolo (ids verificados en `src/network/networkprotocol.h`
 /// upstream; ver [`lnet::commands`]). Los ids ajenos al subset se exponen en
 /// [`ServerMessage::Unknown`] con su id crudo.
 #[derive(Clone, Debug, PartialEq)]
@@ -46,7 +48,13 @@ pub enum ServerMessage {
     /// (compuerta de versión, auth fallida, ...); el código viaja en el
     /// payload.
     Denied(ToClientAccessDenied),
-    /// Id de comando fuera del subset de las fases 1-4. El payload NO se
+    /// `TOCLIENT_CHAT_MESSAGE` (`0x8003`, extensión propia de la fase 5):
+    /// mensaje de chat que el servidor difunde (chat de jugadores y `Chat`
+    /// encolados por mods). El gate `chat.enabled` y la validación (512 bytes
+    /// de contenido, identidad del emisor) las aplica `lserver` (ver
+    /// [`lnet::ToClientChatMessage`]); el cliente solo expone el mensaje.
+    Chat(ToClientChatMessage),
+    /// Id de comando fuera del subset de las fases 1-5. El payload NO se
     /// decodifica: [`ServerMessage::decode`] devuelve la variante con el id
     /// crudo y quien llama decide (loguear y seguir, o cerrar).
     Unknown(u16),
@@ -86,6 +94,9 @@ impl ServerMessage {
             TOCLIENT_REMOVENODE => ServerMessage::RemoveNode(
                 decode_message(payload).map_err(|e| invalid_payload(cmd, e))?,
             ),
+            TOCLIENT_CHAT_MESSAGE => {
+                ServerMessage::Chat(decode_message(payload).map_err(|e| invalid_payload(cmd, e))?)
+            }
             other => return Ok(ServerMessage::Unknown(other)),
         };
         Ok(msg)
@@ -115,6 +126,7 @@ impl fmt::Display for ServerMessage {
             Self::Hello(_) => f.write_str("TOCLIENT_HELLO"),
             Self::Accept(_) => f.write_str("TOCLIENT_AUTH_ACCEPT"),
             Self::Denied(_) => f.write_str("TOCLIENT_ACCESS_DENIED"),
+            Self::Chat(_) => f.write_str("TOCLIENT_CHAT_MESSAGE"),
             Self::Unknown(cmd) => write!(f, "UNKNOWN({cmd:#06x})"),
         }
     }
@@ -216,6 +228,33 @@ mod tests {
     }
 
     #[test]
+    fn decode_chat() {
+        // Chat de la fase 5: TOCLIENT_CHAT_MESSAGE (0x8003) se decodifica a
+        // la variante Chat con sus campos (remitente + contenido).
+        let chat = ToClientChatMessage {
+            sender: "alice".to_owned(),
+            content: "hola".to_owned(),
+        };
+        let (cmd, payload) = wire!(TOCLIENT_CHAT_MESSAGE, &chat);
+        let msg = ServerMessage::decode(cmd, &payload).expect("decode");
+        assert!(matches!(&msg, ServerMessage::Chat(c) if *c == chat));
+        assert_eq!(msg.to_string(), "TOCLIENT_CHAT_MESSAGE");
+    }
+
+    #[test]
+    fn decode_chat_corrupted_payload_is_protocol_error() {
+        // Mismo camino que los demás comandos conocidos: payload inválido →
+        // Error::Protocol con el nombre del comando en el mensaje.
+        let err = ServerMessage::decode(TOCLIENT_CHAT_MESSAGE, &[0xDE, 0xAD]).expect_err("corrupt");
+        assert!(matches!(err, Error::Protocol(_)));
+        assert!(err.to_string().contains("TOCLIENT_CHAT_MESSAGE"));
+
+        // Payload vacío: tampoco forma dos Strings bincode.
+        let err = ServerMessage::decode(TOCLIENT_CHAT_MESSAGE, &[]).expect_err("empty");
+        assert!(matches!(err, Error::Protocol(_)));
+    }
+
+    #[test]
     fn decode_unknown_command_keeps_id_without_decoding() {
         // Un id fuera del subset NO es error, ni siquiera con payload basura:
         // Unknown no decodifica nada.
@@ -224,8 +263,9 @@ mod tests {
         assert_eq!(msg.to_string(), "UNKNOWN(0x7777)");
 
         // El rango de extensión propio (0x8000..=0xFFFF) tampoco es error:
-        // de servidor a cliente ningún comando de extensión existe aún, pero
-        // el cliente lo reporta sin morir.
+        // de servidor a cliente el subset solo conoce TOCLIENT_CHAT_MESSAGE
+        // (0x8003, variante Chat); cualquier otro id de extensión (p. ej. el
+        // cliente→servidor TOSERVER_EDIT_NODE) se reporta sin morir.
         let msg = ServerMessage::decode(TOSERVER_EDIT_NODE, &[]).expect("extension id");
         assert!(matches!(msg, ServerMessage::Unknown(id) if id == TOSERVER_EDIT_NODE));
     }

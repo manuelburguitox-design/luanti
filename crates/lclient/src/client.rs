@@ -10,8 +10,10 @@
 //! `TOCLIENT_BLOCKDATA`/`TOCLIENT_ADDNODE`/`TOCLIENT_REMOVENODE` y los aplica
 //! a un [`lmap::Map`] local, y envía ediciones de nodo con
 //! [`TOSERVER_EDIT_NODE`](lnet::TOSERVER_EDIT_NODE). El renderizador GPU se
-//! difiere a la fase 5 (`NOTES.md`: este entorno no tiene display y código
-//! wgpu sin testear serían stubs, prohibidos por `AGENTS.md` §3).
+//! difiere a la fase 6 (`NOTES.md`: este entorno no tiene display y código
+//! wgpu sin testear serían stubs, prohibidos por `AGENTS.md` §3). La fase 5
+//! (ola 2) añade el chat bidireccional: [`Client::send_chat`] y
+//! [`ServerMessage::Chat`].
 //!
 //! # Handshake (lo que espera `lserver`)
 //!
@@ -84,6 +86,17 @@
 //! [`Client::apply_message`]; si el servidor la deniega, no responde nada
 //! (decisión documentada en `lnet::TOSERVER_EDIT_NODE`).
 //!
+//! # Chat (fase 5)
+//!
+//! [`Client::send_chat`] envía [`ToServerChatMessage`](lnet::ToServerChatMessage)
+//! con el comando de extensión [`TOSERVER_CHAT_MESSAGE`](lnet::TOSERVER_CHAT_MESSAGE)
+//! (`0x8002`); el remitente es siempre el `player_name` de la configuración
+//! (el cliente nunca lo forja). Los mensajes del servidor llegan como
+//! [`ServerMessage::Chat`] (`TOCLIENT_CHAT_MESSAGE`, `0x8003`). La
+//! validación autoritativa —gate `chat.enabled`, límite de 512 bytes e
+//! identidad del emisor— la aplica el SERVIDOR; el cliente solo pre-chequea
+//! la longitud ([`CHAT_MAX_CONTENT_BYTES`]).
+//!
 //! # Errores
 //!
 //! Ninguna operación paniquea (`AGENTS.md` §3): los frames malformados, los
@@ -99,9 +112,9 @@ use lcore::{MAP_BLOCK_SIZE, V3S};
 use lmap::{Map, MapBlock, MapNode};
 use lnet::{
     command_name, decode_frame, encode_frame, ToClientAccessDenied, ToClientAddNode,
-    ToClientAuthAccept, ToClientBlockData, ToClientHello, ToClientRemoveNode, ToServerEditNode,
-    ToServerInit, ToServerInit2, AUTH_MECHANISM_NONE, TOSERVER_EDIT_NODE, TOSERVER_INIT,
-    TOSERVER_INIT2,
+    ToClientAuthAccept, ToClientBlockData, ToClientHello, ToClientRemoveNode, ToServerChatMessage,
+    ToServerEditNode, ToServerInit, ToServerInit2, AUTH_MECHANISM_NONE, TOSERVER_CHAT_MESSAGE,
+    TOSERVER_EDIT_NODE, TOSERVER_INIT, TOSERVER_INIT2,
 };
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
@@ -261,16 +274,29 @@ async fn read_one_frame(stream: &mut TcpStream, timeout: Duration) -> Result<Ser
     }
 }
 
+/// Límite de longitud (en bytes UTF-8) que `lserver` aplicará a los mensajes
+/// de chat (fase 5, ola 2; política documentada en
+/// [`lnet::ToServerChatMessage`]).
+///
+/// [`Client::send_chat`] pre-checa este límite y devuelve [`Error::Protocol`]
+/// si `content` lo excede, sin tocar la red (el servidor lo rechazaría
+/// igual). La validación autoritativa —gate `chat.enabled` (`lsettings`,
+/// apagado por defecto), límite de 512 bytes e identidad del emisor— la
+/// aplica `lserver`, con denegación silenciosa al cliente y log en el
+/// servidor (política documentada en [`lnet::TOSERVER_CHAT_MESSAGE`]); el
+/// cliente no la duplica.
+pub const CHAT_MAX_CONTENT_BYTES: usize = 512;
+
 /// Cliente headless del motor Luanti (fase 4).
 ///
 /// Posee la conexión TCP al servidor, el [`Map`] local del mundo recibido y
 /// los datos del handshake (`hello`, `auth_accept`). Se construye con
 /// [`Client::connect`], que completa el handshake completo; después, el
 /// bucle típico es [`Client::read_message`] + [`Client::apply_message`]
-/// (ver el ejemplo del módulo [`crate`]) y, para editar,
-/// [`Client::send_edit`].
+/// (ver el ejemplo del módulo [`crate`]) y, para editar o chatear,
+/// [`Client::send_edit`] / [`Client::send_chat`].
 ///
-/// El renderizador GPU NO vive aquí (diferido a la fase 5; ver el doc del
+/// El renderizador GPU NO vive aquí (diferido a la fase 6; ver el doc del
 /// módulo). Ninguna operación paniquea: los fallos se loguean y se devuelven
 /// como [`Error`].
 #[derive(Debug)]
@@ -437,8 +463,8 @@ impl Client {
     ///
     /// El mundo local ([`Client::world`]) y los datos del handshake se
     /// conservan; solo se suelta el stream. Tras `close`,
-    /// [`Client::read_message`] y [`Client::send_edit`] fallan con
-    /// [`Error::Protocol`] ("no conectado").
+    /// [`Client::read_message`], [`Client::send_edit`] y
+    /// [`Client::send_chat`] fallan con [`Error::Protocol`] ("no conectado").
     pub fn close(&mut self) {
         self.stream = None;
     }
@@ -525,6 +551,10 @@ impl Client {
     ///   solo para vaciarlo; el `Map::removeNode` upstream tampoco crea
     ///   bloques). El bloque NO se elimina del mapa (puede contener otros
     ///   nodos).
+    /// - [`ServerMessage::Chat`]: mensaje de chat del servidor (fase 5): se
+    ///   loguea (remitente + contenido) y se devuelve `Ok(())` —el chat no
+    ///   afecta al mundo; quien llama (p. ej. un renderizador futuro) decide
+    ///   mostrarlo.
     /// - [`ServerMessage::Hello`] / [`ServerMessage::Accept`] /
     ///   [`ServerMessage::Denied`] / [`ServerMessage::Unknown`]: no afectan
     ///   al mundo; se loguean y se devuelven `Ok(())`. Un `Denied` fuera del
@@ -548,6 +578,14 @@ impl Client {
             }
             ServerMessage::Accept(_) => {
                 debug!("TOCLIENT_AUTH_ACCEPT recibido fuera del handshake; ignorado");
+                Ok(())
+            }
+            ServerMessage::Chat(chat) => {
+                debug!(
+                    sender = %chat.sender,
+                    content = %chat.content,
+                    "mensaje de chat recibido del servidor"
+                );
                 Ok(())
             }
             ServerMessage::Denied(denied) => {
@@ -595,6 +633,52 @@ impl Client {
         let frame = encode_frame(TOSERVER_EDIT_NODE, &msg)?;
         self.send_frame(frame).await?;
         debug!(%pos, content, "edición de nodo enviada al servidor");
+        Ok(())
+    }
+
+    /// Envía un mensaje de chat al servidor (`TOSERVER_CHAT_MESSAGE`, id de
+    /// extensión `0x8002`).
+    ///
+    /// Construye [`ToServerChatMessage`] con `sender` =
+    /// [`ClientConfig::player_name`](crate::ClientConfig::player_name) (el
+    /// cliente nunca forja el remitente) y `content` = `content`, y escribe
+    /// el frame con el framing de [`crate::framing`] (prefijo `u16` BE de
+    /// longitud; mismo camino que [`Client::send_edit`]).
+    ///
+    /// # Validación
+    ///
+    /// La validación autoritativa la aplica el **servidor** (fase 5, ola 2):
+    /// gate `chat.enabled` (`lsettings`, apagado por defecto), límite de
+    /// [`CHAT_MAX_CONTENT_BYTES`] bytes UTF-8 y correspondencia del `sender`
+    /// con la conexión autenticada. Las denegaciones son silenciosas para el
+    /// cliente y se loguean en el servidor (política documentada en
+    /// [`lnet::TOSERVER_CHAT_MESSAGE`]). El cliente no la duplica: solo hace
+    /// un pre-chequeo barato del límite, para no mandar por la red un
+    /// mensaje que el servidor rechazaría sin responder nada.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Protocol`]: el cliente no está conectado, o `content`
+    ///   excede [`CHAT_MAX_CONTENT_BYTES`] bytes (no se envía nada).
+    /// - [`Error::Core`]: bincode no pudo serializar el mensaje.
+    /// - [`Error::Io`]: error de escritura (la conexión se cierra).
+    pub async fn send_chat(&mut self, content: &str) -> Result<()> {
+        // Pre-chequeo del límite del servidor (documentado en
+        // CHAT_MAX_CONTENT_BYTES): barato y determinista; el servidor
+        // valida igual (gate chat.enabled + identidad del emisor).
+        if content.len() > CHAT_MAX_CONTENT_BYTES {
+            return Err(Error::Protocol(format!(
+                "chat content is {} bytes; the server rejects more than {CHAT_MAX_CONTENT_BYTES} bytes",
+                content.len()
+            )));
+        }
+        let msg = ToServerChatMessage {
+            sender: self.config.player_name.clone(),
+            content: content.to_owned(),
+        };
+        let frame = encode_frame(TOSERVER_CHAT_MESSAGE, &msg)?;
+        self.send_frame(frame).await?;
+        debug!(content, "mensaje de chat enviado al servidor");
         Ok(())
     }
 
@@ -682,7 +766,7 @@ impl Client {
 mod tests {
     use super::*;
     use lcore::NodeId;
-    use lnet::{AUTH_MECHANISM_SRP, SERVER_ACCESSDENIED_SHUTDOWN};
+    use lnet::{ToClientChatMessage, AUTH_MECHANISM_SRP, SERVER_ACCESSDENIED_SHUTDOWN};
     use std::sync::Arc;
 
     /// Cliente sin conexión (mundo vacío): permite probar la aplicación del
@@ -993,6 +1077,70 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Protocol(_)));
+    }
+
+    // -- send_chat -----------------------------------------------------------
+
+    #[tokio::test]
+    async fn send_chat_without_connection_fails_cleanly() {
+        let mut client = detached();
+        let err = client.send_chat("hola").await.unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+    }
+
+    #[tokio::test]
+    async fn send_chat_prechecks_the_server_length_limit() {
+        let mut client = detached();
+
+        // Exactamente 512 bytes: PASA el pre-chequeo de longitud (falla
+        // después por no estar conectado, con el error de "no conectado").
+        let at_limit = "x".repeat(CHAT_MAX_CONTENT_BYTES);
+        let err = client.send_chat(&at_limit).await.unwrap_err();
+        assert!(
+            err.to_string().contains("no conectado"),
+            "512 bytes debe pasar el pre-chequeo (el fallo debe ser el de conexión), got {err}"
+        );
+
+        // 513 bytes: rechazado ANTES de tocar la red, por el límite.
+        let too_long = "x".repeat(CHAT_MAX_CONTENT_BYTES + 1);
+        let err = client.send_chat(&too_long).await.unwrap_err();
+        assert!(
+            matches!(err, Error::Protocol(_)),
+            "el límite debe producir Error::Protocol, got {err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains(&CHAT_MAX_CONTENT_BYTES.to_string()),
+            "el error debe mencionar el límite de bytes, got {err}"
+        );
+
+        // El límite es de BYTES UTF-8, no de caracteres: 256 'é' (2 bytes
+        // cada una) = 512 bytes pasa; 257 = 514 bytes no.
+        let unicode_at_limit = "é".repeat(CHAT_MAX_CONTENT_BYTES / 2);
+        let err = client.send_chat(&unicode_at_limit).await.unwrap_err();
+        assert!(
+            err.to_string().contains("no conectado"),
+            "256 'é' (512 bytes) debe pasar el pre-chequeo, got {err}"
+        );
+        let unicode_over = "é".repeat(CHAT_MAX_CONTENT_BYTES / 2 + 1);
+        let err = client.send_chat(&unicode_over).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&CHAT_MAX_CONTENT_BYTES.to_string()),
+            "257 'é' (514 bytes) debe chocar con el límite, got {err}"
+        );
+    }
+
+    #[test]
+    fn apply_message_logs_chat_without_touching_the_world() {
+        let mut client = detached();
+        client
+            .apply_message(&ServerMessage::Chat(ToClientChatMessage {
+                sender: "alice".to_owned(),
+                content: "hola".to_owned(),
+            }))
+            .expect("el chat no afecta al mundo ni falla");
+        assert_eq!(client.world().block_count(), 0);
     }
 
     #[test]

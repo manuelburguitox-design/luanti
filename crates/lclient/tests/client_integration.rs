@@ -11,6 +11,10 @@
 //!   aplicados al `Map` local del cliente.
 //! * `send_edit`: el mock recibe el frame `TOSERVER_EDIT_NODE` y asiért el
 //!   comando y el payload decodificado.
+//! * chat (fase 5): el mock difunde `TOCLIENT_CHAT_MESSAGE` y el cliente lo
+//!   recibe como `ServerMessage::Chat`; `send_chat` manda
+//!   `TOSERVER_CHAT_MESSAGE` con `sender` = `player_name`; un payload de
+//!   chat corrupto devuelve `Error::Protocol` y cierra la conexión.
 //! * timeouts: servidor mudo tras el handshake → `read_message` devuelve
 //!   `Err(Error::Timeout)` sin colgarse.
 //! * handshake fallido: `TOCLIENT_ACCESS_DENIED` → `Error::AccessDenied`
@@ -27,10 +31,11 @@ use lcore::{NodeId, V3S};
 use lmap::{MapBlock, MapNode};
 use lnet::{
     decode_frame, decode_message, encode_frame, ToClientAccessDenied, ToClientAddNode,
-    ToClientAuthAccept, ToClientBlockData, ToClientHello, ToClientRemoveNode, ToServerEditNode,
-    ToServerInit, ToServerInit2, SERVER_ACCESSDENIED_WRONG_VERSION, TOCLIENT_ACCESS_DENIED,
-    TOCLIENT_ADDNODE, TOCLIENT_AUTH_ACCEPT, TOCLIENT_BLOCKDATA, TOCLIENT_HELLO,
-    TOCLIENT_REMOVENODE, TOSERVER_EDIT_NODE, TOSERVER_INIT, TOSERVER_INIT2,
+    ToClientAuthAccept, ToClientBlockData, ToClientChatMessage, ToClientHello, ToClientRemoveNode,
+    ToServerChatMessage, ToServerEditNode, ToServerInit, ToServerInit2,
+    SERVER_ACCESSDENIED_WRONG_VERSION, TOCLIENT_ACCESS_DENIED, TOCLIENT_ADDNODE,
+    TOCLIENT_AUTH_ACCEPT, TOCLIENT_BLOCKDATA, TOCLIENT_CHAT_MESSAGE, TOCLIENT_HELLO,
+    TOCLIENT_REMOVENODE, TOSERVER_CHAT_MESSAGE, TOSERVER_EDIT_NODE, TOSERVER_INIT, TOSERVER_INIT2,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -463,6 +468,155 @@ async fn hello_out_of_protocol_range_is_rejected_and_closed() {
     assert!(
         err.to_string().contains("protocol version"),
         "el error debe mencionar la versión de protocolo, got {err}"
+    );
+
+    server.await.expect("la tarea del mock terminó sin pánico");
+}
+
+/// Chat entrante (fase 5): el mock difunde `TOCLIENT_CHAT_MESSAGE` (`0x8003`)
+/// y el cliente lo recibe por `read_message` como `ServerMessage::Chat` con
+/// sus campos (`sender`/`content`); `apply_message` no falla (el chat no
+/// afecta al mundo).
+#[tokio::test]
+async fn chat_message_from_server_is_received() {
+    let (listener, addr) = bind_mock().await;
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.expect("accept del mock");
+        mock_handshake(&mut stream, 7, 0, "tester").await;
+
+        let chat = ToClientChatMessage {
+            sender: "alice".to_owned(),
+            content: "hola".to_owned(),
+        };
+        let frame = encode_frame(TOCLIENT_CHAT_MESSAGE, &chat).expect("codificar CHAT");
+        write_frame(&mut stream, &frame).await.expect("enviar CHAT");
+        // La tarea termina y el stream se suelta: el cliente ve EOF en la
+        // siguiente lectura (el test ya leyó su único mensaje; los bytes
+        // escritos llegan antes que el FIN de TCP).
+    });
+
+    let config = ClientConfig::new(addr)
+        .with_player_name("tester")
+        .with_read_timeout(Duration::from_secs(5));
+    let mut client = Client::connect(config)
+        .await
+        .expect("handshake con el mock");
+
+    let msg = client
+        .read_message()
+        .await
+        .expect("mensaje de chat del mock");
+    match &msg {
+        ServerMessage::Chat(chat) => {
+            assert_eq!(chat.sender, "alice", "el remitente viaja en el payload");
+            assert_eq!(chat.content, "hola", "el contenido viaja en el payload");
+        }
+        other => panic!("se esperaba ServerMessage::Chat, got {other}"),
+    }
+    client
+        .apply_message(&msg)
+        .expect("apply_message con Chat debe ser Ok (loguea y sigue)");
+
+    server.await.expect("la tarea del mock terminó sin pánico");
+}
+
+/// `send_chat` (fase 5): el mock recibe el frame `TOSERVER_CHAT_MESSAGE`
+/// (`0x8002`) después del handshake y asiért el comando y el payload
+/// decodificado (`ToServerChatMessage { sender, content }`): el `sender` es
+/// el `player_name` del cliente y el `content`, el texto enviado.
+#[tokio::test]
+async fn send_chat_reaches_mock_server() {
+    let (listener, addr) = bind_mock().await;
+    let (tx, rx) = oneshot::channel::<ToServerChatMessage>();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.expect("accept del mock");
+        mock_handshake(&mut stream, 7, 0, "tester").await;
+
+        // El siguiente frame debe ser el chat.
+        let frame = read_frame(&mut stream).await.expect("mock: leer chat");
+        let (cmd, payload) = decode_frame(&frame).expect("mock: separar frame");
+        assert_eq!(
+            cmd, TOSERVER_CHAT_MESSAGE,
+            "el comando de chat es TOSERVER_CHAT_MESSAGE (0x8002)"
+        );
+        let chat: ToServerChatMessage = decode_message(&payload).expect("mock: decodificar chat");
+        tx.send(chat).expect("mock: notificar al test");
+        // Al terminar la tarea el stream se suelta: el cliente ve EOF.
+    });
+
+    let config = ClientConfig::new(addr)
+        .with_player_name("tester")
+        .with_read_timeout(Duration::from_secs(5));
+    let mut client = Client::connect(config)
+        .await
+        .expect("handshake con el mock");
+
+    client
+        .send_chat("hola")
+        .await
+        .expect("send_chat debe enviar el frame");
+
+    // El test espera el chat decodificado por el mock (con timeout para no
+    // colgarse si el mock muriera).
+    let received = tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("el chat debe llegar sin timeout")
+        .expect("el canal del mock debe estar abierto");
+    assert_eq!(
+        received.sender, "tester",
+        "el sender es el player_name del cliente"
+    );
+    assert_eq!(received.content, "hola");
+
+    server.await.expect("la tarea del mock terminó sin pánico");
+}
+
+/// Payload corrupto de chat: `read_message` debe devolver `Error::Protocol`
+/// (mismo camino que los demás comandos conocidos) y cerrar la conexión.
+#[tokio::test]
+async fn corrupted_chat_payload_is_protocol_error() {
+    let (listener, addr) = bind_mock().await;
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.expect("accept del mock");
+        mock_handshake(&mut stream, 7, 0, DEFAULT_PLAYER_NAME).await;
+
+        // TOCLIENT_CHAT_MESSAGE (0x8003) con payload basura (bincode
+        // truncado): el cliente debe rechazarlo sin pánico.
+        write_frame(&mut stream, &[0x80, 0x03, 0xDE, 0xAD])
+            .await
+            .expect("enviar CHAT corrupto");
+        // El error de lectura cierra la conexión del cliente: la siguiente
+        // lectura del mock es un EOF limpio.
+        let result = read_frame(&mut stream).await;
+        assert!(
+            matches!(result, Err(lcore::Error::Io(_))),
+            "el cierre del cliente debe ser un EOF limpio, got {result:?}"
+        );
+    });
+
+    let config = ClientConfig::new(addr).with_read_timeout(Duration::from_secs(5));
+    let mut client = Client::connect(config)
+        .await
+        .expect("handshake con el mock");
+
+    let err = client
+        .read_message()
+        .await
+        .expect_err("payload corrupto de chat → Err");
+    assert!(
+        matches!(err, Error::Protocol(_)),
+        "debe ser Error::Protocol, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("TOCLIENT_CHAT_MESSAGE"),
+        "el error debe nombrar el comando, got {err}"
+    );
+    assert!(
+        !client.is_connected(),
+        "el error de lectura cierra la conexión (frame posiblemente parcial)"
     );
 
     server.await.expect("la tarea del mock terminó sin pánico");

@@ -3,15 +3,25 @@
 //! Binario delgado: instala `tracing-subscriber` con filtro de entorno
 //! (`RUST_LOG`), loguea los núcleos de cómputo en uso (fase 3: el pool de
 //! rayon se dimensiona por defecto a los núcleos lógicos y el runtime
-//! multi-hilo de tokio reparte las tareas async entre sus workers), bindea
-//! el listener por defecto (`127.0.0.1:30000`), loguea el puerto real
-//! asignado y espera Ctrl-C para un apagado gracioso.
+//! multi-hilo de tokio reparte las tareas async entre sus workers), CARGA
+//! LOS AJUSTES DEL MOTOR (fase 5: [`lsettings::Settings::load_or_default`]
+//! sobre `luanti.toml` — archivo ausente o malformado → defaults, el
+//! arranque nunca falla—) proyectados con
+//! [`lserver::ServerConfig::from_settings`], loguea los flags activos, bindea
+//! el listener configurado y espera Ctrl-C para un apagado gracioso.
 //!
 //! El apagado gracioso real lo hace [`lserver::Server::run`]: al recibir
 //! Ctrl-C se señaliza su shutdown y se espera a que termine su bucle (esta
 //! tarea lo corre en `tokio::spawn` para que `select!` no cancele su
 //! futuro). Las conexiones ya aceptadas siguen atendiéndose hasta que
 //! terminen; el listener deja de aceptar inmediatamente.
+//!
+//! Decisión documentada (fase 5): la carga de ajustes y la construcción de
+//! la configuración ocurren AQUÍ (el binario es la política de arranque);
+//! [`lserver::Server`] solo respeta los flags que recibe (carga/guardado del
+//! mundo en `run`, gates de chat/iluminación en las conexiones). Así los
+//! tests y otros embedders construyen su `ServerConfig` a mano sin tocar el
+//! filesystem.
 
 use lserver::{Server, ServerConfig};
 use tracing::{error, info, warn};
@@ -48,7 +58,25 @@ async fn main() {
 
     log_compute_cores();
 
-    let mut server = Server::new(ServerConfig::default());
+    // Fase 5: ajustes del motor (`luanti.toml`). Carga tolerante: archivo
+    // ausente o malformado → defaults (todos los flags opt-in apagados); el
+    // arranque nunca falla por ajustes.
+    let settings = lsettings::Settings::load_or_default(lsettings::DEFAULT_CONFIG_PATH);
+    let config = ServerConfig::from_settings(&settings);
+    info!(
+        config_path = lsettings::DEFAULT_CONFIG_PATH,
+        bind_addr = %config.bind_addr,
+        seed = config.seed,
+        gen_radius = config.gen_radius,
+        lighting_enabled = config.lighting_enabled,
+        chat_enabled = config.chat_enabled,
+        save_enabled = config.save_enabled,
+        world_dir = %config.world_dir.display(),
+        mods_dir = %config.mods_dir.display(),
+        "ajustes activos (toda feature nueva es opt-in: ver luanti.toml)"
+    );
+
+    let mut server = Server::new(config);
     // En el binario se permite propagar el fallo de bind como salida con
     // código de error: sin listener no hay servidor que salvaguardar.
     let addr = match server.bind().await {

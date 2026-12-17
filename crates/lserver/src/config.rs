@@ -4,10 +4,19 @@
 //! dirección de bind de red, el rango de protocolo de red y la versión del
 //! formato de serialización que el servidor soporta (compuerta de versión
 //! del handshake `TOSERVER_INIT`, fase 2), la semilla del mundo, el radio
-//! de streaming del área de spawn y el directorio de mods (fase 4).
+//! de streaming del área de spawn, el directorio de mods (fase 4) y los
+//! flags de las features opt-in de la fase 5 (`lighting_enabled`,
+//! `chat_enabled`, `save_enabled`, `world_dir`).
+//!
+//! Fase 5: [`ServerConfig::from_settings`] proyecta los ajustes del motor
+//! ([`lsettings::Settings`], archivo `luanti.toml`) sobre la configuración
+//! del servidor; los defaults de ambos lados coinciden (toda feature nueva
+//! viene apagada por defecto, política del propietario).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+
+use tracing::warn;
 
 /// Puerto por defecto del servidor Luanti.
 ///
@@ -109,8 +118,18 @@ pub const DEFAULT_WORLD_TICK_INTERVAL: std::time::Duration = std::time::Duration
 /// Cualquier otro frame posterior cierra la conexión (logueada, nunca
 /// pánico).
 ///
-/// Nota: ya no deriva `Copy` porque [`ServerConfig::mods_dir`] es un
-/// [`PathBuf`]; la config se mueve o se comparte por referencia.
+/// Nota: ya no deriva `Copy` porque [`ServerConfig::mods_dir`] y
+/// [`ServerConfig::world_dir`] son [`PathBuf`]; la config se mueve o se
+/// comparte por referencia.
+///
+/// # Features opt-in (fase 5)
+///
+/// [`ServerConfig::lighting_enabled`], [`ServerConfig::chat_enabled`] y
+/// [`ServerConfig::save_enabled`] son los gates de las features de la fase
+/// 5 (todas `false` por defecto, política del propietario): la
+/// iluminación completa en `param1`, el chat por cable y la persistencia
+/// del mapa. [`ServerConfig::from_settings`] los proyecta desde
+/// [`lsettings::Settings`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     /// Dirección IP y puerto a los que se bindea el listener TCP.
@@ -142,12 +161,50 @@ pub struct ServerConfig {
     /// mods: el arranque nunca falla por esto. Por defecto
     /// [`DEFAULT_MODS_DIR`] (`"mods"`, relativo al CWD).
     pub mods_dir: PathBuf,
+    /// Gate de la iluminación completa (`param1`, propagación; fase 5).
+    ///
+    /// Con `true`, [`llight::propagate_light`] se aplica a los bloques del
+    /// área de spawn recién generados y a cada edición de nodo aplicada
+    /// (clientes y mods) ANTES de serializar/difundir. Con `false`
+    /// (default, política opt-in) el camino es idéntico al de las fases
+    /// anteriores: `param1` sin tocar.
+    pub lighting_enabled: bool,
+    /// Gate del chat por cable (fase 5).
+    ///
+    /// Con `true`, `TOSERVER_CHAT_MESSAGE` se valida (contenido ≤ 512 bytes
+    /// UTF-8, `sender` corregido al jugador autenticado de la conexión) y se
+    /// difunde `TOCLIENT_CHAT_MESSAGE` a todos los clientes (incluido el
+    /// emisor); los comandos `Chat` de mods también se difunden (con
+    /// `sender` = nombre del mod). Con `false` (default, política opt-in)
+    /// los mensajes se loguean e ignoran y el chat de mods solo se loguea
+    /// (comportamiento de la fase 4).
+    pub chat_enabled: bool,
+    /// Gate de la persistencia del mapa (fase 5).
+    ///
+    /// Con `true`, [`Server::run`](crate::Server::run) carga el mundo de
+    /// [`Self::world_dir`] al arrancar (si el directorio existe) y lo guarda
+    /// al apagar, ANTES del shutdown de mods (mecanismo: `lpersist`). Con
+    /// `false` (default, política opt-in) hay cero escrituras en disco.
+    pub save_enabled: bool,
+    /// Directorio del mundo persistido (fase 5), relativo al CWD del
+    /// proceso.
+    ///
+    /// Lo usan [`Server::run`](crate::Server::run) (carga al arrancar,
+    /// guardado al apagar) vía `lpersist::WorldStorage` cuando
+    /// [`Self::save_enabled`] está activo. Por defecto coincide con
+    /// [`lsettings::WorldSettings::default`] (`"world"`): misma fuente de
+    /// verdad que el archivo de ajustes.
+    pub world_dir: PathBuf,
 }
 
 impl Default for ServerConfig {
     /// Configuración por defecto: `127.0.0.1:30000`, protocolo `1..=8`,
-    /// serialización 1, radio de streaming 2, semilla 0 y directorio de
-    /// mods [`DEFAULT_MODS_DIR`].
+    /// serialización 1, radio de streaming 2, semilla 0, directorio de
+    /// mods [`DEFAULT_MODS_DIR`] y las features opt-in de la fase 5
+    /// APAGADAS (`lighting_enabled`/`chat_enabled`/`save_enabled` =
+    /// `false`, `world_dir` = default de [`lsettings::WorldSettings`],
+    /// `"world"`). Coincide con [`ServerConfig::from_settings`] aplicado a
+    /// [`lsettings::Settings::default`].
     fn default() -> Self {
         Self {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)),
@@ -157,6 +214,12 @@ impl Default for ServerConfig {
             gen_radius: DEFAULT_GEN_RADIUS,
             seed: DEFAULT_SEED,
             mods_dir: PathBuf::from(DEFAULT_MODS_DIR),
+            lighting_enabled: false,
+            chat_enabled: false,
+            save_enabled: false,
+            // Misma fuente de verdad que el archivo de ajustes (la política
+            // del valor vive en lsettings).
+            world_dir: PathBuf::from(lsettings::WorldSettings::default().world_dir),
         }
     }
 }
@@ -218,6 +281,88 @@ impl ServerConfig {
     pub fn with_mods_dir(mut self, mods_dir: impl Into<PathBuf>) -> Self {
         self.mods_dir = mods_dir.into();
         self
+    }
+
+    /// Activa/desactiva la iluminación completa (fase 5) y devuelve la
+    /// configuración para encadenar. Ver [`ServerConfig::lighting_enabled`].
+    pub fn with_lighting_enabled(mut self, enabled: bool) -> Self {
+        self.lighting_enabled = enabled;
+        self
+    }
+
+    /// Activa/desactiva el chat por cable (fase 5) y devuelve la
+    /// configuración para encadenar. Ver [`ServerConfig::chat_enabled`].
+    pub fn with_chat_enabled(mut self, enabled: bool) -> Self {
+        self.chat_enabled = enabled;
+        self
+    }
+
+    /// Activa/desactiva la persistencia del mapa (fase 5) y devuelve la
+    /// configuración para encadenar. Ver [`ServerConfig::save_enabled`].
+    pub fn with_save_enabled(mut self, enabled: bool) -> Self {
+        self.save_enabled = enabled;
+        self
+    }
+
+    /// Fija el directorio del mundo persistido (fase 5) y devuelve la
+    /// configuración para encadenar. Ver [`ServerConfig::world_dir`].
+    pub fn with_world_dir(mut self, world_dir: impl Into<PathBuf>) -> Self {
+        self.world_dir = world_dir.into();
+        self
+    }
+
+    /// Proyecta los ajustes del motor ([`lsettings::Settings`]) sobre la
+    /// configuración del servidor (fase 5).
+    ///
+    /// Mapeo campo a campo:
+    ///
+    /// * `settings.server.bind_addr` (`"ip:puerto"`) →
+    ///   [`Self::bind_addr`]. Un valor no parseable se loguea (`warn`) y
+    ///   cae al default `127.0.0.1:30000` (el arranque nunca falla por un
+    ///   ajuste de red mal escrito).
+    /// * `settings.world.seed` / `settings.world.gen_radius` →
+    ///   [`Self::seed`] / [`Self::gen_radius`].
+    /// * `settings.world.save_enabled` / `settings.world.world_dir` →
+    ///   [`Self::save_enabled`] / [`Self::world_dir`].
+    /// * `settings.lighting.enabled` / `settings.chat.enabled` →
+    ///   [`Self::lighting_enabled`] / [`Self::chat_enabled`].
+    /// * `settings.mods.dir` → [`Self::mods_dir`].
+    ///
+    /// Los campos de protocolo (`proto_min`, `proto_max`,
+    /// `serialization_ver`) no viven en los ajustes: conservan sus defaults
+    /// documentados ([`DEFAULT_PROTO_MIN`], [`DEFAULT_PROTO_MAX`],
+    /// [`DEFAULT_SERIALIZATION_VER`]).
+    ///
+    /// El resultado de [`ServerConfig::from_settings`] aplicado a
+    /// [`lsettings::Settings::default`] coincide con [`ServerConfig::default`]
+    /// (testeado): la política opt-in vive en un solo lugar (`lsettings`).
+    pub fn from_settings(settings: &lsettings::Settings) -> Self {
+        let default_addr = SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT));
+        let bind_addr = match settings.server.bind_addr.parse::<SocketAddr>() {
+            Ok(addr) => addr,
+            Err(err) => {
+                warn!(
+                    raw = %settings.server.bind_addr,
+                    %err,
+                    fallback = %default_addr,
+                    "[server].bind_addr inválido; se usa la dirección por defecto"
+                );
+                default_addr
+            }
+        };
+        Self {
+            bind_addr,
+            proto_min: DEFAULT_PROTO_MIN,
+            proto_max: DEFAULT_PROTO_MAX,
+            serialization_ver: DEFAULT_SERIALIZATION_VER,
+            gen_radius: settings.world.gen_radius,
+            seed: settings.world.seed,
+            mods_dir: PathBuf::from(&settings.mods.dir),
+            lighting_enabled: settings.lighting.enabled,
+            chat_enabled: settings.chat.enabled,
+            save_enabled: settings.world.save_enabled,
+            world_dir: PathBuf::from(&settings.world.world_dir),
+        }
     }
 }
 
@@ -305,5 +450,96 @@ mod tests {
         // Acepta cualquier `Into<PathBuf>` (String, &str, PathBuf).
         let config = ServerConfig::default().with_mods_dir(PathBuf::from("a/b"));
         assert_eq!(config.mods_dir, PathBuf::from("a/b"));
+    }
+
+    /// Fase 5: los builders de los flags opt-in son encadenables.
+    #[test]
+    fn fase5_builders_are_chainable() {
+        let config = ServerConfig::with_port(0)
+            .with_lighting_enabled(true)
+            .with_chat_enabled(true)
+            .with_save_enabled(true)
+            .with_world_dir("/tmp/mundo");
+        assert!(config.lighting_enabled);
+        assert!(config.chat_enabled);
+        assert!(config.save_enabled);
+        assert_eq!(config.world_dir, PathBuf::from("/tmp/mundo"));
+    }
+
+    /// La config por defecto trae las features opt-in APAGADAS (política
+    /// del propietario) y `world_dir` coincide con el default de lsettings.
+    #[test]
+    fn default_has_fase5_flags_off() {
+        let config = ServerConfig::default();
+        assert!(!config.lighting_enabled);
+        assert!(!config.chat_enabled);
+        assert!(!config.save_enabled);
+        assert_eq!(
+            config.world_dir,
+            PathBuf::from(lsettings::WorldSettings::default().world_dir),
+            "misma fuente de verdad que lsettings"
+        );
+    }
+
+    /// `from_settings` proyecta TODOS los campos de un Settings custom:
+    /// bind_addr parseado, seed/gen_radius, los tres flags y los dos
+    /// directorios.
+    #[test]
+    fn from_settings_maps_every_field() {
+        let settings = lsettings::Settings {
+            server: lsettings::ServerSettings {
+                bind_addr: "192.0.2.1:12345".to_owned(),
+            },
+            world: lsettings::WorldSettings {
+                seed: 0xDEAD_BEEF,
+                gen_radius: 5,
+                save_enabled: true,
+                world_dir: "mundo_prueba".to_owned(),
+            },
+            lighting: lsettings::LightingSettings { enabled: true },
+            chat: lsettings::ChatSettings { enabled: true },
+            mods: lsettings::ModsSettings {
+                dir: "mis_mods".to_owned(),
+            },
+        };
+        let config = ServerConfig::from_settings(&settings);
+        assert_eq!(config.bind_addr.to_string(), "192.0.2.1:12345");
+        assert_eq!(config.seed, 0xDEAD_BEEF);
+        assert_eq!(config.gen_radius, 5);
+        assert!(config.save_enabled);
+        assert_eq!(config.world_dir, PathBuf::from("mundo_prueba"));
+        assert!(config.lighting_enabled);
+        assert!(config.chat_enabled);
+        assert_eq!(config.mods_dir, PathBuf::from("mis_mods"));
+        // Los campos de protocolo conservan sus defaults.
+        assert_eq!(config.proto_min, DEFAULT_PROTO_MIN);
+        assert_eq!(config.proto_max, DEFAULT_PROTO_MAX);
+        assert_eq!(config.serialization_ver, DEFAULT_SERIALIZATION_VER);
+    }
+
+    /// Un bind_addr no parseable no tumba la conversión: loguea (warn) y
+    /// cae al default `127.0.0.1:30000`; el resto de los campos se aplica
+    /// igual.
+    #[test]
+    fn from_settings_invalid_bind_addr_falls_back_to_default() {
+        let mut settings = lsettings::Settings::default();
+        settings.server.bind_addr = "no-soy-una-address".to_owned();
+        settings.world.seed = 42;
+        let config = ServerConfig::from_settings(&settings);
+        assert_eq!(
+            config.bind_addr,
+            SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)),
+            "bind_addr inválido → default"
+        );
+        assert_eq!(config.seed, 42, "el resto de campos se respeta");
+    }
+
+    /// `from_settings(Settings::default())` == `ServerConfig::default()`:
+    /// la política opt-in y los defaults viven en un solo lugar
+    /// (lsettings).
+    #[test]
+    fn from_settings_of_default_matches_config_default() {
+        let config = ServerConfig::from_settings(&lsettings::Settings::default());
+        assert_eq!(config, ServerConfig::default());
     }
 }
