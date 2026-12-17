@@ -475,6 +475,70 @@ iluminación):
   `serialize_bulk -> Result`; `shutdown` con `notify_waiters`; INIT2 con
   payload vacío aceptado (espejo del handler upstream).
 
+## 2026-12-17 — Fase 4 (en curso): API de mods (Luau) + cliente headless + edición
+
+Petición nueva del propietario: API de mods "bestia y brutal" donde los
+scripts (**Luau**) solo dan órdenes y **Rust las ejecuta**, mods
+**aislados** (que no corrompan el dispositivo ni ejecuten código
+malicioso), **hot reload** y **puerta abierta a WASM**.
+
+Decisión de stack: el crate `luau` (luau-rs, v0.739 = Luau v739) es un
+puerto **puro Rust** de Luau (parser, compilador de bytecode, VM y stdlib),
+no un binding C++: compila en cualquier plataforma con Rust (incluido este
+Termux) y expone las primitivas de sandbox que hacen falta (`StdLib`
+controlable, `SandboxedChunk`, `InterruptHooks` con presupuesto de
+instrucciones, allocator personalizable, callbacks tipados). Su README lo
+marca "experimental"; la arquitectura de cola de comandos lo neutraliza
+(el VM es desechable e intercambiable detrás del trait `ModRuntime`).
+
+Arquitectura (contrato para los agentes):
+
+1. **`lmods` (crate nuevo)** — runtime de mods:
+   - `ModManifest` (TOML: name, title, description, capabilities,
+     scripts) parseado con `toml`.
+   - **Cola de comandos**: los scripts NO tocan el motor — envan `ModCommand`s
+     (`SetNode`, `Chat`, `Log`, `ScheduleTimer`…) que Rust valida y ejecuta
+     fuera del VM en el tick. Las lecturas son consultas síncronas
+     (`ModQuery`: `GetNode`, `GetTime`…) con comprobación de capacidades.
+   - **Capacidades por mod** (`NodeRead`, `NodeEdit`, `Chat`, `Timers`,
+     `ServerLog`): comando/consulta sin su capacidad se deniega y se loguea.
+   - **Trait `ModRuntime`** (la puerta): implementaciones intercambiables —
+     `LuauRuntime` ahora; WASM después (wasmtime con fuel = límites duros;
+     diferido a fase 5 por el costo de compilación en este dispositivo).
+   - **`LuauRuntime`**: VM sandboxed con `StdLib` mínima (sin `os`, `io`,
+     `debug`, `package`, `load`…), `InterruptHooks` con presupuesto de
+     instrucciones por llamada, y callbacks `host` (`host.command`,
+     `host.query`) expuestos a los scripts.
+   - **Hot reload**: `ModHost` (carga de directorio, manifiestos, swap de
+     VMs). El estado del mundo vive en Rust (Map, timers): el VM es
+     desechable. Lifecycle `on_init`/`on_shutdown`/`on_reload`/
+     `on_timer(pos)`.
+
+2. **Edición de nodos (`lnet` + `lserver` + `lclient`)**: comando de
+   edición nodo cliente→servidor (verificar upstream; si el protocolo
+   moderno no tiene uno limpio, subset propio documentado Rust↔Rust); el
+   servidor valida (rango, contenido registrado, permisos), aplica al Map
+   y difunde `TOCLIENT_ADD_NODE`/`REMOVENODE`.
+
+3. **`lclient` (crate nuevo, headless)**: cliente TCP con el handshake
+   completo (INIT → HELLO → AUTH_ACCEPT → INIT2), recibe
+   `TOCLIENT_BLOCKDATA` a un `Map` local, aplica
+   `TOCLIENT_ADD_NODE`/`REMOVENODE` y envía ediciones. El renderizador GPU
+   se difiere a fase 5 (este entorno no tiene display; código wgpu sería
+   stubs no testeables, prohibidos por AGENTS.md §3).
+
+4. **Integración `lserver`**: carga de mods desde directorio configurable
+   (`mods_dir`), lifecycle, drenado de la cola de comandos en el tick,
+   aplicación y difusión de ediciones, watch de hot reload, y un mod de
+   ejemplo (`mods/example/`) que demuestre la API.
+
+Diferido a fase 5: renderizador GPU (wgpu), iluminación completa (param1,
+propagación, día/noche), compatibilidad de cable MTP/UDP con el C++,
+backend WASM de mods (trait listo), chat in-game.
+
+Dependencias nuevas del workspace: `luau` (0.739), `notify` (9; si fallara
+en Termux, fallback documentado: watcher por polling con std), `toml` (1).
+
 ## Plan de migración (fases)
 
 - [x] Fase 0: backups, vaciado del repo viejo y fork.
@@ -486,5 +550,9 @@ iluminación):
 - [x] Fase 3: multihilo (rayon) en generación e iluminación, INIT2/auth,
       node timers, luz solar paralela (`llight`). (La generación de mundo
       se adelantó a la fase 2.) Cliente/renderizador: fase 4.
-- [ ] Fase 4: cliente (renderizador) y scripting/Lua.
-- [ ] Fase 5: persistencia (formato de mapa/metas), multijugador, pulido.
+- [ ] Fase 4: API de mods (Luau sandboxed, cola de comandos, capacidades,
+      hot reload, puerta WASM) + cliente headless + edición de nodos.
+- [ ] Fase 5: renderizador GPU (wgpu), iluminación completa (param1,
+      propagación, día/noche), compatibilidad de cable MTP/UDP con el C++,
+      backend WASM de mods, persistencia (formato de mapa/metas),
+      multijugador, pulido.

@@ -29,3 +29,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 noise = "0.9"  # ruido procedural 2D/3D para la generación de mundo (lworldgen)
 rayon = "1"    # paralelismo de datos (todos los núcleos lógicos) para generación e iluminación
+luau = "0.739" # runtime Luau en puro Rust (luau-rs): API de mods sandboxed (fase 4)
+notify = "9"   # vigilancia de archivos para el hot reload de mods (fase 4)
+toml = "1"     # manifiestos de mods (mod.toml) (fase 4)
