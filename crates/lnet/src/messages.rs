@@ -1,5 +1,5 @@
-//! Mensajes del protocolo de red: handshake (fase 1) y transferencia de
-//! bloques (fase 2).
+//! Mensajes del protocolo de red: handshake (fase 1), transferencia de
+//! bloques (fase 2) y aceptación de auth con `INIT2` (fase 3).
 //!
 //! Las structs reflejan los campos que el Luanti upstream escribe/lee para
 //! cada mensaje, verificados en `src/network/networkprotocol.h` y en los
@@ -40,6 +40,40 @@ pub struct ToServerInit {
     pub player_name: String,
 }
 
+/// Payload de [`crate::TOSERVER_INIT2`] (cliente → servidor, id `0x11`).
+///
+/// El cliente lo envía como ACK tras recibir [`crate::TOCLIENT_AUTH_ACCEPT`];
+/// a partir de ahí el servidor puede empezar a mandar datos (comentario del
+/// enum `ToServerCommand` en `src/network/networkprotocol.h` upstream,
+/// `master`: "Sent as an ACK for TOCLIENT_AUTH_ACCEPT. After this, the server
+/// can send data.").
+///
+/// Campos verificados en el handler `Server::handleCommand_Init2`
+/// (`src/network/serverpackethandler.cpp` upstream, `master`):
+///
+/// ```text
+/// std::string lang;
+/// if (pkt->getSize() > 0)
+///     *pkt >> lang;
+/// ```
+///
+/// Es decir, el paquete puede llegar sin payload (el comentario de 5.7.0 lo
+/// describe como "[0] u16 TOSERVER_INIT2", sin campos) o con un único
+/// `std::string` opcional con el código de idioma del cliente. El cliente
+/// actual lo envía siempre: `Client::handleCommand_AuthAccept`
+/// (`src/network/clientpackethandler.cpp`) hace `resp_pkt << lang` con
+/// `gettext_get_lang_code()`.
+///
+/// Subset fase 3: [`lang`] modela esa opcionalidad con `Option<String>`
+/// (`None` = paquete sin el campo, `Some` = código de idioma). No se omite
+/// ningún otro campo: INIT2 no tiene más campos upstream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToServerInit2 {
+    /// Código de idioma del cliente (C++: `lang`, p. ej. `"es"`, `"en"`);
+    /// `None` si el paquete no trae el campo.
+    pub lang: Option<String>,
+}
+
 /// Payload de [`crate::TOCLIENT_HELLO`] (servidor → cliente, id `0x02`).
 ///
 /// Se envía como respuesta a `TOSERVER_INIT`. Sucesor del obsoleto
@@ -69,6 +103,77 @@ pub struct ToClientHello {
     /// "username that should be used for legacy hash (for proper casing)").
     pub legacy_player_name_casing: String,
 }
+
+/// Payload de [`crate::TOCLIENT_AUTH_ACCEPT`] (servidor → cliente,
+/// id `0x03`).
+///
+/// El servidor lo envía cuando la autenticación del cliente ha sido aceptada;
+/// el cliente responde con [`crate::TOSERVER_INIT2`] ([`ToServerInit2`]).
+/// Campos verificados en `src/network/networkprotocol.h` upstream (enum
+/// `ToClientCommand`, `master`): `v3f unused`, `u64 map seed`, `f1000
+/// recommended send interval`, `u32` de auth methods para el modo sudo. El
+/// writer es `Server::acceptAuth` (`src/server.cpp`, `master`):
+///
+/// ```text
+/// resp_pkt << v3f() << (u64) seed
+///          << g_settings->getFloat("dedicated_server_step")
+///          << client->allowed_auth_mechs;
+/// ```
+///
+/// y el reader es `Client::handleCommand_AuthAccept`
+/// (`src/network/clientpackethandler.cpp`):
+///
+/// ```text
+/// *pkt >> unused >> m_map_seed >> m_recommended_send_interval
+///      >> m_sudo_auth_methods;
+/// ```
+///
+/// Nota de versión: en 5.7.0 el primer campo era la posición del jugador
+/// (`v3s16`, según el comentario del header de 5.7.0); en `master` se marcó
+/// `unused` y el servidor escribe `v3f()` (ceros). Este subset sigue a
+/// `master` (`AGENTS.md` §4: manda upstream).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToClientAuthAccept {
+    /// Posición del jugador (C++: `v3f`); en `master` el servidor escribe
+    /// `v3f()` y el cliente lo descarta (`unused`).
+    pub position: lcore::V3F,
+    /// Semilla del mapa (C++: `u64 map seed`).
+    pub map_seed: u64,
+    /// Intervalo de envío recomendado (C++: `f1000 recommended send interval`;
+    /// `master` escribe el ajuste `dedicated_server_step`, un `f32`).
+    pub recommended_send_interval: f32,
+    /// Máscara de bits de mecanismos de auth soportados para el modo sudo
+    /// (cambio de password; C++: `u32`, máscara `AUTH_MECHANISM_*`).
+    pub sudo_auth_methods: u32,
+}
+
+// Mecanismos de autenticación: enum `AuthMechanism` en
+// `src/network/networkprotocol.h` upstream (Luanti 5.7.0; idéntico en
+// `master`, consultados el 2026-12-17). Son máscara de bits (u32): se
+// combinan en el campo `auth_methods` de [`ToClientHello`] y en
+// [`ToClientAuthAccept::sudo_auth_methods`].
+//
+// Subset fase 3 (NOTES.md): los mecanismos completos SRP/legacy NO se
+// implementan. El servidor Rust anunciará solo [`AUTH_MECHANISM_NONE`]
+// ("sin autenticación"), responderá de inmediato con
+// [`crate::TOCLIENT_AUTH_ACCEPT`] y rechazará con [`crate::TOCLIENT_ACCESS_DENIED`]
+// (código [`SERVER_ACCESSDENIED_UNEXPECTED_DATA`]) cualquier intento de usar
+// otro mecanismo (verificado en `serverpackethandler.cpp`: los handlers SRP
+// rechazan con ese código a un cliente cuyo `chosen_mech` no está permitido).
+// `TOCLIENT_FORMSPEC` y el modo sudo quedan diferidos.
+
+/// `AUTH_MECHANISM_NONE` (0): upstream lo marca "reserved" (ningún servidor
+/// real lo anuncia); en el subset fase 3 significa "sin autenticación": el
+/// servidor no pide password y responde AUTH_ACCEPT de inmediato.
+pub const AUTH_MECHANISM_NONE: u32 = 0;
+/// `AUTH_MECHANISM_LEGACY_PASSWORD` (`1 << 0`): SRP basado en el hash legacy
+/// de la password.
+pub const AUTH_MECHANISM_LEGACY_PASSWORD: u32 = 1;
+/// `AUTH_MECHANISM_SRP` (`1 << 1`): SRP basado en la srp verification key.
+pub const AUTH_MECHANISM_SRP: u32 = 2;
+/// `AUTH_MECHANISM_FIRST_SRP` (`1 << 2`): establece la srp verification key
+/// (primer login y cambio de password).
+pub const AUTH_MECHANISM_FIRST_SRP: u32 = 4;
 
 /// Payload de [`crate::TOCLIENT_ACCESS_DENIED`] (servidor → cliente,
 /// id `0x0A`).
@@ -291,6 +396,94 @@ mod tests {
         assert_eq!(SERVER_ACCESSDENIED_SHUTDOWN, 11);
         assert_eq!(SERVER_ACCESSDENIED_CRASH, 12);
         assert_eq!(SERVER_ACCESSDENIED_MAX, 13);
+    }
+
+    fn sample_init2() -> ToServerInit2 {
+        ToServerInit2 {
+            lang: Some("es".to_owned()),
+        }
+    }
+
+    fn sample_auth_accept() -> ToClientAuthAccept {
+        ToClientAuthAccept {
+            position: lcore::V3F::ZERO,
+            map_seed: 0xDEAD_BEEF,
+            recommended_send_interval: 0.1,
+            sudo_auth_methods: AUTH_MECHANISM_NONE,
+        }
+    }
+
+    #[test]
+    fn toserver_init2_round_trip_with_lang() {
+        let msg = sample_init2();
+        let frame = encode_frame(commands::TOSERVER_INIT2, &msg).expect("encode");
+        let (cmd, payload) = decode_frame(&frame).expect("decode frame");
+        assert_eq!(cmd, commands::TOSERVER_INIT2);
+        let decoded: ToServerInit2 = decode_message(&payload).expect("decode");
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn toserver_init2_round_trip_without_lang() {
+        // Caso borde: paquete sin el campo lang (formato de 5.7.0, que el
+        // handler upstream acepta: `if (pkt->getSize() > 0)`).
+        let msg = ToServerInit2 { lang: None };
+        let frame = encode_frame(commands::TOSERVER_INIT2, &msg).expect("encode");
+        let (cmd, payload) = decode_frame(&frame).expect("decode frame");
+        assert_eq!(cmd, commands::TOSERVER_INIT2);
+        let decoded: ToServerInit2 = decode_message(&payload).expect("decode");
+        assert_eq!(decoded, msg);
+        assert_eq!(decoded.lang, None);
+    }
+
+    #[test]
+    fn toclient_auth_accept_round_trip() {
+        let msg = sample_auth_accept();
+        let frame = encode_frame(commands::TOCLIENT_AUTH_ACCEPT, &msg).expect("encode");
+        let (cmd, payload) = decode_frame(&frame).expect("decode frame");
+        assert_eq!(cmd, commands::TOCLIENT_AUTH_ACCEPT);
+        let decoded: ToClientAuthAccept = decode_message(&payload).expect("decode");
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn toclient_auth_accept_round_trip_at_bounds() {
+        // Caso borde: campos en los extremos de sus tipos.
+        let msg = ToClientAuthAccept {
+            position: lcore::V3F::new(f32::MAX, f32::MIN, 0.0),
+            map_seed: u64::MAX,
+            recommended_send_interval: f32::EPSILON,
+            sudo_auth_methods: u32::MAX,
+        };
+        let frame = encode_frame(commands::TOCLIENT_AUTH_ACCEPT, &msg).expect("encode");
+        let (cmd, payload) = decode_frame(&frame).expect("decode frame");
+        assert_eq!(cmd, commands::TOCLIENT_AUTH_ACCEPT);
+        let decoded: ToClientAuthAccept = decode_message(&payload).expect("decode");
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn auth_mechanism_values_match_upstream() {
+        // Fuente: enum AuthMechanism en networkprotocol.h (5.7.0 y master).
+        assert_eq!(AUTH_MECHANISM_NONE, 0);
+        assert_eq!(AUTH_MECHANISM_LEGACY_PASSWORD, 1);
+        assert_eq!(AUTH_MECHANISM_SRP, 2);
+        assert_eq!(AUTH_MECHANISM_FIRST_SRP, 4);
+    }
+
+    #[test]
+    fn corrupted_init2_and_auth_accept_payloads_are_rejected() {
+        // Caso borde: payloads truncados de los mensajes nuevos.
+        let init2 = encode_frame(commands::TOSERVER_INIT2, &sample_init2()).expect("encode");
+        let (_, payload) = decode_frame(&init2).expect("decode frame");
+        let err = decode_message::<ToServerInit2>(&payload[..1]).expect_err("truncated");
+        assert!(matches!(err, lcore::Error::Protocol(_)));
+
+        let accept =
+            encode_frame(commands::TOCLIENT_AUTH_ACCEPT, &sample_auth_accept()).expect("encode");
+        let (_, payload) = decode_frame(&accept).expect("decode frame");
+        let err = decode_message::<ToClientAuthAccept>(&payload[..4]).expect_err("truncated");
+        assert!(matches!(err, lcore::Error::Protocol(_)));
     }
 
     fn sample_block_data() -> ToClientBlockData {

@@ -327,6 +327,47 @@ Diferido a fase 4: cliente con renderizador, edición in-game
 (`TOCLIENT_ADD_NODE`/`REMOVENODE` ya existen), compatibilidad de cable
 MTP/UDP, iluminación completa.
 
+### Crate `lnet` — fase 3 (2026-12-17)
+
+Handshake INIT2/auth:
+
+- **Verificado upstream** (`networkprotocol.h`, master + 5.7.0):
+  `TOSERVER_INIT2=0x11`, `TOCLIENT_AUTH_ACCEPT=0x03`, enum `AuthMechanism`
+  (`NONE=0`, `LEGACY_PASSWORD=1<<0`, `SRP=1<<1`, `FIRST_SRP=1<<2`). Campos
+  de `AUTH_ACCEPT` tomados del writer/reader reales (`Server::acceptAuth` en
+  `src/server.cpp` y `Client::handleCommand_AuthAccept`): `v3f` (unused en
+  master), `u64 map_seed`, `f32 recommended_send_interval`,
+  `u32 sudo_auth_methods`.
+- **`TOCLIENT_AUTH_REJECT` NO existe upstream** (ni 5.7.0 ni master): el
+  contrato lo pedía, pero manda la fuente upstream — el rechazo real es
+  `TOCLIENT_ACCESS_DENIED` (0x0A) con códigos `WRONG_PASSWORD`/
+  `UNEXPECTED_DATA`. Política del subset documentada para `lserver`:
+  anunciar solo `NONE`, aceptar de inmediato, rechazar el resto con
+  `ACCESS_DENIED`/`UNEXPECTED_DATA`.
+- `ToServerInit2 { lang: Option<String> }` modela la opcionalidad real del
+  wire (el formato 5.7.0 no trae campos; master siempre manda `lang`; el
+  handler upstream lo lee con `if (pkt->getSize() > 0)`).
+- Filtro de calidad: 30 tests + 1 doctest, clippy 0 warnings, fmt OK.
+
+### Crate `lworldgen` — fase 3 (2026-12-17)
+
+Generación paralela multihilo (petición "rendimiento brutal" del
+propietario):
+
+- `TerrainGenerator::generate_blocks_parallel(&self, positions: &[V3S]) ->
+  Vec<MapBlock>`: `par_iter` de rayon sobre iterador indexado ⇒ orden de
+  entrada garantizado; resultado idéntico al secuencial (testeado en área
+  3×3 + coordenadas extremas `i16::MIN/MAX`).
+- **Send+Sync sin locks**: `Fbm<Perlin>`/`Perlin` son estado inmutable
+  (verificado en la fuente de noise 0.9: sin `UnsafeCell`/`RefCell`/`Rc`);
+  aserción estática en tests falla en compilación si se rompe. Sin locks
+  ni clonado por hilo: los hilos comparten `&self`.
+- **Benchmark medido** (teléfono del propietario, 8 núcleos lógicos,
+  perfil debug): 256 bloques secuencial 796 ms vs paralelo 126 ms →
+  **speedup 6.32×** (test `#[ignore]`, reproducible con
+  `--ignored --nocapture`).
+- Filtro de calidad: 17 tests + 1 doctest, clippy 0 warnings, fmt OK.
+
 ## Plan de migración (fases)
 
 - [x] Fase 0: backups, vaciado del repo viejo y fork.

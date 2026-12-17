@@ -3,7 +3,9 @@
 //! Framing binario y mensajes tipados del protocolo de red del motor Luanti,
 //! en su reescritura en Rust (fase 1: subset del handshake; fase 2:
 //! transferencia de bloques — [`ToClientBlockData`], [`ToClientAddNode`],
-//! [`ToClientRemoveNode`]).
+//! [`ToClientRemoveNode`]; fase 3: aceptación de auth — [`ToServerInit2`],
+//! [`ToClientAuthAccept`], constantes `AUTH_MECHANISM_*`; upstream no define
+//! `TOCLIENT_AUTH_REJECT`, el rechazo viaja en [`ToClientAccessDenied`]).
 //!
 //! ## Formato sobre el cable
 //!
