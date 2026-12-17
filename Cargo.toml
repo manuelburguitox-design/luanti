@@ -32,3 +32,7 @@ rayon = "1"    # paralelismo de datos (todos los núcleos lógicos) para generac
 luau = "0.739" # runtime Luau en puro Rust (luau-rs): API de mods sandboxed (fase 4)
 notify = "9"   # vigilancia de archivos para el hot reload de mods (fase 4)
 toml = "1"     # manifiestos de mods (mod.toml) (fase 4)
+wasmtime = "51" # runtime WebAssembly (fuel = límite duro) para el backend WASM de mods (fase 6)
+sha2 = "0.11"   # hashing de contraseñas de jugadores (lauth, fase 6)
+rand = "0.10"   # salts y tokens de sesión (lauth, fase 6)
+wat = "1"       # WAT→wasm en tests del backend WASM (fase 6; uso dev/test)

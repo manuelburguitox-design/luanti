@@ -757,6 +757,46 @@ clientes usaban `"tester"`).
 - Tests: 6 full-stack nuevos (`settings_integration.rs`, TcpStream crudo)
   + 8 en `lclient` (5 unit + 3 integración con mock).
 
+## 2026-12-17 — Fase 6 (en curso): renderizador, WASM, día/noche, auth, metadatos
+
+Alcance completo pedido por el propietario ("toda la fase 6"), en olas:
+
+1. **Ola 1 (paralela, crates/disjoint)**:
+   - `lmesh` (nuevo): malla de chunks — voxels → vértices/índices con
+     culling de caras y oclusión ambiental (AO) por vértice; lógica pura,
+     testeable headless. El cerebro del renderizador.
+   - `lauth` (nuevo): jugadores — registro, contraseñas con hash salteado
+     (sha2 + rand), tokens de sesión, privilegios. SRP-6a documentado como
+     trabajo futuro (requiere cripto de enteros grandes); el cable fase 6
+     solo es seguro en transporte confiable (documentado).
+   - `lmap` (extensión): metadatos de nodos — almacenamiento clave/valor
+     por posición (el `NodeMeta` de Luanti: strings, inventarios como
+     string), con serialización bulk.
+   - `llight` (extensión): ciclo día/noche — tiempo de mundo, razones
+     sol/luna y mezcla de bancos de luz (`param1` día/noche), espejando
+     `src/daynightratio.h` upstream (verificar y citar).
+   - `lmods` (extensión): backend WASM con wasmtime 51 — `WasmRuntime` que
+     implementa el trait `ModRuntime` (la puerta de fase 4): módulos .wasm
+     con límite de fuel, funciones host para la cola de comandos y
+     consultas. Tests con la crate `wat` (WAT→wasm inline).
+2. **Ola 2 (integración)**: `lserver` (login/auth en el handshake, tick de
+   día/noche en el loop de mundo, metadatos en ediciones/difusión,
+   selección del runtime de mods por settings) + `lclient` (credenciales,
+   metadatos).
+3. **Ola 3 (renderizador)**: `lrender` (nuevo, wgpu 31) — capa de
+   presentación que consume `lmesh`: cámara, pipelines, subida y dibujo de
+   chunks. Verificación por compilación en CI; la ejecución requiere
+   dispositivo real con display (el frontend Android es fase 7).
+
+**Diferido a fase 7**: compatibilidad de cable MTP/UDP con el C++ (capa UDP
+confiable + serializador C++ por mensaje — proyecto de interoperabilidad en
+sí mismo; su valor solo aparece conectando al cliente oficial), frontend
+Android, SRP-6a, transporte seguro (TLS).
+
+Dependencias nuevas del workspace: `wasmtime` (51), `sha2` (0.11), `rand`
+(0.10), `wat` (1, tests). `wgpu` (31) se añade en la ola 3 (cuando `lrender`
+la use, para evitar warnings de dependencia sin uso).
+
 ## Plan de migración (fases)
 
 - [x] Fase 0: backups, vaciado del repo viejo y fork.
@@ -773,6 +813,7 @@ clientes usaban `"tester"`).
 - [x] Fase 5: sistema de ajustes (`lsettings`, todo opt-in por defecto),
       iluminación completa gateada, chat por cable, persistencia del mapa
       (`lpersist`).
-- [ ] Fase 6: renderizador GPU (wgpu), backend WASM de mods, compatibilidad
-      MTP/UDP con el C++, ciclo día/noche, jugadores/auth, metadatos,
-      pulido.
+- [ ] Fase 6: renderizador (`lmesh` + `lrender`/wgpu), backend WASM de
+      mods, ciclo día/noche, jugadores/auth, metadatos de nodos, pulido.
+- [ ] Fase 7: compatibilidad de cable MTP/UDP con el C++, frontend Android
+      (display del renderizador), SRP-6a, transporte seguro (TLS).
