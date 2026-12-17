@@ -296,6 +296,37 @@ Compuerta de versión + `ACCESS_DENIED` real + streaming del área de spawn:
   `contents() -> Arc`, y `lworldgen` usa `Fbm<Perlin>` (noise 0.9 no tiene
   `NoiseConfig`/`TypedNoise2D`).
 
+## 2026-12-17 — Fase 3 (en curso): multihilo + iluminación + node timers + INIT2/auth
+
+El propietario pidió además **usar todos los núcleos del teléfono**
+("rendimiento brutal"): esta fase hace del paralelismo CPU (crate `rayon`,
+pool global dimensionado por defecto a los núcleos lógicos) la norma para el
+trabajo pesado. El runtime de tokio ya reparte las tareas async entre
+núcleos; `rayon` añade paralelismo para la generación de terreno y la
+iluminación.
+
+Alcance:
+
+1. **Generación paralela multihilo** (`lworldgen` + `lserver`):
+   `TerrainGenerator::generate_blocks_parallel` genera bloques con rayon;
+   el servidor arma el área de spawn desde un lote paralelo. Benchmark
+   (test `#[ignore]`) para medir el speedup real.
+2. **Handshake INIT2/auth** (`lnet` + `lserver`): `TOSERVER_INIT2` (0x11) +
+   `TOCLIENT_AUTH_ACCEPT`/`TOCLIENT_AUTH_REJECT`, con ids y campos
+   verificados en `networkprotocol.h` upstream; subset: mecanismo de auth
+   `NONE` aceptado, los demás rechazados. FORMSPEC diferido.
+3. **Node timers** (`lmap`): `NodeTimers` (programar/disparar, orden
+   determinista, semántica de `src/nodetimer.h` upstream como referencia) +
+   loop de tick de mundo en `lserver`.
+4. **Iluminación mínima paralela** (crate nuevo `llight`): luz solar por
+   columna (rayon sobre las 16 columnas del bloque), almacenamiento lateral
+   en el servidor; el formato de cable NO cambia aún (la iluminación
+   completa de Luanti —param1, propagación, día/noche— es fase posterior).
+
+Diferido a fase 4: cliente con renderizador, edición in-game
+(`TOCLIENT_ADD_NODE`/`REMOVENODE` ya existen), compatibilidad de cable
+MTP/UDP, iluminación completa.
+
 ## Plan de migración (fases)
 
 - [x] Fase 0: backups, vaciado del repo viejo y fork.
@@ -304,6 +335,8 @@ Compuerta de versión + `ACCESS_DENIED` real + streaming del área de spawn:
 - [x] Fase 2: protocolo completo (compuerta de versión, `ACCESS_DENIED`,
       transferencia de MapBlocks, serialización bulk) + generación de mundo
       (`lworldgen`). Handshake `INIT2`/auth diferido a fase 3.
-- [ ] Fase 3: generación de mundo (noise), iluminación, node timers.
+- [ ] Fase 3: multihilo (rayon) en generación e iluminación, INIT2/auth,
+      node timers, luz solar paralela (`llight`). (La generación de mundo
+      se adelantó a la fase 2.) Cliente/renderizador: fase 4.
 - [ ] Fase 4: cliente (renderizador) y scripting/Lua.
 - [ ] Fase 5: persistencia (formato de mapa/metas), multijugador, pulido.

@@ -28,3 +28,4 @@ tokio = { version = "1", features = [
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 noise = "0.9"  # ruido procedural 2D/3D para la generación de mundo (lworldgen)
+rayon = "1"    # paralelismo de datos (todos los núcleos lógicos) para generación e iluminación
