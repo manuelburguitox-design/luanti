@@ -36,3 +36,4 @@ wasmtime = "51" # runtime WebAssembly (fuel = límite duro) para el backend WASM
 sha2 = "0.11"   # hashing de contraseñas de jugadores (lauth, fase 6)
 rand = "0.10"   # salts y tokens de sesión (lauth, fase 6)
 wat = "1"       # WAT→wasm en tests del backend WASM (fase 6; uso dev/test)
+wgpu = "31"     # abstracción GPU (Vulkan/Metal/D3D12/GL backend) del renderizador lrender (fase 6 ola 3)

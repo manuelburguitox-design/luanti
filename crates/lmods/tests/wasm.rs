@@ -79,6 +79,9 @@ impl ModHostAccess for TestHost {
             ModQuery::GetTime => {
                 ModQueryResult::Time(f32::from_bits(self.time_bits.load(Ordering::Relaxed)))
             }
+            // Puente de gameplay (lo consume lserver): este host de test no
+            // simula inventarios, así que la consulta responde "sin datos".
+            ModQuery::GetInventory { .. } => ModQueryResult::NotFound,
         }
     }
 }

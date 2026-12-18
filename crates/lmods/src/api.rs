@@ -47,6 +47,53 @@ pub enum ModCommand {
         /// Retardo en segundos; debe ser finito y positivo.
         delay: f32,
     },
+    /// Añade ítems al inventario de un jugador (puente de gameplay: lo
+    /// consume el servidor, `lserver::inventory`).
+    ///
+    /// La lista viaja por NOMBRE (mismo patrón que el `content` de
+    /// [`SetNode`](Self::SetNode)): el host la resuelve y solo acepta
+    /// `"main"` y `"craft"` (`"craftresult"` lo gestiona el crafteo). Con
+    /// `slot` se coloca en el slot CONCRETO (llenar el grid de crafteo un
+    /// ítem por celda); sin él, colocación automática con apilado. Lo que
+    /// no cabe se descarta (el host lo loguea).
+    InventoryAdd {
+        /// Nombre del jugador dueño del inventario (lo crea el host lazy).
+        player: String,
+        /// Nombre del ítem (p. ej. `"default:wood"`).
+        item: String,
+        /// Cantidad a añadir (≥ 1).
+        count: u16,
+        /// Lista destino por nombre: `"main"` o `"craft"`.
+        list: String,
+        /// Slot concreto dentro de la lista (`None` = colocación automática).
+        slot: Option<u16>,
+    },
+    /// Quita ítems del inventario de un jugador (puente de gameplay).
+    ///
+    /// Operación atómica en el host: si no hay suficiente, no se quita nada
+    /// (la denegación se loguea; el mod sigue vivo). La lista viaja por
+    /// NOMBRE (ver [`InventoryAdd`](Self::InventoryAdd)).
+    InventoryRemove {
+        /// Nombre del jugador dueño del inventario.
+        player: String,
+        /// Nombre del ítem a quitar.
+        item: String,
+        /// Cantidad a quitar (≥ 1).
+        count: u16,
+        /// Lista origen por nombre: `"main"` o `"craft"`.
+        list: String,
+    },
+    /// Solicita el crafteo del grid de un jugador (puente de gameplay: lo
+    /// consume el servidor, `lserver::crafting`).
+    ///
+    /// Si el grid casa una receta registrada, se consume 1 de cada celda no
+    /// vacía y el resultado se coloca en el slot `craftresult` del
+    /// inventario (semántica upstream verificada); si no casa (o el slot de
+    /// resultado está bloqueado), no ocurre nada y el host lo loguea.
+    Craft {
+        /// Nombre del jugador cuyo grid de crafteo se resuelve.
+        player: String,
+    },
 }
 
 impl ModCommand {
@@ -61,6 +108,8 @@ impl ModCommand {
             Self::Chat { .. } => Capability::Chat,
             Self::Log { .. } => Capability::ServerLog,
             Self::ScheduleTimer { .. } => Capability::Timers,
+            Self::InventoryAdd { .. } | Self::InventoryRemove { .. } => Capability::Inventory,
+            Self::Craft { .. } => Capability::Craft,
         }
     }
 }
@@ -80,17 +129,30 @@ pub enum ModQuery {
     },
     /// Lee el tiempo de mundo en segundos (el reloj de `lmap::NodeTimers`).
     GetTime,
+    /// Lee el inventario de un jugador (puente de gameplay: lo responde el
+    /// servidor, `lserver::inventory`).
+    ///
+    /// Devuelve los stacks NO vacíos de las listas `main`, `craft` y
+    /// `craftresult` en ese orden canónico (dentro de cada lista, por índice
+    /// ascendente). Un jugador sin inventario creado devuelve un listado
+    /// vacío (la consulta NO crea inventarios).
+    GetInventory {
+        /// Nombre del jugador consultado.
+        player: String,
+    },
 }
 
 impl ModQuery {
     /// Capacidad requerida por la consulta, si alguna.
     ///
     /// `GetNode` requiere [`Capability::NodeRead`]; `GetTime` es información
-    /// pública del reloj y no requiere capacidad.
+    /// pública del reloj y no requiere capacidad; `GetInventory` requiere
+    /// [`Capability::Inventory`].
     pub fn capability(&self) -> Option<Capability> {
         match self {
             Self::GetNode { .. } => Some(Capability::NodeRead),
             Self::GetTime => None,
+            Self::GetInventory { .. } => Some(Capability::Inventory),
         }
     }
 }
@@ -104,6 +166,13 @@ pub enum ModQueryResult {
     NotFound,
     /// Tiempo de mundo en segundos.
     Time(f32),
+    /// Stacks no vacíos del inventario de un jugador (resultado de
+    /// [`ModQuery::GetInventory`], puente de gameplay): pares
+    /// `(item, count)` en orden main → craft → craftresult. El backend
+    /// Luau lo entrega al script como una tabla de `{item, count}`; el ABI
+    /// WASM aún no expone esta consulta (diferida, documentada en
+    /// [`wasm::abi`](crate::wasm::abi)).
+    Inventory(Vec<(String, u16)>),
     /// El mod no tiene la capacidad requerida por la consulta.
     ///
     /// Se loguea; el script que consultó vía `host.query` recibe `nil`.
@@ -180,6 +249,36 @@ mod tests {
             .capability(),
             Capability::Timers
         );
+        // Puente de gameplay: añadir/quitar exigen `inventory`; craftea,
+        // `craft`.
+        assert_eq!(
+            ModCommand::InventoryAdd {
+                player: "alice".into(),
+                item: "default:dirt".into(),
+                count: 1,
+                list: "main".into(),
+                slot: None,
+            }
+            .capability(),
+            Capability::Inventory
+        );
+        assert_eq!(
+            ModCommand::InventoryRemove {
+                player: "alice".into(),
+                item: "default:dirt".into(),
+                count: 1,
+                list: "craft".into(),
+            }
+            .capability(),
+            Capability::Inventory
+        );
+        assert_eq!(
+            ModCommand::Craft {
+                player: "alice".into()
+            }
+            .capability(),
+            Capability::Craft
+        );
     }
 
     #[test]
@@ -189,6 +288,13 @@ mod tests {
             Some(Capability::NodeRead)
         );
         assert_eq!(ModQuery::GetTime.capability(), None);
+        assert_eq!(
+            ModQuery::GetInventory {
+                player: "alice".into()
+            }
+            .capability(),
+            Some(Capability::Inventory)
+        );
     }
 
     #[test]

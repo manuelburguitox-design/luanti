@@ -48,16 +48,25 @@ pub enum Capability {
     Timers,
     /// Escribir en el log del servidor (comando `Log`).
     ServerLog,
+    /// Manipular los inventarios de los jugadores (comandos
+    /// `inventory_add`/`inventory_remove` y consulta `get_inventory` del
+    /// puente de gameplay; lo consume `lserver`).
+    Inventory,
+    /// Solicitar el crafteo del grid de un jugador (comando `craft` del
+    /// puente de gameplay; lo consume `lserver`).
+    Craft,
 }
 
 impl Capability {
     /// Todas las capacidades en orden canónico.
-    pub const ALL: [Capability; 5] = [
+    pub const ALL: [Capability; 7] = [
         Capability::NodeRead,
         Capability::NodeEdit,
         Capability::Chat,
         Capability::Timers,
         Capability::ServerLog,
+        Capability::Inventory,
+        Capability::Craft,
     ];
 
     /// Nombre en el cable (manifiestos TOML y errores), en `snake_case`.
@@ -68,6 +77,8 @@ impl Capability {
             Self::Chat => "chat",
             Self::Timers => "timers",
             Self::ServerLog => "server_log",
+            Self::Inventory => "inventory",
+            Self::Craft => "craft",
         }
     }
 
@@ -79,6 +90,8 @@ impl Capability {
             "chat" => Ok(Self::Chat),
             "timers" => Ok(Self::Timers),
             "server_log" => Ok(Self::ServerLog),
+            "inventory" => Ok(Self::Inventory),
+            "craft" => Ok(Self::Craft),
             other => Err(format!("unknown capability '{other}'")),
         }
     }

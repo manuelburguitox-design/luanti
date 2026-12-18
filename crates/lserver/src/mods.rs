@@ -62,6 +62,55 @@
 //! (decisión documentada en [`crate::server::broadcast_chat`]); con el flag
 //! apagado (default, política opt-in) solo se loguean (comportamiento de la
 //! fase 4).
+//!
+//! # Puente de gameplay (inventarios + crafteo)
+//!
+//! Los sistemas genéricos de gameplay del servidor
+//! ([`crate::inventory`], [`crate::crafting`], [`crate::gameplay`]) se
+//! exponen a los mods con capacidades nuevas de `lmods`
+//! (`inventory`/`craft` — adición mínima del puente, documentada en el
+//! reporte de la fase):
+//!
+//! * `host.command("inventory_add", player, item, count, list[, slot])` —
+//!   añade ítems (lista `"main"` o `"craft"`; `slot` opcional para llenar el
+//!   grid de crafteo un ítem por celda). Lo que no cabe se loguea (leftover).
+//! * `host.command("inventory_remove", player, item, count, list)` — quita
+//!   ítems (atómico; si no hay suficiente, denegación logueada).
+//! * `host.command("craft", player)` — resuelve el grid de crafteo del
+//!   jugador contra el registro de recetas, consume el grid (−1 por celda no
+//!   vacía) y coloca el resultado en `craftresult`.
+//! * `host.query("get_inventory", player)` — listado de los stacks no
+//!   vacíos del inventario (tabla Luau de `{item, count}` en orden
+//!   main → craft → craftresult; jugador sin inventario → tabla vacía).
+//!
+//! Las recetas las registra la capa de contenido desde Rust
+//! ([`crate::Server::register_shaped_recipe`] /
+//! [`crate::Server::register_shapeless_recipe`]); el puente de mods solo
+//! consume el registro (decisión mínima de la fase; el registro de recetas
+//! desde Luau es una extensión futura).
+//!
+//! ```lua
+//! -- mod.toml:  capabilities = ["inventory", "craft"]
+//! return {
+//!     on_init = function()
+//!         -- 1) Dar 6 de madera a alice (lista main, apilado automático).
+//!         host.command("inventory_add", "alice", "default:wood", 6, "main")
+//!         -- 2) Llenar el grid: 1 madera en el slot 1 y otra en el slot 4
+//!         --    (receta shaped vertical 1×2 registrada desde Rust → 4 tablas).
+//!         host.command("inventory_add", "alice", "default:wood", 1, "craft", 1)
+//!         host.command("inventory_add", "alice", "default:wood", 1, "craft", 4)
+//!         -- 3) Solicitar el crafteo: consume el grid, resultado en craftresult.
+//!         host.command("craft", "alice")
+//!         -- 4) Consultar el inventario (tabla de {item, count}).
+//!         local inv = host.query("get_inventory", "alice")
+//!         if inv then
+//!             for i = 1, #inv do
+//!                 print(inv[i].item .. " x" .. inv[i].count)
+//!             end
+//!         end
+//!     end,
+//! }
+//! ```
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -80,6 +129,9 @@ use lmods::wasm::WasmRuntime;
 use lmods::watcher::{ModWatcher, DEFAULT_POLL_INTERVAL};
 use tracing::{debug, info, warn};
 
+use crate::crafting::CraftStatus;
+use crate::gameplay;
+use crate::inventory::InventoryListId;
 use crate::server::{
     apply_node, broadcast_node, lock_map, lock_shared, lock_timers, read_block, resolve_content,
     split_node_position, Inner,
@@ -280,6 +332,120 @@ impl ModHostAccess for ServerHost {
             ModCommand::Log { message } => {
                 info!(mod = mod_name, %message, "log de mod");
             }
+            ModCommand::InventoryAdd {
+                player,
+                item,
+                count,
+                list,
+                slot,
+            } => {
+                // Puente de gameplay (capa 1 del ecosistema de mods): la
+                // lista viaja por NOMBRE (mismo patrón que el `content` de
+                // SetNode); el host la resuelve. Solo "main" y "craft" son
+                // destino válido: "craftresult" lo gestiona el crafteo
+                // (colocar ahí saltaría el consumo del grid).
+                let Some(target) = Self::gameplay_list(&list) else {
+                    warn!(
+                        mod = mod_name,
+                        %player,
+                        %list,
+                        "inventory_add denegado: lista inválida (solo 'main' o 'craft'; \
+                         'craftresult' lo gestiona el crafteo)"
+                    );
+                    return Ok(());
+                };
+                let result = match slot {
+                    None => gameplay::add_items(&self.inner, &player, target, &item, count),
+                    Some(slot) => {
+                        gameplay::add_items_at(&self.inner, &player, target, &item, count, slot)
+                    }
+                };
+                match result {
+                    Ok(0) => debug!(
+                        mod = mod_name,
+                        %player,
+                        %item,
+                        count,
+                        %target,
+                        ?slot,
+                        "inventory_add de mod aplicado"
+                    ),
+                    Ok(leftover) => warn!(
+                        mod = mod_name,
+                        %player,
+                        %item,
+                        count,
+                        %target,
+                        leftover,
+                        "inventory_add de mod: el inventario no cupo todo (leftover)"
+                    ),
+                    Err(err) => warn!(
+                        mod = mod_name,
+                        %player,
+                        %item,
+                        count,
+                        %list,
+                        %err,
+                        "inventory_add de mod rechazado"
+                    ),
+                }
+            }
+            ModCommand::InventoryRemove {
+                player,
+                item,
+                count,
+                list,
+            } => {
+                let Some(target) = Self::gameplay_list(&list) else {
+                    warn!(
+                        mod = mod_name,
+                        %player,
+                        %list,
+                        "inventory_remove denegado: lista inválida (solo 'main' o 'craft'; \
+                         'craftresult' lo gestiona el crafteo)"
+                    );
+                    return Ok(());
+                };
+                if let Err(err) = gameplay::remove_items(&self.inner, &player, target, &item, count)
+                {
+                    warn!(
+                        mod = mod_name,
+                        %player,
+                        %item,
+                        count,
+                        %list,
+                        %err,
+                        "inventory_remove de mod rechazado (denegación logueada; el mod sigue)"
+                    );
+                } else {
+                    debug!(mod = mod_name, %player, %item, count, %list, "inventory_remove aplicado");
+                }
+            }
+            ModCommand::Craft { player } => {
+                // Crafteo de mod: resuelve el grid, consume y coloca el
+                // resultado en craftresult (semántica upstream verificada;
+                // ver crate::crafting). Las denegaciones se loguean (misma
+                // política de aislamiento que el resto de comandos).
+                match gameplay::craft(&self.inner, &player) {
+                    CraftStatus::Crafted(result) => info!(
+                        mod = mod_name,
+                        %player,
+                        item = %result.item,
+                        count = result.count,
+                        "crafteo de mod aplicado"
+                    ),
+                    CraftStatus::NoRecipe => warn!(
+                        mod = mod_name,
+                        %player,
+                        "crafteo denegado: el grid no casa con ninguna receta registrada"
+                    ),
+                    CraftStatus::ResultBlocked => warn!(
+                        mod = mod_name,
+                        %player,
+                        "crafteo denegado: slot de resultado ocupado por otro item o sin espacio"
+                    ),
+                }
+            }
         }
         Ok(())
     }
@@ -291,10 +457,31 @@ impl ModHostAccess for ServerHost {
                 // Reloj de mundo: el mismo que avanza el loop de tick.
                 ModQueryResult::Time(lock_timers(&self.inner.timers).time())
             }
+            ModQuery::GetInventory { player } => {
+                // Puente de gameplay: listado de los stacks no vacíos del
+                // inventario (main → craft → craftresult). Un jugador sin
+                // inventario creado devuelve el listado vacío (la consulta
+                // NO crea inventarios).
+                ModQueryResult::Inventory(gameplay::inventory_listing(&self.inner, player))
+            }
         };
         // Traza de auditoría de las consultas síncronas de los mods.
         debug!(mod = mod_name, ?result, "consulta de mod resuelta");
         result
+    }
+}
+
+impl ServerHost {
+    /// Resuelve el nombre de lista que viaja por el puente de mods
+    /// (`inventory_add`/`inventory_remove`): solo `"main"` y `"craft"` son
+    /// destino válido de las operaciones de los mods; `"craftresult"` lo
+    /// gestiona el crafteo (colocar ahí directamente saltaría el consumo
+    /// del grid) y cualquier otro nombre es inválido. `None` = denegar.
+    fn gameplay_list(list: &str) -> Option<InventoryListId> {
+        match InventoryListId::parse(list) {
+            Some(id @ (InventoryListId::Main | InventoryListId::Craft)) => Some(id),
+            _ => None,
+        }
     }
 }
 
@@ -935,5 +1122,85 @@ return {
         tx.send(ModTask::Shutdown).expect("shutdown enviado");
         handle_thread.join().expect("el hilo no debe paniquear");
         let _ = std::fs::remove_dir_all(&cleanup_dir);
+    }
+
+    /// Puente de gameplay: la lista que viaja por nombre se resuelve contra
+    /// `main`/`craft`; `"craftresult"` (lo gestiona el crafteo) y nombres
+    /// desconocidos se deniegan con log (el inventario no cambia).
+    #[test]
+    fn gameplay_commands_validate_the_list_name() {
+        let inner = test_inner();
+        let host = ServerHost::new(Arc::clone(&inner));
+        host.remember_capabilities(
+            "inventariante",
+            vec![Capability::Inventory, Capability::Craft],
+        );
+
+        // Lista válida: el ítem entra en el main.
+        host.execute_command(
+            "inventariante",
+            ModCommand::InventoryAdd {
+                player: "alice".to_owned(),
+                item: "default:dirt".to_owned(),
+                count: 3,
+                list: "main".to_owned(),
+                slot: None,
+            },
+        )
+        .expect("comando con capacidad");
+        assert_eq!(
+            gameplay::inventory_snapshot(&inner, "alice").count_total("default:dirt"),
+            3
+        );
+
+        // "craftresult" denegado (lo gestiona el crafteo).
+        host.execute_command(
+            "inventariante",
+            ModCommand::InventoryAdd {
+                player: "alice".to_owned(),
+                item: "default:dirt".to_owned(),
+                count: 1,
+                list: "craftresult".to_owned(),
+                slot: None,
+            },
+        )
+        .expect("denegado sin pánico");
+        // Lista desconocida: denegada.
+        host.execute_command(
+            "inventariante",
+            ModCommand::InventoryRemove {
+                player: "alice".to_owned(),
+                item: "default:dirt".to_owned(),
+                count: 1,
+                list: "hand".to_owned(),
+            },
+        )
+        .expect("denegado sin pánico");
+        assert_eq!(
+            gameplay::inventory_snapshot(&inner, "alice").count_total("default:dirt"),
+            3,
+            "las denegaciones no mutaron el inventario"
+        );
+
+        // La consulta get_inventory responde el listado (jugador conocido).
+        assert_eq!(
+            host.query(
+                "inventariante",
+                &ModQuery::GetInventory {
+                    player: "alice".to_owned()
+                }
+            ),
+            ModQueryResult::Inventory(vec![("default:dirt".to_owned(), 3)])
+        );
+        // Jugador sin inventario: listado vacío (la consulta no lo crea).
+        assert_eq!(
+            host.query(
+                "inventariante",
+                &ModQuery::GetInventory {
+                    player: "fantasma".to_owned()
+                }
+            ),
+            ModQueryResult::Inventory(vec![])
+        );
     }
 }

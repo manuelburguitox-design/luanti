@@ -877,6 +877,79 @@ El propietario confirma la dirección del proyecto tras cerrar la ola 2:
   frontend Android (prioridad del propietario: jugar en su teléfono) →
   APIs de gameplay del motor → juego por defecto (Luau).
 
+## 2026-12-18 — Integración de la ola 2 (merge a master `9758605`)
+
+CI r2 (`7b49df0`, run 50205016561) **success**: 575 tests en 32 suites
+(+43 tests, +1 suite vs ola 1). Rondas: r1 falló por UN test de lclient
+(`login_timeout_is_typed_error` configuraba `login_timeout` pero no las
+credenciales → `connect` saltaba el login por diseño y tenía éxito; bug del
+test, no de la implementación) + la CI abortaba tras el 3er suite
+(fail-fast) ocultando los tests de lserver → fix del test +
+`cargo test --no-fail-fast` (una ronda revela todos los fallos). r2 verde a
+la primera. Merge con árbol idéntico verificado (`f78a6db...`); ramas wip
+eliminadas. Lección del modo liviano: los agentes escribieron tests que
+compilan pero no corren — la CI es la primera ejecución real; el
+`--no-fail-fast` acorta el bucle de corrección.
+
+## 2026-12-18 — Visión del ecosistema de mods (largo plazo, post-juego)
+
+Decisión del propietario: API de mods GENERAL para que la comunidad cree
+"cualquier cosa" (visuales, shaders, texturas, cinemáticas). Diseño
+acordado con el orquestador — **API unificada por capas + sistema de
+capacidades** (no "todo abierto": el sandbox sin estructura se rompe):
+
+1. **Capa gameplay (estable)**: inventario, crafteo, jugador, mundo, chat,
+   UI básica, eventos. Versionada y estable (tu juego por defecto la consume).
+2. **Capa visual (datos + WASM sandboxed)**: texture packs (datos validados),
+   modelos 3D + animaciones (formato de datos documentado), partículas, UI
+   avanzada, cámaras cinemáticas (código WASM en el cliente — el backend
+   WASM de la ola 1 corre sandboxed en cliente y servidor).
+3. **Capa avanzada (opt-in explícito)**: shaders — efectos curados
+   parametrizables → DSL sandboxed (subset validado por el host) → WGSL crudo
+   solo con consentimiento explícito del usuario (precedente: shader packs
+   de Minecraft).
+
+Sistema de permisos por mod (como privilegios de Luanti): el mod declara
+capacidades, el servidor/usuario aprueba — poderosos pero auditables.
+Ventaja sobre los mods de Minecraft Java (privilegios JVM totales): sandbox
+real. **Orden**: tu juego primero (valida la capa 1 como "mod de prueba"),
+capa 2 después, capa 3 al final. La ola 3 (`lrender`) se diseña con hooks de
+mods desde el día 1 (cámara pública, parámetros de render structs) para no
+reescribir el renderer después.
+
+## 2026-12-18 — Infraestructura de compilación: GitHub Codespace (decisión del propietario)
+
+La RAM del celular del propietario (3.8 GB, swap pesado) no da para
+compilación concurrente de los agentes. El propietario descartó Oracle
+("muy estricto") y pidió una opción que el orquestador usara; se eligió
+**GitHub Codespaces free** (ya con la cuenta del repo):
+
+- Máquina: 2 núcleos / 8 GB RAM / 32 GB, cupo gratis 120 horas-núcleo/mes
+  (≈60 h reales), sin tarjeta para el cupo gratis. Creada vía API
+  (`POST /repos/.../codespaces`; el token del propietario tiene scope
+  `codespace`): `urban-rotary-phone-xrq6qrrxrpxr2vrwj`.
+- Acceso desde Termux: `gh codespace ssh -c <nombre> -- "cmd"` (no
+  interactivo, probado) + `gh codespace cp`. Rust 1.100.1 instalado (idéntico
+  al celular); caché de deps pesadas precalentada en `/workspaces/luanti-target`.
+- **Sync por git, NO por tar-pipe**: la tubería stdin de `gh codespace ssh` se
+  colgaba con árboles grandes (tar a medio escribir, conexión medio muerta);
+  `git fetch + checkout` sí es confiable. `~/bin/remote-check.sh` (modo git):
+  worktree por agente (`/workspaces/wt-<tag>`, sin pisarse checkout) + target
+  compartido (deps se compilan una vez; cargo serializa con su lock).
+- El Codespace duerme tras 60 min idle (estado persiste; despertar ~30-60 s).
+- La CI de GitHub sigue siendo la puerta pesada autoritativa (build + tests);
+  el Codespace es la mesa de trabajo rápida del agente/orquestador.
+
+**Lección de operación (colisión de agentes)**: los reinicios del servidor
+NO matan a los subagentes (sobreviven; sus fases de lectura/verificación
+parecen "muerte" si solo se mira el mtime de ficheros). Relanzar agentes por
+silencio aparente generó DOS colisiones (lrender ×2, gameplay ×2) en el mismo
+directorio. Ambas se resolvieron sin corrupción (los agentes adoptaron el
+estado más nuevo, lo verificaron y convergieron), pero fue cerca de un estado
+quimera. Regla futura: antes de relanzar un agente "muerto", confirmar con
+señales más fuertes (entrega pendiente + sin procesos + sin escritura >30 min)
+y preferir orquestar snapshots propios en vez de duplicar agentes.
+
 ## Flujo de compilación (decisión del propietario, 2026-12-17)
 
 Modo elegido para los agentes de implementación (a partir de la ola 2 de la

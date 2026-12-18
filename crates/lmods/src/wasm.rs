@@ -151,6 +151,17 @@ pub mod abi {
     ///
     /// Retorno: [`CMD_ENQUEUED`], [`CMD_DENIED`], [`CMD_UNKNOWN`] o
     /// [`CMD_BAD_ARGS`].
+    ///
+    /// # Comandos de gameplay (diferidos en este ABI)
+    ///
+    /// Los comandos del puente de gameplay (`inventory_add`,
+    /// `inventory_remove`, `craft` — ver
+    /// [`ModCommand::InventoryAdd`](crate::api::ModCommand::InventoryAdd))
+    /// NO están en el ABI WASM: un módulo que los pida recibe
+    /// [`CMD_UNKNOWN`]. El backend de referencia del puente es Luau
+    /// (`host.command`); extender el ABI binario WASM (los argumentos son
+    /// planos —strings con prefijo de longitud + `u16`— y la extensión es
+    /// mecánica) quedó diferida como decisión mínima de la fase.
     pub const HOST_COMMAND: &str = "host_command";
 
     /// Función host `env.host_query`:
@@ -174,6 +185,16 @@ pub mod abi {
     ///
     /// Para `get_time`, `out_cap >= 4`. Retorno: ver la doc de
     /// [`QUERY_NOT_FOUND`].
+    ///
+    /// # Consulta de gameplay (diferida en este ABI)
+    ///
+    /// `get_inventory` (ver
+    /// [`ModQuery::GetInventory`](crate::api::ModQuery::GetInventory)) NO
+    /// está en el ABI WASM: un módulo que la pida recibe
+    /// [`QUERY_BAD_REQUEST`]. Su resultado es de longitud variable
+    /// (listado de stacks) y necesita un formato de salida propio del ABI
+    /// (diferido como decisión mínima de la fase; el backend de referencia
+    /// del puente es Luau, que lo entrega como tabla).
     pub const HOST_QUERY: &str = "host_query";
 
     /// Export opcional `on_init: () -> i32` —
@@ -908,6 +929,12 @@ fn handle_host_query(
             }
             abi::QUERY_TIME
         }
+        // Consulta de gameplay diferida en el ABI WASM (ver la doc de
+        // [`abi::HOST_QUERY`]): `parse_query` de este backend no produce
+        // `GetInventory`, así que el host WASM nunca devuelve este caso —
+        // el brazo es defensa (el match es exhaustivo) y reporta la
+        // petición como no soportada en vez de paniquear.
+        ModQueryResult::Inventory(_) => abi::QUERY_BAD_REQUEST,
     }
 }
 

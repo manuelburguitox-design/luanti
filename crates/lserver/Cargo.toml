@@ -31,6 +31,10 @@ lauth = { path = "../lauth" }
 # Paralelismo de datos (fase 3): el servidor paraleliza la iluminación entre
 # bloques sobre el mismo pool global de rayon que usan lworldgen/llight.
 rayon = { workspace = true }
+# Errores tipados (thiserror): los modelos de gameplay (inventarios +
+# crafteo) usan errores propios del crate (InventoryError/CraftError),
+# misma política que lmap/lmods. La dep ya está en el workspace.
+thiserror = { workspace = true }
 # La feature `signal` la agrega este crate (no la raíz) para el manejo de
 # Ctrl-C del binario; las demás vienen del workspace.
 tokio = { workspace = true, features = ["signal"] }

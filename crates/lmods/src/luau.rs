@@ -432,6 +432,22 @@ impl LuauInstance {
                             }
                             ModQueryResult::NotFound | ModQueryResult::Denied(_) => Ok(Value::Nil),
                             ModQueryResult::Time(seconds) => Ok(Value::Number(f64::from(seconds))),
+                            // Puente de gameplay: el listado de stacks se
+                            // entrega como una tabla array de entradas
+                            // `{ item = string, count = integer }` (índice
+                            // 1-based, como toda tabla array en Luau). Un
+                            // jugador sin inventario → tabla vacía (nunca
+                            // nil: la consulta siempre responde).
+                            ModQueryResult::Inventory(stacks) => {
+                                let table = lua.create_table()?;
+                                for (item, count) in &stacks {
+                                    let entry = lua.create_table()?;
+                                    entry.set("item", item.as_str())?;
+                                    entry.set("count", i64::from(*count))?;
+                                    table.push(entry)?;
+                                }
+                                Ok(Value::Table(table))
+                            }
                         }
                     }),
                 )
@@ -639,6 +655,43 @@ fn parse_command(name: &str, args: &[Value<'_>]) -> std::result::Result<ModComma
                 .ok_or("schedule_timer expects (x, y, z, delay: number > 0)")?;
             Ok(ModCommand::ScheduleTimer { pos, delay })
         }
+        // Puente de gameplay (lo consume lserver): la lista viaja por
+        // NOMBRE ("main"/"craft"; el host la resuelve y deniega lo demás,
+        // mismo patrón que el content de set_node). El slot opcional de
+        // inventory_add llena el grid de crafteo un ítem por celda.
+        "inventory_add" => {
+            let player = parse_string(args, 0, "inventory_add")?;
+            let item = parse_string(args, 1, "inventory_add")?;
+            let count = parse_count(args, 2, "inventory_add")?;
+            let list = parse_string(args, 3, "inventory_add")?;
+            let slot = if args.len() > 4 {
+                Some(parse_slot(args, 4, "inventory_add")?)
+            } else {
+                None
+            };
+            Ok(ModCommand::InventoryAdd {
+                player,
+                item,
+                count,
+                list,
+                slot,
+            })
+        }
+        "inventory_remove" => {
+            let player = parse_string(args, 0, "inventory_remove")?;
+            let item = parse_string(args, 1, "inventory_remove")?;
+            let count = parse_count(args, 2, "inventory_remove")?;
+            let list = parse_string(args, 3, "inventory_remove")?;
+            Ok(ModCommand::InventoryRemove {
+                player,
+                item,
+                count,
+                list,
+            })
+        }
+        "craft" => Ok(ModCommand::Craft {
+            player: parse_string(args, 0, "craft")?,
+        }),
         other => Err(format!("unknown command '{other}'")),
     }
 }
@@ -651,6 +704,9 @@ fn parse_query(name: &str, args: &[Value<'_>]) -> std::result::Result<ModQuery, 
             Ok(ModQuery::GetNode { pos })
         }
         "get_time" => Ok(ModQuery::GetTime),
+        "get_inventory" => Ok(ModQuery::GetInventory {
+            player: parse_string(args, 0, "get_inventory")?,
+        }),
         other => Err(format!("unknown query '{other}'")),
     }
 }
@@ -683,6 +739,32 @@ fn parse_string(args: &[Value<'_>], at: usize, what: &str) -> std::result::Resul
         .to_str()
         .map(str::to_string)
         .map_err(|error| format!("{what} expects a string argument: {error}"))
+}
+
+/// Lee una cantidad de ítems (entero exacto en `1..=u16::MAX`) desde
+/// `args[at..]` (puente de gameplay).
+fn parse_count(args: &[Value<'_>], at: usize, what: &str) -> std::result::Result<u16, String> {
+    let value = args
+        .get(at)
+        .and_then(value_to_i64)
+        .ok_or_else(|| format!("{what} expects an integer count at argument {}", at + 1))?;
+    if value < 1 {
+        return Err(format!("{what} count must be at least 1 (got {value})"));
+    }
+    u16::try_from(value).map_err(|_| format!("{what} count {value} is out of range (1..=65535)"))
+}
+
+/// Lee un índice de slot (entero exacto en `0..=u16::MAX`) desde
+/// `args[at..]` (puente de gameplay; el slot 0 es válido).
+fn parse_slot(args: &[Value<'_>], at: usize, what: &str) -> std::result::Result<u16, String> {
+    let value = args
+        .get(at)
+        .and_then(value_to_i64)
+        .ok_or_else(|| format!("{what} expects an integer slot at argument {}", at + 1))?;
+    if value < 0 {
+        return Err(format!("{what} slot must not be negative (got {value})"));
+    }
+    u16::try_from(value).map_err(|_| format!("{what} slot {value} is out of range (0..=65535)"))
 }
 
 /// Convierte un valor Luau (entero o número) a `f32`.
@@ -793,6 +875,163 @@ mod tests {
                 delay: 3.0,
             }
         );
+    }
+
+    /// Crea un valor de texto nuevo (`luau::Value` no es `Clone`: cada
+    /// llamada de parseo lleva valores propios).
+    fn text_value<'a>(lua: &'a Lua, text: &str) -> Value<'a> {
+        Value::String(lua.create_string(text).expect("string"))
+    }
+
+    #[test]
+    fn parse_gameplay_commands() {
+        let lua = Lua::new().expect("vm");
+
+        // inventory_add sin slot: colocación automática.
+        assert_eq!(
+            parse_command(
+                "inventory_add",
+                &[
+                    text_value(&lua, "alice"),
+                    text_value(&lua, "default:wood"),
+                    Value::Integer(6),
+                    text_value(&lua, "craft")
+                ]
+            )
+            .expect("parse"),
+            ModCommand::InventoryAdd {
+                player: "alice".into(),
+                item: "default:wood".into(),
+                count: 6,
+                list: "craft".into(),
+                slot: None,
+            }
+        );
+        // inventory_add con slot: llenar el grid.
+        assert_eq!(
+            parse_command(
+                "inventory_add",
+                &[
+                    text_value(&lua, "alice"),
+                    text_value(&lua, "default:wood"),
+                    Value::Integer(1),
+                    text_value(&lua, "craft"),
+                    Value::Integer(4)
+                ]
+            )
+            .expect("parse"),
+            ModCommand::InventoryAdd {
+                player: "alice".into(),
+                item: "default:wood".into(),
+                count: 1,
+                list: "craft".into(),
+                slot: Some(4),
+            }
+        );
+        // inventory_remove.
+        assert_eq!(
+            parse_command(
+                "inventory_remove",
+                &[
+                    text_value(&lua, "alice"),
+                    text_value(&lua, "default:wood"),
+                    Value::Integer(2),
+                    text_value(&lua, "craft")
+                ]
+            )
+            .expect("parse"),
+            ModCommand::InventoryRemove {
+                player: "alice".into(),
+                item: "default:wood".into(),
+                count: 2,
+                list: "craft".into(),
+            }
+        );
+        // craft.
+        assert_eq!(
+            parse_command("craft", &[text_value(&lua, "alice")]).expect("parse"),
+            ModCommand::Craft {
+                player: "alice".into()
+            }
+        );
+    }
+
+    #[test]
+    fn parse_gameplay_command_errors() {
+        let lua = Lua::new().expect("vm");
+        // Count ausente / cero / fraccionario / fuera de rango.
+        assert!(parse_command(
+            "inventory_add",
+            &[text_value(&lua, "alice"), text_value(&lua, "default:wood")]
+        )
+        .is_err());
+        assert!(parse_command(
+            "inventory_add",
+            &[
+                text_value(&lua, "alice"),
+                text_value(&lua, "default:wood"),
+                Value::Integer(0),
+                text_value(&lua, "main")
+            ]
+        )
+        .is_err());
+        assert!(parse_command(
+            "inventory_add",
+            &[
+                text_value(&lua, "alice"),
+                text_value(&lua, "default:wood"),
+                Value::Number(1.5),
+                text_value(&lua, "main")
+            ]
+        )
+        .is_err());
+        assert!(parse_command(
+            "inventory_add",
+            &[
+                text_value(&lua, "alice"),
+                text_value(&lua, "default:wood"),
+                Value::Integer(70_000),
+                text_value(&lua, "main")
+            ]
+        )
+        .is_err());
+        // Slot negativo.
+        assert!(parse_command(
+            "inventory_add",
+            &[
+                text_value(&lua, "alice"),
+                text_value(&lua, "default:wood"),
+                Value::Integer(1),
+                text_value(&lua, "main"),
+                Value::Integer(-1)
+            ]
+        )
+        .is_err());
+        // craft sin jugador.
+        assert!(parse_command("craft", &[]).is_err());
+        // inventory_remove con lista que no es texto.
+        assert!(parse_command(
+            "inventory_remove",
+            &[
+                text_value(&lua, "alice"),
+                text_value(&lua, "default:wood"),
+                Value::Integer(1),
+                Value::Integer(0)
+            ]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parse_get_inventory_query() {
+        let lua = Lua::new().expect("vm");
+        assert_eq!(
+            parse_query("get_inventory", &[text_value(&lua, "alice")]).expect("parse"),
+            ModQuery::GetInventory {
+                player: "alice".into()
+            }
+        );
+        assert!(parse_query("get_inventory", &[]).is_err());
     }
 
     #[test]

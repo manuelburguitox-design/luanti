@@ -74,6 +74,9 @@ impl ModHostAccess for TestHost {
             ModQuery::GetTime => {
                 ModQueryResult::Time(f32::from_bits(self.time_bits.load(Ordering::Relaxed)))
             }
+            // Puente de gameplay (lo consume lserver): este host de test no
+            // simula inventarios, así que la consulta responde "sin datos".
+            ModQuery::GetInventory { .. } => ModQueryResult::NotFound,
         }
     }
 }
@@ -926,6 +929,9 @@ impl ModInstance for EchoInstance {
         match query {
             ModQuery::GetTime => Ok(ModQueryResult::Time(42.0)),
             ModQuery::GetNode { .. } => Ok(ModQueryResult::Node("echo-node".into())),
+            // Puente de gameplay (lo consume lserver): el runtime echo no
+            // simula inventarios.
+            ModQuery::GetInventory { .. } => Ok(ModQueryResult::NotFound),
         }
     }
 

@@ -94,7 +94,12 @@ use tokio::sync::{broadcast, oneshot, Notify};
 use tracing::{debug, error, info, warn};
 
 use crate::config::{ServerConfig, DEFAULT_RECOMMENDED_SEND_INTERVAL};
+use crate::crafting::{
+    CraftError, CraftRegistry, CraftStatus, RecipeId, ShapedRecipe, ShapelessRecipe,
+};
 use crate::framing;
+use crate::gameplay;
+use crate::inventory::{InventoryError, InventoryListId, ItemStackLimits, PlayerInventory};
 use crate::mods;
 use crate::persistence;
 use crate::streaming;
@@ -237,6 +242,20 @@ pub(crate) struct Inner {
     /// [`Server::daynight_time`]. Detrás de `Mutex` (ver [`lock_daynight`]:
     /// elección de sincronización documentada).
     pub(crate) daynight: Mutex<DayNightCycle>,
+    /// Inventarios por jugador (sistemas de gameplay): creados lazy por
+    /// nombre de jugador al primer uso (ver [`crate::gameplay`]). Detrás de
+    /// `Mutex` con el patrón de veneno recuperado del crate; en memoria
+    /// durante la vida del servidor (persistencia a disco diferida).
+    pub(crate) inventories: Mutex<HashMap<String, PlayerInventory>>,
+    /// Registro de recetas de crafteo (sistemas de gameplay): shaped +
+    /// shapeless, con las prioridades de resolución upstream (ver
+    /// [`crate::crafting`]). Lo consultan el crafteo de servicio y el
+    /// puente de mods.
+    pub(crate) crafts: Mutex<CraftRegistry>,
+    /// Límites de stack por item (sistemas de gameplay): default 99
+    /// (verificado en `src/itemdef.cpp` upstream), sobrescribible por item
+    /// (ver [`ItemStackLimits`]).
+    pub(crate) stack_limits: Mutex<ItemStackLimits>,
 }
 
 /// Capacidad del canal de difusión de frames (fase 4), en frames por
@@ -312,6 +331,12 @@ impl Inner {
             // daynight.enabled).
             auth: Arc::new(lauth::AuthManager::new()),
             daynight: Mutex::new(DayNightCycle::new()),
+            // Sistemas de gameplay: inventarios lazy por jugador (vacío),
+            // registro de crafteo vacío (las recetas las registran las capas
+            // de contenido/mods) y límites de stack con el default 99.
+            inventories: Mutex::new(HashMap::new()),
+            crafts: Mutex::new(CraftRegistry::new()),
+            stack_limits: Mutex::new(ItemStackLimits::new()),
         }
     }
 }
@@ -1004,6 +1029,162 @@ impl Server {
     /// [`Server::tick_node_timers`] (mismo camino que el loop de tick).
     pub fn daynight_time(&self) -> f32 {
         lock_daynight(&self.inner.daynight).time()
+    }
+
+    // ---------------------------------------------------------------------
+    // Sistemas de gameplay: inventarios por jugador + crafteo
+    // (capa 1 del ecosistema de mods; ver [`crate::inventory`],
+    // [`crate::crafting`] y [`crate::gameplay`]).
+    //
+    // SIN gate de settings nuevo (decisión documentada de la fase): estas
+    // APIs son servicio interno/aditivo —no cambian el comportamiento
+    // existente— y el gate de acceso (qué conexión, mod o capa puede
+    // llamarlas) lo decidirá el llamador futuro. El puente de mods SÍ está
+    // gated por capacidades (`inventory`/`craft` de `lmods`, doble barrera
+    // en [`crate::mods::ServerHost`]).
+    // ---------------------------------------------------------------------
+
+    /// Snapshot (clon) del inventario de `player`.
+    ///
+    /// Un jugador sin inventario creado devuelve el inventario vacío
+    /// estándar (32 + 9 + 1 slots); las lecturas NO crean inventarios
+    /// (ver [`crate::gameplay`]). Los inventarios viven en memoria durante
+    /// la vida del servidor (persistencia a disco diferida).
+    #[must_use]
+    pub fn player_inventory(&self, player: &str) -> PlayerInventory {
+        gameplay::inventory_snapshot(&self.inner, player)
+    }
+
+    /// Añade `count` unidades de `item` a la lista `list` del inventario de
+    /// `player` (lo crea lazy si no existe). Colocación automática con
+    /// apilado hasta el límite de stack del item (default 99, ver
+    /// [`crate::inventory::ItemStackLimits`]); devuelve el *leftover*
+    /// (cuánto no cupo).
+    ///
+    /// # Errors
+    ///
+    /// [`InventoryError::EmptyPlayerName`] si `player` está vacío; los
+    /// mismos de [`crate::inventory::InventoryList::add_item`].
+    pub fn add_items(
+        &self,
+        player: &str,
+        list: InventoryListId,
+        item: &str,
+        count: u16,
+    ) -> std::result::Result<u16, InventoryError> {
+        gameplay::add_items(&self.inner, player, list, item, count)
+    }
+
+    /// Añade `count` unidades de `item` al slot `slot` CONCRETO de la lista
+    /// `list` del inventario de `player` (lo crea lazy si no existe). Es la
+    /// puerta para llenar el grid de crafteo (un ítem por celda, como hace
+    /// el jugador arrastrando en la UI upstream); devuelve el *leftover*
+    /// (slot con otro item → todo el `count`; mismo item → lo que no cupo).
+    ///
+    /// # Errors
+    ///
+    /// [`InventoryError::EmptyPlayerName`] si `player` está vacío;
+    /// [`InventoryError::IndexOutOfRange`] si `slot` queda fuera del ancho
+    /// de la lista; los mismos de validación de `item`/`count`.
+    pub fn add_items_at(
+        &self,
+        player: &str,
+        list: InventoryListId,
+        item: &str,
+        count: u16,
+        slot: u16,
+    ) -> std::result::Result<u16, InventoryError> {
+        gameplay::add_items_at(&self.inner, player, list, item, count, slot)
+    }
+
+    /// Quita `count` unidades de `item` de la lista `list` del inventario de
+    /// `player` (atómico: si no hay suficiente, error y nada se quita). Un
+    /// jugador sin inventario NO se crea.
+    ///
+    /// # Errors
+    ///
+    /// [`InventoryError::EmptyPlayerName`] si `player` está vacío;
+    /// [`InventoryError::InsufficientItems`] si no hay suficiente (incluido
+    /// el caso jugador-desconocido, con `available: 0`).
+    pub fn remove_items(
+        &self,
+        player: &str,
+        list: InventoryListId,
+        item: &str,
+        count: u16,
+    ) -> std::result::Result<(), InventoryError> {
+        gameplay::remove_items(&self.inner, player, list, item, count)
+    }
+
+    /// Solicita el crafteo de `player`: resuelve su grid de crafteo contra
+    /// el registro de recetas, coloca el resultado en el slot
+    /// `craftresult` y consume el grid (−1 a cada celda no vacía;
+    /// semántica upstream verificada — ver [`crate::crafting`] y
+    /// [`crate::gameplay`]).
+    ///
+    /// Las denegaciones ([`CraftStatus::NoRecipe`] /
+    /// [`CraftStatus::ResultBlocked`]) no son errores: son resultados
+    /// legítimos logueados por el llamador (p. ej. el puente de mods).
+    #[must_use]
+    pub fn craft(&self, player: &str) -> CraftStatus {
+        gameplay::craft(&self.inner, player)
+    }
+
+    /// Registra una receta con forma (shaped) en el servidor.
+    ///
+    /// El contenido del juego (las recetas) lo registrarán las capas de
+    /// contenido/mods futures; esta es la API de servicio para el
+    /// registro desde Rust.
+    ///
+    /// # Errors
+    ///
+    /// [`CraftError`] si la receta es inválida o el nombre ya existe (nunca
+    /// pánico; ver [`crate::crafting`]).
+    pub fn register_shaped_recipe(
+        &self,
+        recipe: ShapedRecipe,
+    ) -> std::result::Result<RecipeId, CraftError> {
+        gameplay::register_shaped(&self.inner, recipe)
+    }
+
+    /// Registra una receta sin forma (shapeless) en el servidor.
+    ///
+    /// # Errors
+    ///
+    /// [`CraftError`] si la receta es inválida o el nombre ya existe.
+    pub fn register_shapeless_recipe(
+        &self,
+        recipe: ShapelessRecipe,
+    ) -> std::result::Result<RecipeId, CraftError> {
+        gameplay::register_shapeless(&self.inner, recipe)
+    }
+
+    /// Límite de stack aplicado al añadir/fusionar `item` (el override
+    /// registrado, o [`crate::inventory::DEFAULT_STACK_MAX`] = 99).
+    #[must_use]
+    pub fn item_stack_max(&self, item: &str) -> u16 {
+        gameplay::lock_limits(&self.inner.stack_limits).max_for(item)
+    }
+
+    /// Fija (o sobrescribe) el límite de stack de `item`.
+    ///
+    /// # Errors
+    ///
+    /// [`InventoryError::EmptyItemName`] si `item` está vacío;
+    /// [`InventoryError::InvalidStackMax`] si `max == 0`.
+    pub fn set_item_stack_max(
+        &self,
+        item: &str,
+        max: u16,
+    ) -> std::result::Result<(), InventoryError> {
+        gameplay::lock_limits(&self.inner.stack_limits).set_max(item, max)
+    }
+
+    /// Nombres de los jugadores con inventario creado (orden determinista;
+    /// diagnóstico — los inventarios se crean lazy con el primer uso).
+    #[must_use]
+    pub fn player_names(&self) -> Vec<String> {
+        gameplay::player_names(&self.inner)
     }
 
     /// Programa un node timer en `pos` que expira en `time + delay`.

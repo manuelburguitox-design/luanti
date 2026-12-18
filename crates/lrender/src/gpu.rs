@@ -1,0 +1,1128 @@
+//! Ruta GPU (wgpu 31): pipelines, buffers de chunk y dibujo con culling.
+//!
+//! # Ruta de RUNTIME (compila-only en la CI)
+//!
+//! Los runners de GitHub no tienen GPU: la creación de recursos
+//! (instance→adapter→device→surface→pipelines→buffers) y [`Renderer::render`]
+//! son ruta de runtime — se ejecutan de verdad en la fase frontend Android en
+//! dispositivo real. Aquí solo se escribe completo y correcto; los tests de
+//! este módulo cubren únicamente la lógica pura (empaquetado del uniform
+//! buffer, [`RenderSettings`] y la validación del WGSL con naga, headless).
+//!
+//! # Notas de la API de wgpu 31 (verificadas contra el código fuente)
+//!
+//! Fuente: `wgpu`/`wgpu-types` 31.0.1 en el registry local. Cambios clave
+//! frente a majors anteriores (todos verificados en `src/` del crate):
+//!
+//! * **Push constants → immediates**: `PushConstantRange`/`set_push_constants`
+//!   YA NO EXISTEN en 31. Lo reemplaza "immediate data"
+//!   (`Features::IMMEDIATES`, `RenderPass::set_immediates`,
+//!   `Limits::max_immediate_size`, `PipelineLayoutDescriptor::immediate_size`;
+//!   `wgpu-types/src/lib.rs` `IMMEDIATE_DATA_ALIGNMENT`, `src/features.rs`).
+//!   Es una feature OPT-IN que no todo adapter soporta, así que este renderer
+//!   usa **uniform buffer** (binding 0, group 0) — universalmente soportado,
+//!   sin features. Decisión documentada: el contrato pedía "buffer uniform o
+//!   push constants según lo idiomático en 31"; lo idiomático y portable en 31
+//!   es el uniform buffer.
+//! * **`present` se mueve a `Queue`**: `Surface::present` ya no existe; es
+//!   [`wgpu::Queue::present`] (`src/api/queue.rs`).
+//! * **`request_device` devuelve `(Device, Queue)`** (`src/api/adapter.rs`).
+//! * **`RenderPassColorAttachment::ops`**: load/store/clear_value se fusionan
+//!   en `ops: Operations<Color>` (`src/api/render_pass.rs`;
+//!   `wgpu-types/src/render.rs` `Operations<V> { load: LoadOp<V>, store }`).
+//! * **`get_current_texture` devuelve un enum** `CurrentSurfaceTexture`
+//!   (Success/Suboptimal/Timeout/Occluded/Outdated/Lost/Validation), no un
+//!   `Result` (`src/api/surface_texture.rs`).
+//! * **`RenderPipelineDescriptor`/`VertexState`/`VertexBufferLayout`** viven
+//!   en el crate `wgpu` (no en `wgpu-types`), y `VertexState::buffers` es
+//!   `&[Option<VertexBufferLayout>]` (`src/api/render_pipeline.rs`).
+//! * **Stride de vértices múltiplo de 4**: `wgpu::VERTEX_ALIGNMENT = 4`
+//!   (`wgpu-types/src/lib.rs`); el layout de 34 bytes de `lmesh` no cumple →
+//!   [`crate::mesh_upload::VERTEX_STRIDE`] = 36 con padding.
+//!
+//! # Diferidos (documentados, no stubs)
+//!
+//! * **Atlas de texturas**: fuera de esta ola. Los `uv` viajan en el varying
+//!   `uv` del shader listos para el atlas futuro (el shader los recibe y los
+//!   pasa; el fragment los ignora por ahora).
+//! * **Matriz model por chunk**: los vértices se suben ya en coordenadas de
+//!   mundo (offset del chunk horneado en [`crate::mesh_upload::pack_vertices`]),
+//!   así no hace falta un uniform por chunk.
+//! * **Precisión f32**: las posiciones de mundo son f32; más allá de ~2²⁴
+//!   unidades de bloque se pierde precisión de nodo (limitación conocida de
+//!   este subset; un render origin-relative es trabajo futuro).
+//!
+//! # Hooks de mods (visión en NOTES.md)
+//!
+//! [`Renderer`], [`RenderSettings`] y [`crate::Camera`] son superficie pública
+//! con builders/accessors: el frontend y los futuros mods cinemáticos/visuales
+//! (capa 2 de la "Visión del ecosistema de mods" en `NOTES.md`: "cámaras
+//! cinemáticas", "shaders") controlan render sin tocar internals. Los shaders
+//! son WGSL inline de este módulo; la capa 3 (shaders de mods) los sustituirá
+//! por módulos parametrizables.
+
+use std::collections::BTreeMap;
+
+use lcore::V3S;
+use lmesh::BlockMesh;
+
+use crate::camera::{Camera, Mat4};
+use crate::culling::{chunk_aabb, Frustum};
+use crate::mesh_upload::{chunk_offset, pack_indices, pack_vertices, VERTEX_STRIDE};
+
+/// Errores de la ruta GPU (bootstrap y frame).
+///
+/// Los frames "perdidos" (Timeout/Occluded del swapchain) NO son errores:
+/// [`Renderer::render`] los salta y devuelve `Ok(())` (loguea con `tracing`).
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// No hay adapter GPU disponible para la surface pedida.
+    #[error("no GPU adapter available for this surface")]
+    NoAdapter(#[source] wgpu::RequestAdapterError),
+    /// El adapter no pudo crear el device (features/limits insuficientes,
+    /// recurso compartido, etc.).
+    #[error("GPU device request failed")]
+    NoDevice(#[source] wgpu::RequestDeviceError),
+    /// La creación de la surface falló (handle de ventana inválido, etc.).
+    #[error("surface creation failed")]
+    Surface(#[source] wgpu::CreateSurfaceError),
+    /// Dimensiones de swapchain cero (no se puede configurar ni dividir el
+    /// aspect).
+    #[error("surface size must be nonzero (got {width}x{height})")]
+    ZeroSurfaceSize {
+        /// Ancho pedido.
+        width: u32,
+        /// Alto pedido.
+        height: u32,
+    },
+    /// El adapter no ofrece ningún formato/present mode para la surface.
+    #[error("surface has no supported format or present mode for this adapter")]
+    NoSurfaceFormats,
+    /// La surface se perdió (device lost / surface lost): hay que recrear
+    /// instance→surface→renderer (ver docs de `wgpu::CurrentSurfaceTexture::Lost`).
+    #[error("surface lost; recreate the renderer")]
+    SurfaceLost,
+    /// La configuración de la surface quedó obsoleta (cambios en la
+    /// superficie subyacente): llamar a [`Renderer::resize`] y reintentar.
+    #[error("surface configuration outdated; call resize() and retry")]
+    SurfaceOutdated,
+    /// Error de validación dentro de `get_current_texture` (ver docs de
+    /// `wgpu::CurrentSurfaceTexture::Validation`).
+    #[error("surface texture acquisition hit a validation error")]
+    SurfaceValidation,
+}
+
+/// Parámetros de render públicos (superficie para frontend y mods).
+///
+/// Builder encadenable + accessors, al estilo de [`crate::Camera`]: los mods
+/// cinemáticos (NOTES.md, capa visual) y el frontend Android controlan el
+/// sol, el color base y la niebla sin tocar internals.
+///
+/// * `sun_ratio` (0..=1): intensidad del sol direccional. El llamador futuro
+///   pasa `DayNightCycle::sun_ratio()` de `llight`/fase 6 (este crate NO
+///   depende de `llight`: el valor entra por aquí).
+/// * `base_color`: color base sólido (rgb; alpha = alpha de salida). Sin
+///   atlas de texturas en esta ola (diferido, ver el módulo).
+/// * `fog_color`/`fog_start`/`fog_end`: niebla lineal por profundidad de
+///   vista. `fog_color` además es el color de limpieza del swapchain (el
+///   "cielo"): la niebla se funde con el cielo a distancia.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RenderSettings {
+    sun_ratio: f32,
+    base_color: [f32; 4],
+    fog_color: [f32; 4],
+    fog_start: f32,
+    fog_end: f32,
+}
+
+/// Separación mínima entre `fog_start` y `fog_end` (evita división por cero
+/// en el shader).
+const MIN_FOG_SPAN: f32 = 1e-3;
+
+/// Sanitiza un color: componentes no finitos → 0.0 (total, sin NaN en la GPU).
+fn sanitize_color(color: [f32; 4]) -> [f32; 4] {
+    [
+        if color[0].is_finite() { color[0] } else { 0.0 },
+        if color[1].is_finite() { color[1] } else { 0.0 },
+        if color[2].is_finite() { color[2] } else { 0.0 },
+        if color[3].is_finite() { color[3] } else { 1.0 },
+    ]
+}
+
+impl Default for RenderSettings {
+    fn default() -> Self {
+        Self {
+            sun_ratio: 1.0,
+            base_color: [0.6, 0.6, 0.6, 1.0],
+            fog_color: [0.47, 0.65, 0.85, 1.0],
+            fog_start: 96.0,
+            fog_end: 320.0,
+        }
+    }
+}
+
+impl RenderSettings {
+    /// Settings por defecto: sol a tope, gris neutral, niebla azul-cielo de
+    /// 96 a 320 unidades de bloque.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Builder: fija `sun_ratio` (clamp a `[0, 1]`; no finito → 1.0).
+    #[must_use]
+    pub fn with_sun_ratio(mut self, sun_ratio: f32) -> Self {
+        self.sun_ratio = if sun_ratio.is_finite() {
+            sun_ratio.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self
+    }
+
+    /// Builder: fija el color base (componentes no finitos → 0, alpha → 1).
+    #[must_use]
+    pub fn with_base_color(mut self, base_color: [f32; 4]) -> Self {
+        self.base_color = sanitize_color(base_color);
+        self
+    }
+
+    /// Builder: fija el color de la niebla (= cielo).
+    #[must_use]
+    pub fn with_fog_color(mut self, fog_color: [f32; 4]) -> Self {
+        self.fog_color = sanitize_color(fog_color);
+        self
+    }
+
+    /// Builder: fija la niebla lineal. `fog_start` se clampa a `>= 0`;
+    /// `fog_end` a `>= fog_start + MIN_FOG_SPAN` (no finitos → el mínimo).
+    #[must_use]
+    pub fn with_fog(mut self, fog_start: f32, fog_end: f32) -> Self {
+        let start = if fog_start.is_finite() {
+            fog_start.max(0.0)
+        } else {
+            0.0
+        };
+        let end = if fog_end.is_finite() {
+            fog_end.max(start + MIN_FOG_SPAN)
+        } else {
+            start + MIN_FOG_SPAN
+        };
+        self.fog_start = start;
+        self.fog_end = end;
+        self
+    }
+
+    /// Intensidad del sol (0..=1).
+    #[must_use]
+    pub fn sun_ratio(&self) -> f32 {
+        self.sun_ratio
+    }
+
+    /// Color base sólido (rgba).
+    #[must_use]
+    pub fn base_color(&self) -> [f32; 4] {
+        self.base_color
+    }
+
+    /// Color de la niebla (rgba; rgb = también el color de limpieza/cielo).
+    #[must_use]
+    pub fn fog_color(&self) -> [f32; 4] {
+        self.fog_color
+    }
+
+    /// Inicio de la niebla (profundidad de vista, unidades de bloque).
+    #[must_use]
+    pub fn fog_start(&self) -> f32 {
+        self.fog_start
+    }
+
+    /// Fin de la niebla (>= inicio + `MIN_FOG_SPAN`).
+    #[must_use]
+    pub fn fog_end(&self) -> f32 {
+        self.fog_end
+    }
+}
+
+/// Tamaño del uniform buffer en bytes (layout documentado en [`SHADER_WGSL`]).
+pub const UNIFORM_BYTES: usize = 128;
+/// Offset del `sun_ratio` (componente x de `params`) en el uniform buffer.
+pub const UNIFORM_SUN_RATIO_OFFSET: usize = 64;
+/// Offset del `base_color` en el uniform buffer.
+pub const UNIFORM_BASE_COLOR_OFFSET: usize = 80;
+/// Offset del `fog_color` en el uniform buffer.
+pub const UNIFORM_FOG_COLOR_OFFSET: usize = 96;
+/// Offset del `fog_range` (inicio, fin) en el uniform buffer.
+pub const UNIFORM_FOG_RANGE_OFFSET: usize = 112;
+
+/// Empaqueta el uniform buffer (128 bytes, little-endian) para
+/// [`Renderer::render`].
+///
+/// Layout (idéntico al struct `Uniforms` de [`SHADER_WGSL`], con alineación
+/// WGSL implícita respetada — todos los campos caen en su offset natural):
+///
+/// ```text
+/// offset  0..64  : view_proj (mat4x4<f32>, column-major = Mat4 de lrender)
+/// offset 64..68  : params.x = sun_ratio   (params.yzw reservados a 0)
+/// offset 80..96  : base_color (vec4<f32>)
+/// offset 96..112 : fog_color  (vec4<f32>)
+/// offset 112..120: fog_range  (vec2<f32>: inicio, fin)
+/// offset 120..128: padding a 0
+/// ```
+///
+/// Lógica pura (testeable headless): `Mat4` es column-major como exige WGSL,
+/// así que las columnas se volcaran tal cual.
+#[must_use]
+pub fn uniform_bytes(view_proj: &Mat4, settings: &RenderSettings) -> Vec<u8> {
+    let mut floats = [0.0f32; UNIFORM_BYTES / 4];
+    // view_proj: columna a columna (m[col][row] → floats[col * 4 + row]).
+    for col in 0..4 {
+        for row in 0..4 {
+            floats[col * 4 + row] = view_proj[col][row];
+        }
+    }
+    floats[16] = settings.sun_ratio();
+    let base = UNIFORM_BASE_COLOR_OFFSET / 4;
+    floats[base..base + 4].copy_from_slice(&settings.base_color());
+    let fog = UNIFORM_FOG_COLOR_OFFSET / 4;
+    floats[fog..fog + 4].copy_from_slice(&settings.fog_color());
+    let range = UNIFORM_FOG_RANGE_OFFSET / 4;
+    floats[range] = settings.fog_start();
+    floats[range + 1] = settings.fog_end();
+
+    let mut out = Vec::with_capacity(UNIFORM_BYTES);
+    for value in floats {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out
+}
+
+/// Shader WGSL inline (vertex + fragment en un módulo).
+///
+/// Iluminación direccional: `sun_ratio × max(N·L, 0) × AO × light` de vértice
+/// (AO y light normalizados por [`lmesh::MAX_AO`] = 3 y [`lmesh::LIGHT_MAX`]
+/// = 14), con suelo ambiental [`SHADER_WGSL`] (`AMBIENT`) para que la noche
+/// no sea negra a plomo. Color base sólido + niebla lineal por profundidad de
+/// vista (clip `w`). El atlas de texturas está diferido: el varying `uv`
+/// viaja listo para él.
+///
+/// La dirección del sol es una constante documentada del shader
+/// (`SUN_DIRECTION`); mods futuros (capa 3 de NOTES.md) podrán promoverla a
+/// uniform. Validado headless con naga en los tests (`wgsl_shaders_parse_and_validate`).
+pub const SHADER_WGSL: &str = r#"
+// lrender — shader de chunks (fase 6, ola 3). Ver docs de lrender::gpu.
+//
+// Uniform de 128 bytes; layout compatible con lrender::gpu::uniform_bytes:
+// mat4x4 @0, params @64, base_color @80, fog_color @96, fog_range @112,
+// padding @120 (alineación WGSL implícita: todo cae en su offset natural).
+
+struct Uniforms {
+    view_proj: mat4x4<f32>,
+    params: vec4<f32>,
+    base_color: vec4<f32>,
+    fog_color: vec4<f32>,
+    fog_range: vec2<f32>,
+    _pad: vec2<f32>,
+};
+
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+
+// Entradas: layout de vértice de lrender::mesh_upload (stride 36). ao y
+// light son u8 en el layout de lmesh (offsets 32 y 33); wgpu los declara
+// VertexFormat::Uint8, que la validación de wgpu-core mapea a u32 en el
+// shader (wgpu-core 31.0.1, src/validation.rs, NumericType::from_vertex_format:
+// Vf::Uint8 => Scalar::U32). WGSL NO tiene tipo u8 (naga 31.0.1,
+// src/front/wgsl/parse/conv.rs: solo bool/i32/u32/f32), de modo que la
+// entrada se declara u32 y recibe el valor exacto del byte.
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) ao: u32,
+    @location(4) light: u32,
+};
+
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) normal: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) shaded: f32,
+    @location(3) view_depth: f32,
+};
+
+// Replica lmesh::MAX_AO (3) y lmesh::LIGHT_MAX (14); el suelo ambiental
+// evita el negro a plomo de noche.
+const MAX_AO: f32 = 3.0;
+const LIGHT_MAX: f32 = 14.0;
+const AMBIENT: f32 = 0.05;
+const SUN_DIRECTION: vec3<f32> = vec3<f32>(0.4, 1.0, 0.3);
+
+@vertex
+fn vs_main(input: VertexInput) -> VertexOutput {
+    var out: VertexOutput;
+    let clip = uniforms.view_proj * vec4<f32>(input.position, 1.0);
+    out.clip_position = clip;
+    out.normal = input.normal;
+    out.uv = input.uv;
+    let ao = f32(input.ao) / MAX_AO;
+    let light = f32(input.light) / LIGHT_MAX;
+    let ndotl = max(dot(normalize(input.normal), normalize(SUN_DIRECTION)), 0.0);
+    let sun = uniforms.params.x * ndotl;
+    out.shaded = max(sun, AMBIENT) * ao * light;
+    // w del clip = profundidad de vista (w_clip = -z_view en la proyección
+    // derecha de lrender::camera); sirve de distancia para la niebla.
+    out.view_depth = clip.w;
+    return out;
+}
+
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    let lit = uniforms.base_color.rgb * input.shaded;
+    let span = max(uniforms.fog_range.y - uniforms.fog_range.x, 1e-4);
+    let fog_amount = clamp((uniforms.fog_range.y - input.view_depth) / span, 0.0, 1.0);
+    let color = mix(uniforms.fog_color.rgb, lit, fog_amount);
+    return vec4<f32>(color, uniforms.base_color.a);
+}
+"#;
+
+/// Tabla de atributos del vertex buffer (locations 0..4 del WGSL), con los
+/// offsets de [`crate::mesh_upload`].
+const VERTEX_ATTRIBUTES: &[wgpu::VertexAttribute] = &[
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: crate::mesh_upload::POSITION_OFFSET,
+        shader_location: 0,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: crate::mesh_upload::NORMAL_OFFSET,
+        shader_location: 1,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x2,
+        offset: crate::mesh_upload::UV_OFFSET,
+        shader_location: 2,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Uint8,
+        offset: crate::mesh_upload::AO_OFFSET,
+        shader_location: 3,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Uint8,
+        offset: crate::mesh_upload::LIGHT_OFFSET,
+        shader_location: 4,
+    },
+];
+
+/// Buffers GPU subidos de un chunk: vértices (stride
+/// [`crate::mesh_upload::VERTEX_STRIDE`]) + índices `u32`.
+pub struct ChunkGpu {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    index_count: u32,
+}
+
+impl ChunkGpu {
+    /// Número de índices del chunk (múltiplo de 6; > 0: los chunks vacíos no
+    /// se suben, ver [`ChunkMeshes::upload_chunk`]).
+    #[must_use]
+    pub fn index_count(&self) -> u32 {
+        self.index_count
+    }
+
+    /// Buffer de vértices (stride 36, layout de [`crate::mesh_upload`]).
+    #[must_use]
+    pub fn vertex_buffer(&self) -> &wgpu::Buffer {
+        &self.vertex_buffer
+    }
+
+    /// Buffer de índices (`u32` LE, [`wgpu::IndexFormat::Uint32`]).
+    #[must_use]
+    pub fn index_buffer(&self) -> &wgpu::Buffer {
+        &self.index_buffer
+    }
+}
+
+/// Registro `V3S` → buffers GPU subidos de cada chunk.
+///
+/// `BTreeMap` (iteración determinista por posición, el mismo espíritu de
+/// determinismo de `lmesh`/`lmap`). La subida hornea el offset del chunk en
+/// los vértices ([`crate::mesh_upload::pack_vertices`]), así no hay matrices
+/// model por draw.
+#[derive(Default)]
+pub struct ChunkMeshes {
+    chunks: BTreeMap<V3S, ChunkGpu>,
+}
+
+impl ChunkMeshes {
+    /// Registro vacío.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sube `mesh` como el chunk en `pos` (reemplaza cualquier subida
+    /// previa).
+    ///
+    /// Una malla vacía ([`lmesh::BlockMesh::is_empty`]) NO sube buffers
+    /// (wgpu paniquea con buffers de tamaño cero): elimina la subida previa
+    /// si la hay. El offset de mundo se hornea en los vértices con
+    /// [`chunk_offset`].
+    pub fn upload_chunk(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pos: V3S,
+        mesh: &BlockMesh,
+    ) {
+        if mesh.is_empty() {
+            self.chunks.remove(&pos);
+            return;
+        }
+        let offset = chunk_offset(pos);
+        let vertex_bytes = pack_vertices(mesh, offset);
+        let index_bytes = pack_indices(mesh);
+
+        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("chunk-vertices"),
+            size: vertex_bytes.len() as u64,
+            usage: wgpu::BufferUsages::VERTEX,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&vertex_buffer, 0, &vertex_bytes);
+
+        let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("chunk-indices"),
+            size: index_bytes.len() as u64,
+            usage: wgpu::BufferUsages::INDEX,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&index_buffer, 0, &index_bytes);
+
+        // usize → u32: un MapBlock de 16³ emite como máximo 6·4096 caras
+        // × 6 índices = 147456, lejos del máximo de u32.
+        let index_count = mesh.index_count() as u32;
+        self.chunks.insert(
+            pos,
+            ChunkGpu {
+                vertex_buffer,
+                index_buffer,
+                index_count,
+            },
+        );
+    }
+
+    /// Elimina el chunk en `pos`; devuelve si existía.
+    pub fn remove_chunk(&mut self, pos: V3S) -> bool {
+        self.chunks.remove(&pos).is_some()
+    }
+
+    /// Elimina todos los chunks.
+    pub fn clear(&mut self) {
+        self.chunks.clear();
+    }
+
+    /// Número de chunks subidos.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// ¿No hay chunks subidos?
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    /// ¿Hay chunk subido en `pos`?
+    #[must_use]
+    pub fn contains(&self, pos: V3S) -> bool {
+        self.chunks.contains_key(&pos)
+    }
+
+    /// El chunk de `pos`, si está subido.
+    #[must_use]
+    pub fn get(&self, pos: V3S) -> Option<&ChunkGpu> {
+        self.chunks.get(&pos)
+    }
+
+    /// Itera `(pos, chunk)` en orden determinista de `V3S`.
+    pub fn iter(&self) -> impl Iterator<Item = (V3S, &ChunkGpu)> + '_ {
+        self.chunks.iter().map(|(&pos, chunk)| (pos, chunk))
+    }
+}
+
+/// Renderizador completo: surface configurada, pipeline, uniform buffer y
+/// registro de chunks.
+///
+/// # Flujo del frontend (Android, fase 6)
+///
+/// ```no_run
+/// # use lrender::Renderer;
+/// # async fn demo(instance: &wgpu::Instance, surface: wgpu::Surface<'static>) -> Result<(), lrender::Error> {
+/// // 1. Bootstrap (adapter → device → surface config → pipelines → buffers).
+/// let mut renderer = Renderer::bootstrap(instance, surface, 1280, 720).await?;
+/// // 2. Por cada chunk recepcionado/mallado (lmesh::mesh_block):
+/// //    renderer.upload_chunk(pos, &mesh);
+/// // 3. Loop de frame: mover la cámara (pública, hooks de mods) y dibujar.
+/// let camera = lrender::Camera::new(lcore::V3F::ZERO, 90.0, 0.0);
+/// renderer.render(&camera)?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// El instance y la surface los crea el frontend (posee la ventana); el
+/// resto de la ruta GPU (adapter→device→pipelines→buffers) lo hace
+/// [`Renderer::bootstrap`].
+pub struct Renderer<'s> {
+    surface: wgpu::Surface<'s>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    pipeline: wgpu::RenderPipeline,
+    uniform_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    depth_texture: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    chunks: ChunkMeshes,
+    settings: RenderSettings,
+}
+
+impl<'s> Renderer<'s> {
+    /// Bootstrap completo de la ruta GPU: adapter → device → configuración
+    /// de la surface → shader/pipeline/uniforms → textura de profundidad.
+    ///
+    /// * `instance` y `surface` los aporta el frontend (posee la ventana);
+    ///   `width`/`height` son las dimensiones iniciales del swapchain
+    ///   (cero → [`Error::ZeroSurfaceSize`]).
+    /// * Pide el adapter con [`wgpu::PowerPreference::LowPower`] (idioma
+    ///   móvil/Android) compatible con la surface, y un device con los
+    ///   descriptors por defecto (sin features opt-in: los uniform buffers
+    ///   son universales, ver el módulo).
+    /// * La configuración de la surface sale de
+    ///   [`wgpu::Surface::get_default_config`] (primer formato y present mode
+    ///   soportados; `None` → [`Error::NoSurfaceFormats`]).
+    pub async fn bootstrap(
+        instance: &wgpu::Instance,
+        surface: wgpu::Surface<'s>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, Error> {
+        if width == 0 || height == 0 {
+            return Err(Error::ZeroSurfaceSize { width, height });
+        }
+
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            })
+            .await
+            .map_err(Error::NoAdapter)?;
+
+        // wgpu 31: request_device devuelve (Device, Queue).
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor::default())
+            .await
+            .map_err(Error::NoDevice)?;
+
+        let config = surface
+            .get_default_config(&adapter, width, height)
+            .ok_or(Error::NoSurfaceFormats)?;
+        surface.configure(&device, &config);
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("chunk-shader"),
+            source: wgpu::ShaderSource::Wgsl(SHADER_WGSL.into()),
+        });
+
+        // Uniform buffer en group 0 / binding 0 (decisión documentada: en
+        // wgpu 31 las push constants son "immediates", feature opt-in; el
+        // uniform buffer es universal — ver el módulo).
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("uniforms-layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("chunk-pipeline-layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("chunk-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: VERTEX_STRIDE,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: VERTEX_ATTRIBUTES,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                // Winding antihorario visto desde el exterior (garantía de
+                // lmesh, testeada allí): CCW = frente, se culle el dorso.
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth24Plus,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: u64::MAX,
+                alpha_to_coverage_enabled: false,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("uniforms"),
+            size: UNIFORM_BYTES as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("uniforms-bind-group"),
+            layout: &bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &uniform_buffer,
+                    offset: 0,
+                    size: None,
+                }),
+            }],
+        });
+
+        let (depth_texture, depth_view) = create_depth(&device, width, height);
+
+        tracing::info!(
+            width,
+            height,
+            format = ?config.format,
+            "lrender: renderer bootstrap complete"
+        );
+
+        Ok(Self {
+            surface,
+            device,
+            queue,
+            config,
+            pipeline,
+            uniform_buffer,
+            bind_group,
+            depth_texture,
+            depth_view,
+            chunks: ChunkMeshes::new(),
+            settings: RenderSettings::default(),
+        })
+    }
+
+    /// Reconfigura el swapchain y recreate la profundidad a `width`×`height`
+    /// (llamar al redimensionar la ventana; cero = no-op con logueo).
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            tracing::warn!("lrender: resize con dimensiones cero ignorado");
+            return;
+        }
+        if self.config.width == width && self.config.height == height {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(&self.device, &self.config);
+        let (depth_texture, depth_view) = create_depth(&self.device, width, height);
+        self.depth_texture = depth_texture;
+        self.depth_view = depth_view;
+    }
+
+    /// Dimensiones actuales del swapchain.
+    #[must_use]
+    pub fn size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
+    /// El device wgpu (para recursos del frontend/mods futuros).
+    #[must_use]
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    /// La queue wgpu.
+    #[must_use]
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    /// Los settings de render actuales.
+    #[must_use]
+    pub fn settings(&self) -> &RenderSettings {
+        &self.settings
+    }
+
+    /// La textura de profundidad del swapchain (adjunto del pass; se
+    /// recreate en [`Renderer::resize`]).
+    #[must_use]
+    pub fn depth_texture(&self) -> &wgpu::Texture {
+        &self.depth_texture
+    }
+
+    /// Sustituye los settings de render (sol, color base, niebla): la
+    /// superficie que controlan frontend y mods cinemáticos (NOTES.md).
+    pub fn set_settings(&mut self, settings: RenderSettings) {
+        self.settings = settings;
+    }
+
+    /// Sube `mesh` como el chunk en `pos` (delegado en
+    /// [`ChunkMeshes::upload_chunk`] con el device/queue propios).
+    pub fn upload_chunk(&mut self, pos: V3S, mesh: &BlockMesh) {
+        self.chunks
+            .upload_chunk(&self.device, &self.queue, pos, mesh);
+    }
+
+    /// Elimina el chunk en `pos`; devuelve si existía.
+    pub fn remove_chunk(&mut self, pos: V3S) -> bool {
+        self.chunks.remove_chunk(pos)
+    }
+
+    /// Elimina todos los chunks subidos.
+    pub fn clear_chunks(&mut self) {
+        self.chunks.clear();
+    }
+
+    /// Número de chunks subidos.
+    #[must_use]
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// El registro de chunks.
+    #[must_use]
+    pub fn chunks(&self) -> &ChunkMeshes {
+        &self.chunks
+    }
+
+    /// Un frame completo: uniforms (view-projection + settings) → acquire de
+    /// la surface → clear + draws de los chunks visibles (frustum culling con
+    /// [`Camera::frustum`]) → submit → present.
+    ///
+    /// Los frames que el swapchain marca `Timeout`/`Occluded` se salta y
+    /// devuelven `Ok(())` (logueo `debug`); `Outdated`/`Lost`/`Validation`
+    /// son [`Error`]. El color de limpieza es el `fog_color` de los settings
+    /// (niebla fusionada con el cielo).
+    pub fn render(&mut self, camera: &Camera) -> Result<(), Error> {
+        let aspect = self.config.width as f32 / self.config.height as f32;
+
+        // Uniforms del frame: view-projection + settings.
+        let view_proj = camera.view_projection(aspect);
+        self.queue.write_buffer(
+            &self.uniform_buffer,
+            0,
+            &uniform_bytes(&view_proj, &self.settings),
+        );
+
+        // wgpu 31: get_current_texture devuelve un enum (no Result).
+        let surface_texture = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(texture)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                tracing::debug!("lrender: frame saltado (timeout/ocluido)");
+                return Ok(());
+            }
+            wgpu::CurrentSurfaceTexture::Outdated => return Err(Error::SurfaceOutdated),
+            wgpu::CurrentSurfaceTexture::Lost => return Err(Error::SurfaceLost),
+            wgpu::CurrentSurfaceTexture::Validation => return Err(Error::SurfaceValidation),
+        };
+
+        let fog = self.settings.fog_color();
+        let clear = wgpu::Color {
+            r: f64::from(fog[0]),
+            g: f64::from(fog[1]),
+            b: f64::from(fog[2]),
+            a: 1.0,
+        };
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("frame"),
+            });
+        {
+            let view = surface_texture
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor {
+                    label: None,
+                    format: None,
+                    dimension: None,
+                    usage: None,
+                    aspect: wgpu::TextureAspect::All,
+                    base_mip_level: 0,
+                    mip_level_count: None,
+                    base_array_layer: 0,
+                    array_layer_count: None,
+                    swizzle: wgpu::TextureComponentSwizzle::default(),
+                });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("chunks"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, Some(&self.bind_group), &[]);
+
+            // Frustum culling: solo los chunks que intersecan el cono de
+            // visión (AABB del chunk = [16·pos, 16·pos+16]³).
+            let frustum: Frustum = camera.frustum(aspect);
+            for (pos, chunk) in self.chunks.iter() {
+                if chunk.index_count() == 0 || !frustum.intersects_aabb(&chunk_aabb(pos)) {
+                    continue;
+                }
+                pass.set_vertex_buffer(0, Some(chunk.vertex_buffer.slice(..)));
+                pass.set_index_buffer(chunk.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..chunk.index_count(), 0, 0..1);
+            }
+        }
+
+        self.queue.submit(std::iter::once(encoder.finish()));
+        // wgpu 31: present vive en la Queue (no en la Surface).
+        self.queue.present(surface_texture);
+        Ok(())
+    }
+}
+
+/// Crea la textura de profundidad (adjunto del pass) y su vista.
+///
+/// `Depth24Plus` con `RENDER_ATTACHMENT`; se recreate en [`Renderer::resize`]
+/// (cambiar el tamaño de un texture ya creado no es posible en wgpu).
+fn create_depth(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("depth"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth24Plus,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+        label: None,
+        format: None,
+        dimension: None,
+        usage: None,
+        aspect: wgpu::TextureAspect::All,
+        base_mip_level: 0,
+        mip_level_count: None,
+        base_array_layer: 0,
+        array_layer_count: None,
+        swizzle: wgpu::TextureComponentSwizzle::default(),
+    });
+    (texture, view)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::camera::Camera;
+
+    /// Lee un `f32` LE en `offset` de `bytes` (helper de tests).
+    fn f32_at(bytes: &[u8], offset: usize) -> f32 {
+        f32::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ])
+    }
+
+    #[test]
+    fn uniform_bytes_length_and_layout() {
+        let settings = RenderSettings::new();
+        let camera = Camera::new(lcore::V3F::ZERO, 0.0, 0.0);
+        let bytes = uniform_bytes(&camera.view_projection(1.0), &settings);
+        assert_eq!(bytes.len(), UNIFORM_BYTES);
+        assert_eq!(bytes.len(), 128);
+
+        // sun_ratio en params.x (offset 64); yzw reservados a 0.
+        assert_eq!(f32_at(&bytes, UNIFORM_SUN_RATIO_OFFSET), 1.0);
+        assert_eq!(f32_at(&bytes, 68), 0.0);
+        assert_eq!(f32_at(&bytes, 72), 0.0);
+        assert_eq!(f32_at(&bytes, 76), 0.0);
+
+        // base_color @80, fog_color @96, fog_range @112/116.
+        for (i, &component) in settings.base_color().iter().enumerate() {
+            assert_eq!(f32_at(&bytes, UNIFORM_BASE_COLOR_OFFSET + i * 4), component);
+        }
+        for (i, &component) in settings.fog_color().iter().enumerate() {
+            assert_eq!(f32_at(&bytes, UNIFORM_FOG_COLOR_OFFSET + i * 4), component);
+        }
+        assert_eq!(
+            f32_at(&bytes, UNIFORM_FOG_RANGE_OFFSET),
+            settings.fog_start()
+        );
+        assert_eq!(
+            f32_at(&bytes, UNIFORM_FOG_RANGE_OFFSET + 4),
+            settings.fog_end()
+        );
+
+        // Padding final a cero.
+        for offset in (120..128).step_by(4) {
+            assert_eq!(f32_at(&bytes, offset), 0.0, "padding @ {offset}");
+        }
+    }
+
+    #[test]
+    fn uniform_bytes_writes_view_proj_column_major() {
+        // Matriz conocida (columnas distinguishables) → volcado tal cual.
+        let view_proj: Mat4 = [
+            [1.0, 2.0, 3.0, 4.0],     // columna 0
+            [5.0, 6.0, 7.0, 8.0],     // columna 1
+            [9.0, 10.0, 11.0, 12.0],  // columna 2
+            [13.0, 14.0, 15.0, 16.0], // columna 3
+        ];
+        let bytes = uniform_bytes(&view_proj, &RenderSettings::new());
+        for (col, column) in view_proj.iter().enumerate() {
+            for (row, &value) in column.iter().enumerate() {
+                assert_eq!(
+                    f32_at(&bytes, (col * 4 + row) * 4),
+                    value,
+                    "columna {col} fila {row}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn render_settings_defaults_and_builders() {
+        let settings = RenderSettings::new();
+        assert_eq!(settings.sun_ratio(), 1.0);
+        assert_eq!(settings.base_color(), [0.6, 0.6, 0.6, 1.0]);
+        assert_eq!(settings.fog_color(), [0.47, 0.65, 0.85, 1.0]);
+        assert_eq!(settings.fog_start(), 96.0);
+        assert_eq!(settings.fog_end(), 320.0);
+
+        // Builders encadenables + clamps.
+        let settings = RenderSettings::new()
+            .with_sun_ratio(0.25)
+            .with_base_color([1.0, 0.5, 0.0, 1.0])
+            .with_fog_color([0.1, 0.2, 0.3, 1.0])
+            .with_fog(10.0, 20.0);
+        assert_eq!(settings.sun_ratio(), 0.25);
+        assert_eq!(settings.base_color(), [1.0, 0.5, 0.0, 1.0]);
+        assert_eq!(settings.fog_color(), [0.1, 0.2, 0.3, 1.0]);
+        assert_eq!((settings.fog_start(), settings.fog_end()), (10.0, 20.0));
+
+        // sun_ratio fuera de rango → clamp; no finito → default.
+        assert_eq!(RenderSettings::new().with_sun_ratio(-3.0).sun_ratio(), 0.0);
+        assert_eq!(RenderSettings::new().with_sun_ratio(7.0).sun_ratio(), 1.0);
+        assert_eq!(
+            RenderSettings::new().with_sun_ratio(f32::NAN).sun_ratio(),
+            1.0
+        );
+
+        // Niebla degenerada → span mínimo coherente.
+        let settings = RenderSettings::new().with_fog(-5.0, -100.0);
+        assert_eq!(settings.fog_start(), 0.0, "start negativo → 0");
+        assert!(
+            settings.fog_end() >= settings.fog_start(),
+            "end coherente con start"
+        );
+        let settings = RenderSettings::new().with_fog(f32::NAN, f32::NAN);
+        assert!(settings.fog_start().is_finite() && settings.fog_end().is_finite());
+        assert!(settings.fog_end() > settings.fog_start());
+
+        // Colores con componentes no finitos → sanitizados (sin NaN a la GPU).
+        let settings = RenderSettings::new().with_base_color([f32::NAN, 0.5, f32::INFINITY, 1.0]);
+        assert_eq!(settings.base_color(), [0.0, 0.5, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn uniform_bytes_reflect_settings_changes() {
+        let camera = Camera::new(lcore::V3F::ZERO, 0.0, 0.0);
+        let vp = camera.view_projection(1.0);
+        let settings = RenderSettings::new().with_sun_ratio(0.5).with_fog(1.0, 2.0);
+        let bytes = uniform_bytes(&vp, &settings);
+        assert_eq!(f32_at(&bytes, UNIFORM_SUN_RATIO_OFFSET), 0.5);
+        assert_eq!(f32_at(&bytes, UNIFORM_FOG_RANGE_OFFSET), 1.0);
+        assert_eq!(f32_at(&bytes, UNIFORM_FOG_RANGE_OFFSET + 4), 2.0);
+    }
+
+    #[test]
+    fn wgsl_shaders_parse_and_validate() {
+        // Validación headless con naga (reexportado por wgpu): el WGSL inline
+        // debe parsear Y validar sin GPU. Esto es lo que la CI ejecuta de los
+        // shaders; la ejecución real es la fase frontend en dispositivo.
+        let module = wgpu::naga::front::wgsl::parse_str(SHADER_WGSL)
+            .expect("el WGSL de lrender debe parsear");
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::default(),
+            wgpu::naga::valid::Capabilities::default(),
+        );
+        validator
+            .validate(&module)
+            .expect("el WGSL de lrender debe validar");
+    }
+}

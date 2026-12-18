@@ -1,0 +1,21 @@
+[package]
+name = "lrender"
+description = "Renderizador GPU del motor (wgpu 31): cámara, pipelines y dibujo de chunks consumiendo lmesh (fase 6, ola 3)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Abstracción GPU (Vulkan/Metal/D3D12/GL). Pesada: su primera compilación en
+# el celular del propietario tarda minutos UNA sola vez (se calienta en
+# segundo plano por el orquestador); después queda cacheada en segundos.
+wgpu = { workspace = true }
+# La malla de chunks que este crate dibuja (MeshVertex/BlockMesh/mesh_block).
+lmesh = { path = "../lmesh" }
+lcore = { path = "../lcore" }
+lmap = { path = "../lmap" }
+# Errores tipados de la ruta GPU (adapter/device no disponibles, etc.).
+thiserror = { workspace = true }
+# Logs estructurados (misma política que lserver/lclient).
+tracing = { workspace = true }

@@ -188,6 +188,40 @@
 //!   carga (error claro de `lmods`, logueado y saltado por `load_all`): el
 //!   servidor no se tumba.
 //!
+//! ## Sistemas de gameplay (inventarios + crafteo)
+//!
+//! Capa 1 del ecosistema de mods (visión en `NOTES.md`): Luanti/Minecraft
+//! separan motor (sistemas genéricos) de game (contenido). Este servidor
+//! aporta los SISTEMAS genéricos reutilizables; el contenido (recetas del
+//! juego, ítems) lo aportarán mods/capas de contenido después:
+//!
+//! * [`inventory`]: modelo de inventario por jugador (lógica pura,
+//!   testeable): [`ItemStack`], listas `main` (32 slots) / `craft` (grid
+//!   3×3) / `craftresult` (1), apilado con límite de stack default 99
+//!   (verificado en `src/itemdef.cpp` upstream) sobrescribible por ítem
+//!   ([`ItemStackLimits`]), operación atómica de quite y movimiento entre
+//!   listas. Los inventarios viven en `Inner` (lazy por nombre de jugador,
+//!   en memoria durante la vida del servidor; persistencia a disco
+//!   diferida).
+//! * [`crafting`]: registro de recetas ([`CraftRegistry`]) con forma
+//!   (shaped: traslación libre en el grid, SIN rotación/espejado —
+//!   semántica verificada en `src/craftdef.cpp` upstream) y sin forma
+//!   (shapeless: multiconjo, orden irrelevante); resolución con las
+//!   prioridades upstream (shaped > shapeless; a igualdad, el registro más
+//!   reciente gana). Registro inválido → error tipado ([`CraftError`]),
+//!   nunca pánico.
+//! * **Servicio + puente de mods**: [`Server::player_inventory`],
+//!   [`Server::add_items`], [`Server::add_items_at`],
+//!   [`Server::remove_items`], [`Server::craft`],
+//!   [`Server::register_shaped_recipe`],
+//!   [`Server::register_shapeless_recipe`], [`Server::item_stack_max`],
+//!   [`Server::set_item_stack_max`] y [`Server::player_names`]. SIN gate de
+//!   settings nuevo (APIs aditivas/servicio; el gate de acceso lo decidirá
+//!   el llamador futuro — documentado). Los mods Luau los consumen vía
+//!   `host.command("inventory_add"/"inventory_remove"/"craft", ...)` y
+//!   `host.query("get_inventory", ...)` con las capacidades nuevas
+//!   `inventory`/`craft` de `lmods` (snippet de uso en [`mods`]).
+//!
 //! ## Ejemplo
 //!
 //! ```no_run
@@ -204,8 +238,14 @@
 
 /// Configuración del servidor ([`ServerConfig`] y sus constantes).
 pub mod config;
+/// Sistema de crafteo (sistemas de gameplay): recetas shaped/shapeless,
+/// [`CraftRegistry`] y [`CraftStatus`].
+pub mod crafting;
 /// Delimitación de frames de `lnet` sobre el stream TCP ([`framing`]).
 pub mod framing;
+/// Modelo de inventario por jugador (sistemas de gameplay): [`ItemStack`],
+/// [`InventoryList`], [`PlayerInventory`] y [`ItemStackLimits`].
+pub mod inventory;
 /// Servidor dedicado ([`Server`], [`Server::run`] y el manejo de conexiones).
 pub mod server;
 
@@ -221,11 +261,19 @@ pub(crate) mod lighting;
 /// fase 3; fase 4: despacha eventos `Timer` al hilo de mods).
 pub(crate) mod timers;
 
+/// Servicio de gameplay sobre el estado compartido (ola de gameplay): une
+/// los inventarios por jugador, el registro de crafteo y los límites de
+/// stack detrás de las funciones que consumen [`Server`] y el puente de
+/// mods. Módulo interno: la API pública son los métodos de gameplay de
+/// [`Server`] + [`crate::inventory`] / [`crate::crafting`].
+pub(crate) mod gameplay;
+
 /// Integración de mods del servidor (fase 4): hilo dedicado que posee el
 /// `ModRegistry` de `lmods`, `ModHostAccess` del servidor (ejecución de
-/// comandos y consultas) y watcher de hot reload. Módulo interno: la API
-/// pública de mods del servidor es `ServerConfig::mods_dir` + el ciclo de
-/// vida de `Server::run`.
+/// comandos y consultas, incluido el puente de gameplay
+/// `inventory_add`/`inventory_remove`/`craft`/`get_inventory`) y watcher de
+/// hot reload. Módulo interno: la API pública de mods del servidor es
+/// `ServerConfig::mods_dir` + el ciclo de vida de `Server::run`.
 pub(crate) mod mods;
 
 /// Persistencia del mundo del servidor (fase 5, gate `world.save_enabled`):
@@ -237,6 +285,18 @@ pub(crate) mod persistence;
 pub use config::ServerConfig;
 /// Re-export del servidor dedicado (ver [`server`]).
 pub use server::Server;
+
+/// Re-exports de los sistemas de gameplay (ver [`inventory`] y [`crafting`]):
+/// los tipos principales para que quien solo dependa de `lserver` pueda
+/// nombrarlos sin sub-rutas.
+pub use crafting::{
+    CraftError, CraftMatch, CraftRegistry, CraftStatus, RecipeId, RecipeKind, ShapedRecipe,
+    ShapelessRecipe,
+};
+pub use inventory::{
+    InventoryError, InventoryList, InventoryListId, ItemStack, ItemStackLimits, PlayerInventory,
+    CRAFT_GRID_SLOTS, CRAFT_RESULT_SLOTS, DEFAULT_STACK_MAX, MAIN_SLOTS,
+};
 
 /// Re-export de la máscara de luz solar de [`llight`]: el accessor público
 /// [`Server::sunlight`] la devuelve por valor y conviene que quien solo
