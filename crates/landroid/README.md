@@ -180,10 +180,81 @@ negra**), la app se diagnostica a sí misma:
    intentos). Si gana el fallback, los reintentos siguientes usan GLES
    también. Si ambos fallan: degrada a pantalla negra con logs
    (`BootstrapAll`, cero pánico).
+5. **Backoff REAL de reintentos** (fix del spin de GPU, 2026-12-18):
+   cuando todos los backends fallan, la app ya NO reintenta a 60 Hz
+   (el throttle viejo contaba frames y el bucle de redraw sin surface no
+   lo pacea el vsync: el log del propietario mostraba reintentos cada
+   ~150 ms — CPU/batería). Ahora el backoff es por **tiempo**
+   (`boot::boot_retry_delay`: 2 s, 3 s, 4 s, 5 s) y tras
+   `boot::BOOT_RETRY_MAX_ATTEMPTS` = **5 fallos consecutivos** la app se
+   rinde con un log claro hasta el próximo `Resumed` (que resetea el
+   presupuesto).
 
 El orquestador lee el log desde Termux con
 `~/storage/downloads/luanti-log.txt` (y `luanti-log-prev.txt` para el
 arranque anterior).
+
+### Root cause de la pantalla negra encontrada (fix 2026-12-18)
+
+El log del propietario (LAVA LZX407, Android 12, GPU MediaTek mt6765)
+mostraba en **todos** los intentos (Vulkan+GLES y GLES-only):
+
+```text
+Bootstrap(NoDevice(RequestDeviceError { inner: Core(LimitsExceeded(FailedLimit {
+    name: "max_inter_stage_shader_variables", requested: 16, allowed: 15 })))}))
+```
+
+**De dónde sale el 16** (todo citado del fuente wgpu 31.0.1 del registry):
+
+* `lrender::Renderer::bootstrap` pedía el device con
+  `wgpu::DeviceDescriptor::default()`. Ese descriptor trae
+  `required_limits: Limits::default()` (derive en
+  `wgpu-types-31.0.1/src/device.rs:36-51`), y `Limits::default()` es la
+  tabla `Limits::defaults()` de wgpu
+  (`wgpu-types-31.0.1/src/limits.rs:372-376`), que pide
+  `max_inter_stage_shader_variables: 16`
+  (`wgpu-types-31.0.1/src/limits.rs:482`). **El 16 no lo ponía nuestro
+  código: es la tabla de defaults de wgpu.**
+* `request_device` valida las requested contra las del adapter **sin
+  clamp**: `wgpu-core-31.0.1/src/instance.rs:1395-1403` →
+  `validate_device_descriptor` → `check_limits(&desc.required_limits,
+  &caps.limits)` (`wgpu-core-31.0.1/src/instance.rs:1384-1386`;
+  `check_limits` en `wgpu-core-31.0.1/src/limits.rs:61-73` delega en
+  `Limits::check_limits_with_fail_fn`,
+  `wgpu-types-31.0.1/src/limits.rs:929-948`: un campo tipo máximo falla
+  si requested > allowed) y devuelve `LimitsExceeded` entero.
+* **Por qué 15**: el MTK mt6765 reporta 15 en ambos backends. Vulkan:
+  `min(max_vertex_output_components, max_fragment_input_components) / 4 - 1`
+  (`wgpu-hal-31.0.1/src/vulkan/adapter.rs:1940-1944`). GLES: **fallback
+  hardcodeado 15** cuando `GL_MAX_VARYING_COMPONENTS` devuelve 0 (la
+  constante está deprecada desde GL 3.2 core y los contextos core profile
+  no la exponen; `wgpu-hal-31.0.1/src/gles/adapter.rs:875-886`). O sea:
+  el pedido (16) no cabía en el allowed (15) y `request_device` moría
+  antes de crear device, shader o pipeline — en los dos backends.
+
+**El fix** (`lrender/src/gpu.rs`, función `device_limits_for`): el
+descriptor del bootstrap ya no usa las limits default a secas, sino
+`Limits::default().or_worse_values_from(&adapter.limits())` — el clamp
+genérico que el propio wgpu documenta para esto
+(`wgpu-types-31.0.1/src/limits.rs:985-1001`: "for clamping requests for
+values beyond the supported limits"): `min` por campo en las limits
+máximo y `max` en las alignment (que son mínimos). Resultado: en un
+adapter de 15 se pide 15 (el bootstrap pasa); en un adapter con limits
+mayores se conserva el pedido de la tabla (no se degrada nada). El test
+`device_limits_clamp_to_a_minimal_adapter` verifica el clamp contra la
+**misma** validación que ejecuta wgpu-core
+(`check_limits_with_fail_fn`), y
+`default_limits_reproduce_the_black_screen_failure` reproduce el fallo
+original (16 vs 15). No se bajó ninguna feature.
+
+**Segundo síntoma del mismo log** (fix en `landroid`): `tap: no target
+within reach` — el spawn fijo `y = 48` quedaba ~10 bloques sobre el
+terreno real (surface ≈ 38 con `solo::SOLO_SEED`) y el alcance del
+raycast es 6 (`ray::MAX_REACH`), así que ningún tap llegaba al suelo.
+El spawn ahora es `solo::spawn_position`: superficie real
+(`TerrainGenerator::surface_height` en `solo::SPAWN_XZ`) +
+`solo::SPAWN_ABOVE_SURFACE` = 3, clamped al mundo generado; se loguea en
+el archivo de diagnóstico (`spawn: (x, y, z) = surface+3`).
 
 ## Tests
 
@@ -191,11 +262,15 @@ arranque anterior).
 deltas, límites), `ray` (DDA: acierto/fallo/bordes/coordenadas negativas,
 contra un `Map` de prueba), `solo` (generación determinista por semilla,
 radio/bordes, mallado inicial completo, reloj día/noche inyectable con
-extremos y monotonía), `world` (diffs Map→chunks, mallado con vecinos
-cruzados, registro CPU, ediciones locales → dirty → re-malla), `sky` (curva
+extremos y monotonía, spawn surface+offset con clamps y tap-al-suelo por
+raycast real), `world` (diffs Map→chunks, mallado con vecinos cruzados,
+registro CPU, ediciones locales → dirty → re-malla), `sky` (curva
 día/noche), `net` (backoff, config, spawn+shutdown del hilo), `diag`
 (formateo de líneas, rotación del previo, retención del buffer ante fallos
 de IO con ruta inyectable —nunca `/sdcard`—, tope de memoria y flush
 periódico) y `boot` (política de fallback con bootstrap inyectable/falso:
-retry exactly-once, ambos errores reportados). Nada de tests GPU (la CI no
-tiene GPU).
+retry exactly-once, ambos errores reportados; backoff REAL de reintentos:
+schedule 2-5 s, rendición acotada). Nada de tests GPU (la CI no tiene
+GPU). En `lrender` (CI): el clamp de limits del bootstrap
+(`device_limits_for`) se testea contra la misma validación de wgpu-core
+(`check_limits_with_fail_fn`) sin GPU.

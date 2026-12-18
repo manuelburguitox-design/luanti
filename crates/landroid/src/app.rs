@@ -56,6 +56,18 @@
 //!   y se reintenta UNA vez con un instance nuevo de solo GLES (ver
 //!   `App::bootstrap_renderer` + [`crate::boot`]). Si ambos fallan:
 //!   [`Error::BootstrapAll`] (loguear-y-degradar, cero pánico).
+//! * **Backoff REAL de reintentos** (fix del spin de GPU, log del
+//!   propietario 2026-12-18): cuando todos los backends fallan, los
+//!   reintentos usan backoff por TIEMPO ([`boot::boot_retry_delay`]:
+//!   2 s, 3 s, 4 s, 5 s) y se rinden tras [`boot::BOOT_RETRY_MAX_ATTEMPTS`]
+//!   fallos consecutivos hasta el próximo `Resumed` (log claro). El
+//!   throttle viejo contaba frames y el bucle de redraw sin surface no lo
+//!   pacea el vsync: reintentaba cada ~150 ms (CPU/batería).
+//! * **Spawn sobre la superficie real** (fix del "no target within
+//!   reach"): la cámara arranca en [`solo::spawn_position`] (surface +
+//!   [`solo::SPAWN_ABOVE_SURFACE`], clamped al mundo), no en un `y` fijo
+//!   ~10 bloques sobre el terreno que dejaba todo tap fuera del alcance
+//!   del raycast.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -82,17 +94,29 @@ use crate::world::{ChunkUpdate, WorldState};
 /// Velocidad de vuelo del joystick (bloques/segundo a deflexión completa).
 pub const MOVE_SPEED: f32 = 8.0;
 
-/// Posición inicial de la cámara: sobre el terreno del spawn del mundo
-/// local (`lworldgen`: alturas 24..=56, mar 30) mirando levemente hacia
-/// abajo. v1 sin gravedad: el jugador vuela desde aquí (diferido
+/// Mirada inicial de la cámara (el spawn la coloca
+/// [`solo::spawn_position`]): levemente hacia abajo para que el tap alcance
+/// el suelo. v1 sin gravedad: el jugador vuela desde aquí (diferido
 /// documentado).
-const SPAWN_POSITION: V3F = V3F::new(8.0, 48.0, 8.0);
 const SPAWN_YAW_DEG: f32 = 0.0;
 const SPAWN_PITCH_DEG: f32 = -20.0;
 
-/// Frames entre reintentos de bootstrap fallido (throttle: un dispositivo sin
-/// GPU no debe reintentar a 60 Hz).
-const BOOT_RETRY_FRAMES: u32 = 60;
+/// Posición inicial de la cámara: el spawn del mundo solo
+/// ([`solo::spawn_position`]: superficie REAL del terreno en
+/// [`solo::SPAWN_XZ`] + [`solo::SPAWN_ABOVE_SURFACE`], clamped al mundo
+/// generado).
+///
+/// Bug que arregla (log del propietario, 2026-12-18): el `y` fijo 48 viejo
+/// dejaba la cámara ~10 bloques sobre el terreno real (surface ≈ 38 con la
+/// semilla documentada) y el alcance del raycast es
+/// [`crate::ray::MAX_REACH`] = 6 → todo tap caía en "no target within
+/// reach" y el propietario no podía cavar desde el arranque. Se recalcula
+/// (mismo valor determinista) al generar el mundo en
+/// [`App::generate_solo_world`], que además lo loguea como hito de
+/// diagnóstico.
+fn initial_spawn_position() -> V3F {
+    solo::spawn_position(&solo::generator())
+}
 
 /// Etiquetas de backends para los logs de diagnóstico.
 const BACKENDS_PRIMARY_LABEL: &str = "vulkan+gl";
@@ -114,7 +138,10 @@ pub enum Error {
     /// Ambos intentos de bootstrap fallaron (backends originales + fallback
     /// solo GLES). Los errores EXACTOS de cada intento se loguean al
     /// archivo de diagnóstico ([`crate::diag`]); la app degrada a pantalla
-    /// negra con logs (nunca paniquea).
+    /// negra con logs (nunca paniquea) y reintenta con backoff por tiempo
+    /// ([`boot::boot_retry_delay`], rendición tras
+    /// [`boot::BOOT_RETRY_MAX_ATTEMPTS`] fallos hasta el próximo
+    /// `Resumed`).
     #[error("renderer bootstrap failed on every backend")]
     BootstrapAll,
     /// El handle de ventana no era un `ANativeWindow` de Android.
@@ -183,8 +210,16 @@ pub struct App {
     clock: LocalClock,
     /// Reloj del último frame (dt del movimiento).
     last_frame: Instant,
-    /// Frames desde el último reintento de bootstrap (throttle).
-    frames_since_boot_retry: u32,
+    /// Fallos consecutivos de bootstrap desde el último `Resumed`
+    /// (presupuesto de reintentos: [`boot::BOOT_RETRY_MAX_ATTEMPTS`]; el
+    /// `Resumed` lo resetea — ver [`App::resumed`]).
+    boot_retry_attempts: u32,
+    /// Instant del próximo reintento de bootstrap pendiente (`None`: no
+    /// hay reintento programmeado — o se rindió hasta el próximo
+    /// `Resumed`). Backoff por TIEMPO ([`boot::boot_retry_delay`]): el
+    /// conteo por frames viejo reintentaba cada ~150 ms en el dispositivo
+    /// (el bucle de redraw sin surface no lo pacea el vsync).
+    next_boot_retry: Option<Instant>,
     /// Sesión de red activa (siempre `false` en modo solo; la pone el
     /// [`AppEvent::Connected`]/[`AppEvent::Disconnected`] del futuro modo
     /// red).
@@ -226,9 +261,10 @@ impl Default for App {
 
 impl App {
     /// App nueva: instance wgpu (Vulkan + GLES, el subset móvil), cámara en
-    /// el spawn, controles, mundo vacío (el mundo solo se genera en el
-    /// primer `Resumed`, ver [`App::resume`]) y reloj del día/noche local
-    /// arrancando en [`crate::solo::SOLO_START_TIME`].
+    /// el spawn del mundo solo ([`initial_spawn_position`]: surface real +
+    /// offset, no un `y` fijo), controles, mundo vacío (el mundo solo se
+    /// genera en el primer `Resumed`, ver [`App::resume`]) y reloj del
+    /// día/noche local arrancando en [`crate::solo::SOLO_START_TIME`].
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -236,14 +272,15 @@ impl App {
             backend_label: BACKENDS_PRIMARY_LABEL,
             window: None,
             renderer: None,
-            camera: Camera::new(SPAWN_POSITION, SPAWN_YAW_DEG, SPAWN_PITCH_DEG),
+            camera: Camera::new(initial_spawn_position(), SPAWN_YAW_DEG, SPAWN_PITCH_DEG),
             controls: TouchControls::default(),
             world: WorldState::new(),
             settings: RenderSettings::default(),
             daynight: None,
             clock: LocalClock::new(now_ms()),
             last_frame: Instant::now(),
-            frames_since_boot_retry: 0,
+            boot_retry_attempts: 0,
+            next_boot_retry: None,
             connected: false,
             first_frame_logged: false,
             adapter_info_logged: false,
@@ -274,6 +311,26 @@ impl App {
         );
         diag::log(format!(
             "solo world: done in {elapsed_ms}ms ({chunk_count} chunks, {mesh_count} meshes)"
+        ));
+        // Spawn sobre la superficie REAL del terreno generado (fix del "no
+        // target within reach"): la cámara se coloca en el spawn del mundo
+        // (surface + offset, clamped) y el hito queda en el archivo de
+        // diagnóstico (surface ≈ 38 con la semilla documentada; el y fijo
+        // 48 viejo dejaba el tap fuera del alcance del raycast).
+        let spawn = initial_spawn_position();
+        self.camera.set_position(spawn);
+        info!(
+            x = spawn.x,
+            y = spawn.y,
+            z = spawn.z,
+            "landroid: spawn placed on the generated surface"
+        );
+        diag::log(format!(
+            "spawn: ({:.1}, {:.1}, {:.1}) = surface+{} (mundo generado)",
+            spawn.x,
+            spawn.y,
+            spawn.z,
+            solo::SPAWN_ABOVE_SURFACE
         ));
         diag::flush();
     }
@@ -487,6 +544,37 @@ impl App {
         }
     }
 
+    /// Registra un fallo de bootstrap y programmea el próximo reintento con
+    /// backoff REAL por tiempo (o se rinde hasta el próximo `Resumed` tras
+    /// [`boot::BOOT_RETRY_MAX_ATTEMPTS`] fallos consecutivos: log claro de
+    /// cierre + cero spin).
+    ///
+    /// ¿Por qué backoff por tiempo? El throttle viejo contaba frames y en
+    /// el dispositivo real (log del propietario, 2026-12-18) el bucle de
+    /// redraw sin surface configurada NO lo pacea el vsync: los reintentos
+    /// salían cada ~150 ms — un spin de GPU fallando que quema
+    /// CPU/batería. Ver [`boot::boot_retry_delay`].
+    fn note_boot_failure(&mut self, now: Instant) {
+        self.boot_retry_attempts = self.boot_retry_attempts.saturating_add(1);
+        if boot::boot_retry_exhausted(self.boot_retry_attempts) {
+            self.next_boot_retry = None;
+            diag::log(format!(
+                "boot retry: giving up after {} failed attempts until the next Resumed (black screen persists; see the exact errors above)",
+                self.boot_retry_attempts
+            ));
+            diag::flush();
+            return;
+        }
+        let delay = boot::boot_retry_delay(self.boot_retry_attempts + 1);
+        self.next_boot_retry = Some(now + delay);
+        diag::log(format!(
+            "boot retry: attempt {}/{} failed; next attempt in {}s",
+            self.boot_retry_attempts,
+            boot::BOOT_RETRY_MAX_ATTEMPTS,
+            delay.as_secs()
+        ));
+    }
+
     /// Aplica `daynight` (si se recibió) a los settings de render: sol +
     /// cielo interpolado (ver [`crate::sky`]).
     fn apply_daynight_settings(&mut self) {
@@ -650,15 +738,38 @@ impl App {
         };
 
         let Some(renderer) = self.renderer.as_mut() else {
-            // Bootstrap fallido antes: reintento throttled (la ventana
-            // sigue viva para pedir frames).
-            self.frames_since_boot_retry += 1;
-            if self.frames_since_boot_retry >= BOOT_RETRY_FRAMES {
-                self.frames_since_boot_retry = 0;
-                diag::log("boot retry: reintentando bootstrap (throttle)");
-                if let Err(err) = self.resume(event_loop) {
-                    error!(%err, "landroid: boot retry failed");
-                    diag::log(format!("boot retry failed: {err:?} / {err}"));
+            // Bootstrap fallido (o renderer descartado por un error de
+            // render): reintento con backoff REAL por tiempo (la ventana
+            // sigue viva para pedir frames). Sin surface configurada el
+            // bucle de redraw NO lo pacea el vsync, así que el throttle
+            // debe ser por tiempo (ver boot::boot_retry_delay; el conteo
+            // por frames viejo reintentaba cada ~150 ms en el dispositivo).
+            // Tras boot::BOOT_RETRY_MAX_ATTEMPTS fallos consecutivos se
+            // rinde hasta el próximo Resumed (log claro).
+            let now = Instant::now();
+            if self.next_boot_retry.is_none()
+                && !boot::boot_retry_exhausted(self.boot_retry_attempts)
+            {
+                // Renderer descartado fuera de la ruta de fallo de
+                // bootstrap (p. ej. error de render o surface lost):
+                // programme el primer reintento ya.
+                self.note_boot_failure(now);
+            } else if let Some(due) = self.next_boot_retry {
+                if now >= due {
+                    self.next_boot_retry = None;
+                    diag::log(format!(
+                        "boot retry {}/{}: reintentando bootstrap",
+                        self.boot_retry_attempts + 1,
+                        boot::BOOT_RETRY_MAX_ATTEMPTS
+                    ));
+                    match self.resume(event_loop) {
+                        Ok(()) => self.boot_retry_attempts = 0,
+                        Err(err) => {
+                            error!(%err, "landroid: boot retry failed");
+                            diag::log(format!("boot retry failed: {err:?} / {err}"));
+                            self.note_boot_failure(Instant::now());
+                        }
+                    }
                 }
             }
             window.request_redraw();
@@ -712,9 +823,16 @@ impl ApplicationHandler<AppEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         info!("landroid: resumed");
         diag::log("event: resumed");
+        // Resumed nuevo: presupuesto fresco de reintentos (el backoff se
+        // rinde hasta aquí — ver boot::boot_retry_exhausted).
+        self.boot_retry_attempts = 0;
+        self.next_boot_retry = None;
         if let Err(err) = self.resume(event_loop) {
             error!(%err, "landroid: resume failed");
             diag::log(format!("resume failed: {err:?} / {err}"));
+            // Fallo #1: programme el primer reintento con backoff (o la
+            // rendición si ya estuviera agotado — no puede: attempts=0).
+            self.note_boot_failure(Instant::now());
             diag::flush();
         }
     }

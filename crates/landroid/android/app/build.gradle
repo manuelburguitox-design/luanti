@@ -35,6 +35,21 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     namespace = 'dev.luanti.landroid'
+
+    // Packaging legacy de nativos: el .so viaja COMPRIMIDO (Deflated) en el
+    // APK y se extrae alineado en la instalación. Fix del crash 2026-12-18
+    // (LAVA, Android 12): un build incremental dejó libmain.so Stored sin
+    // comprimir y MISALINEADO en el zip (local header % 4096 = 216); Android
+    // mmap-ea los .so Stored directamente y exige alineación de página →
+    // UnsatisfiedLinkError → crash antes de android_main (el log de
+    // diagnóstico ni se tocó). AGP 9.1 RECHAZA android:extractNativeLibs en
+    // el manifest (error literal de :app:packageDebug) — esta es la vía.
+    // El APK diag (Deflated) corría en el mismo dispositivo.
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
 }
 
 dependencies {

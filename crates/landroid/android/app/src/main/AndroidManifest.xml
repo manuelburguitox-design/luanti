@@ -20,6 +20,18 @@
         android:label="Luanti"
         android:supportsRtl="true"
         android:theme="@style/ActivityTheme">
+        <!-- Packaging legacy de nativos: el .so viaja COMPRIMIDO (Deflated)
+             y se extrae alineado en la instalación. Motivo (crash del APK
+             25.5 MB, 2026-12-18, LAVA Android 12): un build incremental
+             dejó libmain.so Stored (sin comprimir) MISALINEADO en el zip
+             (local header % 4096 = 216); Android mmap-ea los .so Stored y
+             exige alineación de página → UnsatisfiedLinkError → crash antes
+             de android_main (el log ni se tocó). Se activa con
+             `packagingOptions.jniLibs.useLegacyPackaging = true` en
+             app/build.gradle (AGP 9.1 RECHAZA el atributo
+             android:extractNativeLibs en el manifest — error literal de
+             packageDebug). El APK diag (Deflated) corría en el mismo
+             dispositivo: este modo es el probado. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"

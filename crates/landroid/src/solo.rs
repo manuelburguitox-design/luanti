@@ -36,8 +36,10 @@
 //! aquí). La generación y el mallado paralelos (rayon) no alteran el
 //! resultado: cada chunk es independiente de los demás.
 
-use lcore::{NodeId, MAP_BLOCK_SIZE, V3S};
-use lworldgen::{TerrainGenerator, WorldGenSettings, DEFAULT_SEA_LEVEL, TERRAIN_MAX_HEIGHT};
+use lcore::{NodeId, MAP_BLOCK_SIZE, V3F, V3S};
+use lworldgen::{
+    TerrainGenerator, WorldGenSettings, DEFAULT_SEA_LEVEL, TERRAIN_MAX_HEIGHT, TERRAIN_MIN_HEIGHT,
+};
 use rayon::prelude::*;
 
 use crate::world::{ChunkUpdate, WorldState};
@@ -104,6 +106,58 @@ pub fn settings() -> WorldGenSettings {
     }
 }
 
+/// Generador del mundo solo (misma semilla/ajustes que usa
+/// [`generate_into`]). [`TerrainGenerator::new`] es determinista y barato
+/// (tabla de permutación del ruido), así que instancias distintas dan el
+/// mismo [`TerrainGenerator::surface_height`] — el spawn y el terreno
+/// generado nunca se desincronizan.
+#[must_use]
+pub fn generator() -> TerrainGenerator {
+    TerrainGenerator::new(&settings())
+}
+
+/// Columna (x, z) del spawn del mundo solo, en bloques: dentro del área
+/// generada (radio [`SOLO_RADIUS`] chunks → bloques -32..=31).
+pub const SPAWN_XZ: (i32, i32) = (8, 8);
+
+/// Bloques por encima del nodo de superficie del spawn: la cámara queda
+/// ~3 nodos sobre el suelo (el nodo de superficie ocupa `[h, h+1)`, así
+/// que la cámara flota ~2.5 sobre su cara superior). Con el pitch de
+/// arranque de la app (-20°) el raycast de tap ([`crate::ray::MAX_REACH`]
+/// = 6) alcanza el suelo desde el spawn: el y fijo 48 viejo dejaba la
+/// cámara ~10 sobre el terreno real (surface ≈ 38 con [`SOLO_SEED`]) y
+/// todo tap caía en "no target within reach" (log del propietario,
+/// 2026-12-18).
+pub const SPAWN_ABOVE_SURFACE: i16 = 3;
+
+/// y del spawn a partir de una altura de superficie: `surface +
+/// [`SPAWN_ABOVE_SURFACE`], clamped al rango vertical del mundo generado
+/// (los chunks `0..=` [`SOLO_MAX_CHUNK_Y`] cubren wy `0..=63`: la cámara
+/// nunca sale de las columnas cargadas). Pura (testeable sin generador).
+#[must_use]
+pub fn spawn_y_from_surface(surface: i16) -> i16 {
+    let y = i32::from(surface) + i32::from(SPAWN_ABOVE_SURFACE);
+    let max_world_y = (SOLO_MAX_CHUNK_Y + 1) * MAP_BLOCK_SIZE as i32 - 1;
+    y.clamp(TERRAIN_MIN_HEIGHT as i32, max_world_y) as i16
+}
+
+/// Posición de spawn de la cámara del mundo solo: sobre la superficie REAL
+/// del terreno en [`SPAWN_XZ`] (`TerrainGenerator::surface_height` — el y
+/// del nodo de superficie) + [`SPAWN_ABOVE_SURFACE`], clamped al mundo
+/// generado ([`spawn_y_from_surface`]).
+///
+/// Bug que arregla (log del propietario, 2026-12-18): el spawn fijo
+/// `y = 48` quedaba ~10 bloques sobre el terreno (surface ≈ 38) y el
+/// alcance del raycast es [`crate::ray::MAX_REACH`] = 6 → el tap nunca
+/// llegaba al suelo ("no target within reach") y el propietario no podía
+/// cavar desde el arranque.
+#[must_use]
+pub fn spawn_position(gen: &TerrainGenerator) -> V3F {
+    let (x, z) = SPAWN_XZ;
+    let y = spawn_y_from_surface(gen.surface_height(x, z));
+    V3F::new(x as f32, f32::from(y), z as f32)
+}
+
 /// Posiciones de chunk del mundo local de radio `radius` (chunks), en orden
 /// determinista: X externo, Z medio, Y interno (`0..=[` [`SOLO_MAX_CHUNK_Y`]
 /// `]`). Incluye el chunk del origen.
@@ -146,7 +200,7 @@ pub fn generate_updates(gen: &TerrainGenerator, positions: &[V3S]) -> Vec<ChunkU
 /// es el costo de "mundo instantáneo" del arranque; se loguea con su
 /// duración).
 pub fn generate_into(world: &mut WorldState) {
-    let gen = TerrainGenerator::new(&settings());
+    let gen = generator();
     let positions = chunk_positions(SOLO_RADIUS);
     for update in &generate_updates(&gen, &positions) {
         world.apply_chunk(update);
@@ -424,5 +478,66 @@ mod tests {
         assert!(!defs.get(DIG_CONTENT).unwrap().solid);
         assert!(defs.get(PLACE_CONTENT).unwrap().solid);
         assert!(defs.get(PLACE_CONTENT).unwrap().diggable);
+    }
+
+    // --- Spawn sobre la superficie real (fix del "no target within
+    // --- reach" del propietario, 2026-12-18) ---
+
+    #[test]
+    fn spawn_y_is_surface_plus_offset_and_clamped_to_the_world() {
+        // Caso real del log del propietario: surface 38 → spawn 41.
+        assert_eq!(spawn_y_from_surface(38), 41);
+        // Terreno máximo (56): 59 sigue dentro del mundo generado (wy ≤ 63).
+        assert_eq!(spawn_y_from_surface(TERRAIN_MAX_HEIGHT), 59);
+        // Terreno mínimo (24): 27.
+        assert_eq!(spawn_y_from_surface(TERRAIN_MIN_HEIGHT), 27);
+        // Clamp superior: una altura absurda satura al techo del mundo.
+        assert_eq!(spawn_y_from_surface(i16::MAX), 63);
+        // Clamp inferior: una altura absurda satura al piso del modelo.
+        assert_eq!(spawn_y_from_surface(i16::MIN), TERRAIN_MIN_HEIGHT);
+    }
+
+    #[test]
+    fn spawn_position_sits_above_the_real_surface() {
+        let gen = generator();
+        let spawn = spawn_position(&gen);
+        let surface = i32::from(gen.surface_height(SPAWN_XZ.0, SPAWN_XZ.1));
+        // y = surface + offset (el generador real devuelve alturas en
+        // [24, 56], así que el clamp no interviene aquí). La comparación
+        // es como i32: `f32: From<i32>` no existe (solo enteros ≤ i16), y
+        // el spawn ya está clampado a un rango que cabe exacto en f32.
+        assert_eq!(spawn.y as i32, surface + i32::from(SPAWN_ABOVE_SURFACE));
+        // x/z son los de la columna documentada.
+        assert_eq!(spawn.x, SPAWN_XZ.0 as f32);
+        assert_eq!(spawn.z, SPAWN_XZ.1 as f32);
+        // Rango realista del modelo (ni el piso ni el techo del mundo).
+        assert!((27.0..=59.0).contains(&spawn.y), "spawn={spawn:?}");
+        // Determinismo: el spawn es función pura de la semilla documentada.
+        assert_eq!(spawn_position(&generator()), spawn_position(&generator()));
+    }
+
+    #[test]
+    fn tap_from_the_spawn_reaches_the_ground() {
+        // El bug del propietario: "tap: no target within reach" — el spawn
+        // viejo (y = 48 fijo) quedaba ~10 sobre el terreno (surface ≈ 38)
+        // y el alcance es 6. Con el spawn nuevo (surface+3) y la mirada de
+        // arranque de la app (yaw 0, pitch -20°), el raycast DEBE alcanzar
+        // el suelo dentro de MAX_REACH.
+        //
+        // Dirección = `lrender::Camera::forward` con yaw 0 / pitch -20°
+        // (lrender/src/camera.rs:259-265:
+        // [-sin(yaw)cos(pitch), sin(pitch), -cos(yaw)cos(pitch)]).
+        // `lrender` es dep solo-android de landroid, así que la fórmula se
+        // reproduce aquí (misma convención que usa la app en runtime).
+        let pitch = (-20.0f32).to_radians();
+        let dir = [0.0, pitch.sin(), -pitch.cos()];
+        let world = generate_solo_world();
+        let spawn = spawn_position(&generator());
+        let hit = world.raycast(spawn, dir, crate::ray::MAX_REACH);
+        assert!(
+            hit.is_some(),
+            "el tap desde el spawn {spawn:?} debe alcanzar el suelo (reach {})",
+            crate::ray::MAX_REACH
+        );
     }
 }

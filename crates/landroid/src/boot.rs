@@ -16,6 +16,19 @@
 //! (los "intentos de bootstrap" son callables inyectables), de modo que el
 //! flujo completo se testea en host sin GPU. [`FallbackError`] conserva
 //! AMBOS errores para loguearlos.
+//!
+//! # Backoff REAL de reintentos (fix del spin de GPU, 2026-12-18)
+//!
+//! Cuando TODOS los backends fallan, la app reintenta el bootstrap en
+//! segundo plano. El throttle viejo contaba FRAMES (60) y en el dispositivo
+//! real (log del propietario, LAVA LZX407) el bucle de redraw sin surface
+//! configurada NO lo pacea el vsync: los reintentos salían cada ~150 ms —
+//! un spin de GPU fallando que quema CPU/batería. El backoff nuevo
+//! ([`boot_retry_delay`] + [`boot_retry_exhausted`]) es por TIEMPO (2 s,
+//! 3 s, 4 s, 5 s) y se rinde tras [`BOOT_RETRY_MAX_ATTEMPTS`] fallos
+//! consecutivos hasta el próximo `Resumed` (log claro). Puro y testeable
+//! en host; el state machine que lo aplica vive en el módulo `app`
+//! (cfg android).
 
 /// Ambos intentos de bootstrap fallaron: conserva el error exacto de cada
 /// uno (para loguear variante + mensaje en el archivo de diagnóstico).
@@ -55,6 +68,40 @@ pub fn bootstrap_with_fallback<T, E>(
             })
         }
     }
+}
+
+/// Máximo de intentos consecutivos de bootstrap (el `Resumed` inicial +
+/// reintentos) antes de rendirse hasta el próximo `Resumed`: log claro de
+/// cierre + cero spin en segundo plano (CPU/batería). Con
+/// [`boot_retry_delay`], el ciclo completo dura ~14 s (2+3+4+5) y deja el
+/// diagnóstico exacto en el archivo.
+pub const BOOT_RETRY_MAX_ATTEMPTS: u32 = 5;
+
+/// Tope del backoff de reintentos, en segundos (schedule documentado:
+/// 2 s, 3 s, 4 s, 5 s — lineal hasta el tope).
+pub const BOOT_RETRY_DELAY_CAP_SECS: u32 = 5;
+
+/// Backoff REAL (por TIEMPO, no por frames) antes del intento de retry
+/// `attempt` (1-based; el intento 1 es el `Resumed` inicial, sin espera):
+/// 2 s, 3 s, 4 s, 5 s (tope; cualquier `attempt` mayor satura).
+///
+/// ¿Por qué por tiempo? El throttle viejo de la app contaba frames y en el
+/// dispositivo real (log del propietario, 2026-12-18) el bucle de redraw
+/// sin surface configurada NO lo pacea el vsync: los reintentos salían cada
+/// ~150 ms — spin de GPU fallando. Un `Instant` no depende del rate del
+/// loop (ver el módulo).
+#[must_use]
+pub fn boot_retry_delay(attempt: u32) -> std::time::Duration {
+    let secs = attempt.clamp(2, BOOT_RETRY_DELAY_CAP_SECS);
+    std::time::Duration::from_secs(u64::from(secs))
+}
+
+/// ¿Se agotaron los reintentos? Tras [`BOOT_RETRY_MAX_ATTEMPTS`] fallos
+/// consecutivos la app deja de reintentar hasta el próximo `Resumed` (que
+/// resetea el contador: cada resume tiene presupuesto fresco).
+#[must_use]
+pub fn boot_retry_exhausted(failed_attempts: u32) -> bool {
+    failed_attempts >= BOOT_RETRY_MAX_ATTEMPTS
 }
 
 #[cfg(test)]
@@ -155,5 +202,58 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("vulkan roto"), "{text}");
         assert!(text.contains("gles también roto"), "{text}");
+    }
+
+    // --- Backoff REAL de reintentos (fix del spin de GPU) ---
+
+    #[test]
+    fn retry_delay_schedule_is_two_to_five_seconds() {
+        // Schedule documentado: 2 s, 3 s, 4 s, 5 s (tope).
+        assert_eq!(boot_retry_delay(2).as_secs(), 2);
+        assert_eq!(boot_retry_delay(3).as_secs(), 3);
+        assert_eq!(boot_retry_delay(4).as_secs(), 4);
+        assert_eq!(boot_retry_delay(5).as_secs(), 5);
+        // Saturación: cualquier intento mayor se queda en el tope (el
+        // state machine no llega a pedirlos, pero la fn es total).
+        assert_eq!(boot_retry_delay(6).as_secs(), 5);
+        assert_eq!(boot_retry_delay(u32::MAX).as_secs(), 5);
+        // Attempts degenerados (0/1: el inicial no se programmea) → el
+        // mínimo del schedule (nunca 0 s: ni un spin instantáneo).
+        assert_eq!(boot_retry_delay(0).as_secs(), 2);
+        assert_eq!(boot_retry_delay(1).as_secs(), 2);
+    }
+
+    #[test]
+    fn retry_gives_up_after_the_max_attempts() {
+        // Presupuesto: 4 fallos consecutivos NO rinden; el 5.º sí.
+        assert!(!boot_retry_exhausted(0));
+        assert!(!boot_retry_exhausted(1));
+        assert!(!boot_retry_exhausted(4));
+        assert!(boot_retry_exhausted(5));
+        assert!(boot_retry_exhausted(BOOT_RETRY_MAX_ATTEMPTS));
+        assert!(boot_retry_exhausted(100));
+    }
+
+    #[test]
+    fn retry_cycle_is_bounded_and_logs_a_final_gap() {
+        // Simulación PURA del state machine de la app: cada fallo
+        // programmea el siguiente reintento (attempt+1) salvo que se haya
+        // agotado el presupuesto. Debe terminar (no spin eterno) con
+        // exactamente BOOT_RETRY_MAX_ATTEMPTS fallos y esperas acotadas.
+        let mut attempts = 0u32;
+        let mut gaps_secs = Vec::new();
+        while !boot_retry_exhausted(attempts) {
+            attempts += 1;
+            if !boot_retry_exhausted(attempts) {
+                gaps_secs.push(boot_retry_delay(attempts + 1).as_secs());
+            }
+        }
+        assert_eq!(attempts, BOOT_RETRY_MAX_ATTEMPTS);
+        // El intento inicial (Resumed) no espera; los 4 reintentos
+        // esperan 2+3+4+5 = 14 s en total (tope por intento: 5 s).
+        assert_eq!(gaps_secs, [2, 3, 4, 5]);
+        assert!(gaps_secs
+            .iter()
+            .all(|&s| s <= u64::from(BOOT_RETRY_DELAY_CAP_SECS)));
     }
 }

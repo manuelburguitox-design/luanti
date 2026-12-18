@@ -27,6 +27,18 @@
 //! * **`present` se mueve a `Queue`**: `Surface::present` ya no existe; es
 //!   [`wgpu::Queue::present`] (`src/api/queue.rs`).
 //! * **`request_device` devuelve `(Device, Queue)`** (`src/api/adapter.rs`).
+//! * **`request_device` valida las limits SIN clamp** (causa raíz de la
+//!   pantalla negra en drivers mínimos, fix 2026-12-18): el descriptor
+//!   default pide la tabla `Limits::defaults()` de wgpu (p. ej.
+//!   `max_inter_stage_shader_variables = 16`) y wgpu-core la rechaza entera
+//!   con `LimitsExceeded` si el adapter reporta un valor menor en CUALQUIER
+//!   campo. El driver MTK
+//!   mt6765 reporta 15 (Vulkan: `min(vertex_out, frag_in)/4 - 1`,
+//!   `wgpu-hal-31.0.1/src/vulkan/adapter.rs:1940-1944`; GLES: fallback
+//!   hardcodeado 15 cuando `GL_MAX_VARYING_COMPONENTS` viene 0 —
+//!   deprecado desde GL 3.2 core—, `wgpu-hal-31.0.1/src/gles/adapter.rs:875-886`).
+//!   El fix es [`device_limits_for`]: clamp genérico de las requested a las
+//!   del adapter (citas exactas archivo:línea en su doc).
 //! * **`RenderPassColorAttachment::ops`**: load/store/clear_value se fusionan
 //!   en `ops: Operations<Color>` (`src/api/render_pass.rs`;
 //!   `wgpu-types/src/render.rs` `Operations<V> { load: LoadOp<V>, store }`).
@@ -589,6 +601,54 @@ pub struct Renderer<'s> {
     settings: RenderSettings,
 }
 
+/// `required_limits` del `DeviceDescriptor` del bootstrap: las limits por
+/// defecto de wgpu 31 clamp-eadas campo a campo a las que reporta el
+/// adapter.
+///
+/// # Por qué existe (raíz del bug de la pantalla negra, LAVA LZX407)
+///
+/// `wgpu::DeviceDescriptor::default()` trae `required_limits:
+/// Limits::default()` (derive en `wgpu-types-31.0.1/src/device.rs:36-51`;
+/// `impl Default for Limits` → `Limits::defaults()` en
+/// `wgpu-types-31.0.1/src/limits.rs:372-376`), y esa tabla pide
+/// `max_inter_stage_shader_variables: 16`
+/// (`wgpu-types-31.0.1/src/limits.rs:482`). `request_device` valida las
+/// requested contra las del adapter SIN clamp
+/// (`wgpu-core-31.0.1/src/instance.rs:1395-1403` →
+/// `validate_device_descriptor` → `check_limits(&desc.required_limits,
+/// &caps.limits)` en `wgpu-core-31.0.1/src/instance.rs:1384-1386`;
+/// `check_limits` en `wgpu-core-31.0.1/src/limits.rs:61-73` delega en
+/// [`wgpu::Limits::check_limits_with_fail_fn`],
+/// `wgpu-types-31.0.1/src/limits.rs:929-948`: un campo `Ordering::Less`
+/// falla si requested > allowed). Un driver que reporte 15 en ese campo —
+/// el MTK mt6765: Vulkan `min(vertex_out, frag_in)/4 - 1` = 15
+/// (`wgpu-hal-31.0.1/src/vulkan/adapter.rs:1940-1944`) y GLES fallback
+/// hardcodeado 15 cuando `GL_MAX_VARYING_COMPONENTS` devuelve 0 (deprecado
+/// desde GL 3.2 core; `wgpu-hal-31.0.1/src/gles/adapter.rs:875-886`)—
+/// hacía fallar `request_device` con
+/// `LimitsExceeded { requested: 16, allowed: 15 }` en AMBOS backends →
+/// bootstrap imposible → pantalla negra.
+///
+/// # El clamp
+///
+/// [`wgpu::Limits::or_worse_values_from`]
+/// (`wgpu-types-31.0.1/src/limits.rs:985-1001`, documentado allí como
+/// "for clamping requests for values beyond the supported limits") toma el
+/// peor valor por campo: `min` en las limits-máximo (la casi totalidad) y
+/// `max` en las alignment (que son mínimos, `Ordering::Greater` en la macro
+/// `with_limits!`, `wgpu-types-31.0.1/src/limits.rs:20-105`). Con
+/// `requested = defaults()` el resultado satisface
+/// `check_limits(requested, adapter_limits)` para CUALQUIER adapter:
+/// nunca se pide más de lo soportado (ni menos alignment de la mínima), y
+/// en devices con limits mayores que la tabla NO se degrada nada (el clamp
+/// es `min(pedido, adapter)` campo a campo). `adapter_limits` debe ser
+/// [`wgpu::Adapter::limits`] (la misma `caps.limits` contra la que valida
+/// wgpu-core: `wgpu-core-31.0.1/src/instance.rs:1132-1134`).
+#[must_use]
+pub fn device_limits_for(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
+    wgpu::Limits::default().or_worse_values_from(adapter_limits)
+}
+
 impl<'s> Renderer<'s> {
     /// Bootstrap completo de la ruta GPU: adapter → device → configuración
     /// de la surface → shader/pipeline/uniforms → textura de profundidad.
@@ -599,7 +659,12 @@ impl<'s> Renderer<'s> {
     /// * Pide el adapter con [`wgpu::PowerPreference::LowPower`] (idioma
     ///   móvil/Android) compatible con la surface, y un device con los
     ///   descriptors por defecto (sin features opt-in: los uniform buffers
-    ///   son universales, ver el módulo).
+    ///   son universales, ver el módulo) pero con las `required_limits`
+    ///   clamp-eadas a las del adapter ([`device_limits_for`]: el
+    ///   descriptor default pide la tabla de wgpu y wgpu-core la valida SIN
+    ///   clamp — drivers mínimos como el MTK mt6765 reportan 15 donde la
+    ///   tabla pide 16 y el bootstrap moría con `LimitsExceeded` →
+    ///   pantalla negra).
     /// * La configuración de la surface sale de
     ///   [`wgpu::Surface::get_default_config`] (primer formato y present mode
     ///   soportados; `None` → [`Error::NoSurfaceFormats`]).
@@ -623,8 +688,26 @@ impl<'s> Renderer<'s> {
             .map_err(Error::NoAdapter)?;
 
         // wgpu 31: request_device devuelve (Device, Queue).
+        //
+        // FIX pantalla negra (log del propietario, 2026-12-18): el
+        // descriptor default pide las limits de la tabla de wgpu
+        // (`Limits::defaults()`: max_inter_stage_shader_variables = 16 —
+        // wgpu-types-31.0.1 src/limits.rs:482) y wgpu-core las valida SIN
+        // clamp contra las del adapter (wgpu-core-31.0.1
+        // src/instance.rs:1384-1386 → check_limits). El MTK mt6765 reporta
+        // 15 en AMBOS backends (Vulkan: wgpu-hal
+        // src/vulkan/adapter.rs:1940-1944; GLES: fallback hardcodeado 15,
+        // wgpu-hal src/gles/adapter.rs:875-886) → `LimitsExceeded
+        // { requested: 16, allowed: 15 }` → bootstrap imposible. El clamp
+        // `or_worse_values_from` (wgpu-types src/limits.rs:985-1001) pide
+        // min(default, adapter) por campo: pasa en devices de 15 SIN
+        // degradar los que reportan más. Ver [`device_limits_for`].
+        let descriptor = wgpu::DeviceDescriptor {
+            required_limits: device_limits_for(&adapter.limits()),
+            ..wgpu::DeviceDescriptor::default()
+        };
         let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor::default())
+            .request_device(&descriptor)
             .await
             .map_err(Error::NoDevice)?;
 
@@ -1124,5 +1207,130 @@ mod tests {
         validator
             .validate(&module)
             .expect("el WGSL de lrender debe validar");
+    }
+
+    // --- device_limits_for: el clamp que arregla la pantalla negra ---
+    //
+    // Tests PUROS (sin GPU): `wgpu::Limits` es un struct de campos pub con
+    // `Default`, y `check_limits_with_fail_fn` es la MISMA validación que
+    // ejecuta wgpu-core en request_device (wgpu-core-31.0.1
+    // src/limits.rs:61-73 la llama sobre caps.limits del adapter).
+
+    /// Adapter "MTK mt6765": reporta 15 donde la tabla default de wgpu
+    /// pide 16 (el valor exacto del log del propietario, 2026-12-18).
+    fn mtk_like_adapter_limits() -> wgpu::Limits {
+        wgpu::Limits {
+            max_inter_stage_shader_variables: 15,
+            ..wgpu::Limits::default()
+        }
+    }
+
+    #[test]
+    fn default_limits_reproduce_the_black_screen_failure() {
+        // Reproduce el bug: la tabla default de wgpu pide 16 y un adapter
+        // que reporta 15 la excede → wgpu-core devuelve LimitsExceeded
+        // (el fallo de request_device en TODOS los intentos del log).
+        let adapter = mtk_like_adapter_limits();
+        let mut failed: Option<(&'static str, u64, u64)> = None;
+        wgpu::Limits::default().check_limits_with_fail_fn(&adapter, true, |name, req, allowed| {
+            failed = Some((name, req, allowed));
+        });
+        let (name, requested, allowed) = failed.expect("la tabla default debe exceder al adapter");
+        assert_eq!(name, "max_inter_stage_shader_variables");
+        assert_eq!((requested, allowed), (16, 15));
+    }
+
+    #[test]
+    fn device_limits_clamp_to_a_minimal_adapter() {
+        // El fix: con el adapter de 15, el clamp pide 15 (no 16) y la
+        // validación EXACTA de wgpu-core (check_limits_with_fail_fn) pasa
+        // sin ningún campo fallido.
+        let adapter = mtk_like_adapter_limits();
+        let limits = device_limits_for(&adapter);
+        assert_eq!(limits.max_inter_stage_shader_variables, 15);
+        limits.check_limits_with_fail_fn(&adapter, false, |name, requested, allowed| {
+            panic!("el clamp debe pasar la validación: {name} pedido {requested} > {allowed}");
+        });
+    }
+
+    #[test]
+    fn device_limits_do_not_degrade_better_adapters() {
+        // Clamp = min(pedido, adapter): un adapter MEJOR que la tabla
+        // conserva el pedido de la tabla (no se "queman" limits mayores
+        // pisándolas por las del adapter, y no se pide de más).
+        let adapter = wgpu::Limits {
+            max_inter_stage_shader_variables: 32,
+            max_texture_dimension_2d: 16384,
+            ..wgpu::Limits::default()
+        };
+        let limits = device_limits_for(&adapter);
+        assert_eq!(
+            limits.max_inter_stage_shader_variables,
+            wgpu::Limits::default().max_inter_stage_shader_variables,
+            "el pedido (16) se conserva en adapters mejores"
+        );
+        assert_eq!(
+            limits.max_texture_dimension_2d,
+            wgpu::Limits::default().max_texture_dimension_2d
+        );
+        // Y pasa la validación contra ese adapter también.
+        limits.check_limits_with_fail_fn(&adapter, false, |name, requested, allowed| {
+            panic!("{name}: pedido {requested} > {allowed}");
+        });
+    }
+
+    #[test]
+    fn device_limits_respect_alignment_minimums() {
+        // Las alignment son MÍNIMOS (Ordering::Greater en with_limits!): el
+        // clamp toma max(pedido, adapter). Un adapter cuya alignment mínima
+        // supere la default (512 > 256) debe pedir la del adapter (pedir
+        // menos que la mínima también falla la validación).
+        let adapter = wgpu::Limits {
+            min_uniform_buffer_offset_alignment: 512,
+            ..wgpu::Limits::default()
+        };
+        let limits = device_limits_for(&adapter);
+        assert_eq!(limits.min_uniform_buffer_offset_alignment, 512);
+        limits.check_limits_with_fail_fn(&adapter, false, |name, requested, allowed| {
+            panic!("{name}: pedido {requested} < mínima {allowed}");
+        });
+
+        // Una alignment mínima del adapter MENOR que la default se conserva
+        // la default (pedir MÁS alignment de la mínima nunca falla).
+        let low = wgpu::Limits {
+            min_uniform_buffer_offset_alignment: 4,
+            min_storage_buffer_offset_alignment: 4,
+            ..wgpu::Limits::default()
+        };
+        let limits = device_limits_for(&low);
+        assert_eq!(
+            limits.min_uniform_buffer_offset_alignment,
+            wgpu::Limits::default().min_uniform_buffer_offset_alignment
+        );
+        limits.check_limits_with_fail_fn(&low, false, |name, requested, allowed| {
+            panic!("{name}: pedido {requested} < mínima {allowed}");
+        });
+    }
+
+    #[test]
+    fn device_limits_pass_validation_for_a_pathological_adapter() {
+        // Adapter límite (extremos realistas del bug): limits-máximo a 0
+        // y alignment en su mínimo plausible. El clamp debe pedir
+        // exactamente lo que el adapter permite —ni más— en CADA campo
+        // (la validación completa, no solo la limit que fallaba).
+        let minimal = wgpu::Limits {
+            max_inter_stage_shader_variables: 0,
+            max_uniform_buffer_binding_size: 0,
+            min_uniform_buffer_offset_alignment: 1,
+            min_storage_buffer_offset_alignment: 1,
+            ..wgpu::Limits::default()
+        };
+        let limits = device_limits_for(&minimal);
+        assert_eq!(limits.max_inter_stage_shader_variables, 0);
+        assert_eq!(limits.max_uniform_buffer_binding_size, 0);
+        assert_eq!(limits.min_uniform_buffer_offset_alignment, 256);
+        limits.check_limits_with_fail_fn(&minimal, false, |name, requested, allowed| {
+            panic!("{name}: pedido {requested} fuera de {allowed}");
+        });
     }
 }
