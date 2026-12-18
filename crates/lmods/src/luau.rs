@@ -75,7 +75,7 @@ use luau::{StdLib, Value};
 use crate::api::{ModCommand, ModEvent, ModQuery, ModQueryResult};
 use crate::error::{Error, Result};
 use crate::manifest::{Capability, ModManifest};
-use crate::runtime::{ModHostAccess, ModInstance, ModRuntime};
+use crate::runtime::{ModHostAccess, ModInstance, ModRuntime, ScriptSource};
 
 /// Librerías estándar activas en el sandbox de mods.
 ///
@@ -234,7 +234,7 @@ impl ModRuntime for LuauRuntime {
     fn create_instance(
         &self,
         manifest: &ModManifest,
-        scripts: &[(String, String)],
+        scripts: &[(String, ScriptSource)],
         host: Arc<dyn ModHostAccess>,
     ) -> Result<Box<dyn ModInstance>> {
         LuauInstance::new(&self.config, manifest, scripts, host)
@@ -324,9 +324,25 @@ impl LuauInstance {
     fn new(
         config: &LuauConfig,
         manifest: &ModManifest,
-        scripts: &[(String, String)],
+        scripts: &[(String, ScriptSource)],
         host: Arc<dyn ModHostAccess>,
     ) -> Result<Self> {
+        // El backend Luau solo carga scripts de texto: un módulo WASM aquí
+        // es error de configuración (el backend correcto es
+        // `WasmRuntime`). Se valida TODO antes de crear el VM (todo o nada).
+        let codes: Vec<(&str, &str)> = scripts
+            .iter()
+            .map(|(script_name, source)| match source {
+                ScriptSource::Luau(code) => Ok((script_name.as_str(), code.as_str())),
+                ScriptSource::Wasm(_) => Err(Error::Luau {
+                    mod_name: manifest.name.clone(),
+                    message: format!(
+                        "script '{script_name}' is a WASM module; LuauRuntime only loads text scripts (use WasmRuntime)"
+                    ),
+                }),
+            })
+            .collect::<Result<_>>()?;
+
         let mod_name = manifest.name.clone();
         let mut lua = Lua::new_with_libs(sandboxed_std_libs())
             .map_err(|error| map_luau_error(&mod_name, "vm creation", error))?;
@@ -455,13 +471,13 @@ impl LuauInstance {
 
         // Carga y ejecución de cada script en su entorno sandboxed aislado.
         let mut handlers = ScriptHandlers::default();
-        for (script_name, code) in scripts {
+        for (script_name, code) in codes {
             let context = format!("script load '{script_name}'");
             budget_used.store(0, Ordering::Relaxed);
             // El thread sandboxed se enlaza a una variable: el `Value`
             // devuelto por el chunk presta su vida al thread que lo corrió.
             let thread = lua
-                .load(code.as_str())
+                .load(code)
                 .set_name(format!("@{script_name}"))
                 .into_sandboxed()
                 .map_err(|error| map_luau_error(&mod_name, &context, error))?

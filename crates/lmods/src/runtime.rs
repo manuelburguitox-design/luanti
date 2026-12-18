@@ -1,23 +1,88 @@
 //! La puerta de los runtime de mods: traits intercambiables.
 //!
-//! [`ModRuntime`] es la puerta por la que se crea una instancia de mod; hoy
-//! la implementa [`LuauRuntime`](crate::luau::LuauRuntime) (Luau sandboxed)
-//! y en fase 5 podrá implementar un backend **WASM con wasmtime + fuel**
-//! (límites duros de ejecución) sin tocar el resto del crate: el registro,
-//! la cola de comandos y las capacidades viven detrás de estos traits.
+//! [`ModRuntime`] es la puerta por la que se crea una instancia de mod. Hoy
+//! la implementan dos backends, sin tocar el resto del crate (el registro,
+//! la cola de comandos y las capacidades viven detrás de estos traits):
+//!
+//! - [`LuauRuntime`](crate::luau::LuauRuntime): Luau sandboxed (fase 4).
+//! - [`WasmRuntime`](crate::wasm::WasmRuntime): WASM con wasmtime + *fuel*
+//!   como límite duro de ejecución (fase 6).
+//!
+//! # Fuente de scripts
+//!
+//! Los scripts de un mod son [`ScriptSource`]: texto (Luau) o binario
+//! (módulos `.wasm`). [`ModRegistry`](crate::registry::ModRegistry) los lee
+//! del disco y decide por la extensión del archivo (`.wasm` → binario; el
+//! resto → texto, debe ser UTF-8 válido). Cada runtime acepta solo su tipo
+//! de script y falla con un error claro si recibe el otro.
 //!
 //! # Hilos
 //!
-//! [`ModInstance`] NO es `Send`: `luau::Lua` usa `Rc` internamente, así que
-//! una instancia Luau está atada al hilo que la creó. `ModRegistry` se usa
-//! desde un único hilo (el tick del servidor); un backend WASM sí podría ser
-//! `Send` y relajar esta restricción en el futuro.
+//! [`ModInstance`] NO es `Send` en general: `luau::Lua` usa `Rc` internamente,
+//! así que una instancia Luau está atada al hilo que la creó. [`ModRegistry`]
+//! se usa desde un único hilo (el tick del servidor). Las instancias WASM
+//! ([`WasmInstance`](crate::wasm::WasmInstance)) son `Send` (el `Store` de
+//! wasmtime lo es con estado `Send`), pero el registro sigue atado a un hilo
+//! por la instancia Luau; relajar la restricción quedó para el futuro.
 
 use std::sync::Arc;
 
 use crate::api::{ModCommand, ModEvent, ModQuery, ModQueryResult};
 use crate::error::Result;
 use crate::manifest::{Capability, ModManifest};
+
+/// Fuente de código de un script de mod: texto (Luau) o binario (WASM).
+///
+/// El registro de mods lee los archivos del directorio del mod y decide la
+/// variante por la extensión: `*.wasm` → [`ScriptSource::Wasm`] (bytes del
+/// módulo); cualquier otra extensión → [`ScriptSource::Luau`] (el archivo
+/// debe ser UTF-8 válido, si no es error de carga). Así un mismo `mod.toml`
+/// puede listar scripts de texto, binarios o ambos.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScriptSource {
+    /// Script de texto: código fuente Luau (el [`LuauRuntime`](crate::luau::LuauRuntime)
+    /// lo compila y ejecuta).
+    Luau(String),
+    /// Módulo WebAssembly binario (el [`WasmRuntime`](crate::wasm::WasmRuntime)
+    /// lo valida e instancia con wasmtime).
+    Wasm(Vec<u8>),
+}
+
+impl ScriptSource {
+    /// Vista borrowida como texto Luau, si esta fuente es de texto.
+    pub fn as_luau(&self) -> Option<&str> {
+        match self {
+            Self::Luau(code) => Some(code),
+            Self::Wasm(_) => None,
+        }
+    }
+
+    /// Vista borrowida como bytes WASM, si esta fuente es binaria.
+    pub fn as_wasm(&self) -> Option<&[u8]> {
+        match self {
+            Self::Luau(_) => None,
+            Self::Wasm(bytes) => Some(bytes),
+        }
+    }
+}
+
+impl From<String> for ScriptSource {
+    fn from(code: String) -> Self {
+        Self::Luau(code)
+    }
+}
+
+impl From<&str> for ScriptSource {
+    fn from(code: &str) -> Self {
+        Self::Luau(code.to_string())
+    }
+}
+
+impl From<Vec<u8>> for ScriptSource {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Wasm(bytes)
+    }
+}
 
 /// Acceso del mod al host (el servidor), inyectado al crear la instancia.
 ///
@@ -95,10 +160,11 @@ pub trait ModInstance {
 ///
 /// Implementaciones:
 ///
-/// - [`LuauRuntime`](crate::luau::LuauRuntime): Luau sandboxed (fase 4).
-/// - Backend WASM (fase 5, planeado): wasmtime con *fuel* como límite duro
-///   de instrucciones; la misma puerta permitiría sustituir el backend sin
-///   tocar `ModRegistry` ni el servidor.
+/// - [`LuauRuntime`](crate::luau::LuauRuntime): Luau sandboxed (fase 4);
+///   acepta solo [`ScriptSource::Luau`].
+/// - [`WasmRuntime`](crate::wasm::WasmRuntime): wasmtime con *fuel* como
+///   límite duro de instrucciones (fase 6); acepta solo
+///   [`ScriptSource::Wasm`].
 ///
 /// Un runtime es una fábrica sin estado de mods: cada mod recibe su propia
 /// [`ModInstance`] aislada de las demás.
@@ -108,7 +174,7 @@ pub trait ModRuntime: Send + Sync {
 
     /// Crea una instancia de mod aislada.
     ///
-    /// `scripts` son pares `(nombre, código)` en orden de carga; `host` es
+    /// `scripts` son pares `(nombre, fuente)` en orden de carga; `host` es
     /// el acceso inyectado que los callbacks del VM usarán para consultas
     /// síncronas y encolado de comandos.
     ///
@@ -117,11 +183,13 @@ pub trait ModRuntime: Send + Sync {
     /// [`Error`](crate::error::Error) si un script no compila, excede el
     /// presupuesto durante la carga o el backend falla al instanciarse. Un
     /// mod que falla aquí NO se carga (todo o nada); el resto de mods no
-    /// se ve afectado.
+    /// se ve afectado. Un runtime que reciba un [`ScriptSource`] del tipo
+    /// equivocado (p. ej. WASM en [`LuauRuntime`](crate::luau::LuauRuntime))
+    /// también falla con error claro.
     fn create_instance(
         &self,
         manifest: &ModManifest,
-        scripts: &[(String, String)],
+        scripts: &[(String, ScriptSource)],
         host: Arc<dyn ModHostAccess>,
     ) -> Result<Box<dyn ModInstance>>;
 }

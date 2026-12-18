@@ -81,6 +81,16 @@ pub enum Error {
         value: u32,
     },
 
+    /// Los bytes de metadatos de nodo no corresponden a un registro
+    /// válido (ver el módulo [`crate::metadata`]).
+    ///
+    /// Causas: entrada de menos de 4 bytes (falta el contador de
+    /// campos), un contador o una longitud (`klen`/`vlen`) que exceda
+    /// los datos disponibles, UTF-8 inválido, claves duplicadas o bytes
+    /// sobrantes después del último par.
+    #[error("invalid node metadata: {0}")]
+    InvalidMetadata(String),
+
     /// Error de los fundamentos del motor propagado desde `lcore`.
     #[error(transparent)]
     Core(#[from] lcore::Error),
@@ -119,6 +129,14 @@ mod tests {
         let mapped: Error = core.into();
         assert!(matches!(mapped, Error::Core(_)));
         assert_eq!(mapped.to_string(), "out of range: x");
+    }
+
+    #[test]
+    fn invalid_metadata_message() {
+        assert_eq!(
+            Error::InvalidMetadata("bad length".to_string()).to_string(),
+            "invalid node metadata: bad length"
+        );
     }
 
     #[test]

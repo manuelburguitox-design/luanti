@@ -64,6 +64,31 @@ pub enum Error {
         message: String,
     },
 
+    /// Error del backend WASM (wasmtime) de [`WasmRuntime`](crate::wasm::WasmRuntime):
+    /// módulo inválido, fallo de instantación, error del ABI host o tipo de
+    /// script equivocado.
+    ///
+    /// Igual que [`Error::Luau`], transporta el *mensaje* del error original
+    /// (los errores de wasmtime son `Send + Sync`, pero el mensaje mantiene
+    /// este enum homogéneo y ligero).
+    #[error("WASM error in mod '{mod_name}': {message}")]
+    Wasm {
+        /// Nombre del mod cuyo módulo falló.
+        mod_name: String,
+        /// Mensaje del error original de wasmtime (o del problema de ABI).
+        message: String,
+    },
+
+    /// Un archivo de script del mod no es UTF-8 válido y no tiene extensión
+    /// `.wasm`: el registro no sabe si es texto o módulo binario.
+    #[error(
+        "script '{path}': not valid UTF-8 text (binary modules must use the '.wasm' extension)"
+    )]
+    NonUtf8Script {
+        /// Ruta del archivo que no pudo leerse como texto.
+        path: PathBuf,
+    },
+
     /// Ejecución interrumpida por agotar el presupuesto de instrucciones
     /// (o por una interrupción externa vía
     /// [`LuauInstance::request_interrupt`](crate::luau::LuauInstance::request_interrupt)).

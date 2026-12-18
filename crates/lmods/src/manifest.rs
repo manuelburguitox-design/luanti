@@ -13,6 +13,12 @@
 //! Las rutas de `scripts` son relativas al directorio del mod y se validan
 //! contra traversal (`..`, rutas absolutas) para que un manifiesto malicioso
 //! no pueda hacer que el servidor lea archivos ajenos.
+//!
+//! Los scripts pueden ser de texto (`.luau`, ejecutados por
+//! [`LuauRuntime`](crate::luau::LuauRuntime)) o binarios (`*.wasm`,
+//! módulos WebAssembly ejecutados por [`WasmRuntime`](crate::wasm::WasmRuntime));
+//! el registro clasifica cada archivo por su extensión
+//! ([`ScriptSource`](crate::runtime::ScriptSource)).
 
 use std::fmt;
 use std::str::FromStr;
@@ -165,6 +171,10 @@ pub struct ModManifest {
     #[serde(default)]
     pub capabilities: Vec<Capability>,
     /// Rutas de scripts, relativas al directorio del mod (orden de carga).
+    /// Archivos `*.wasm` son módulos binarios
+    /// ([`ScriptSource::Wasm`](crate::runtime::ScriptSource::Wasm)); el
+    /// resto debe ser texto UTF-8 válido
+    /// ([`ScriptSource::Luau`](crate::runtime::ScriptSource::Luau)).
     pub scripts: Vec<String>,
 }
 

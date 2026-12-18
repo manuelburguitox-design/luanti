@@ -1,16 +1,17 @@
-//! # llight — iluminación del motor (fases 3 y 5)
+//! # llight — iluminación del motor (fases 3, 5 y 6)
 //!
-//! Iluminación de la migración a Rust de Luanti. Conviven dos mecanismos:
-//! la máscara solar mínima (fase 3, almacenamiento lateral del servidor) y
-//! la iluminación completa en `param1` (fase 5).
+//! Iluminación de la migración a Rust de Luanti. Conviven tres mecanismos:
+//! la máscara solar mínima (fase 3, almacenamiento lateral del servidor),
+//! la iluminación completa en `param1` (fase 5) y el ciclo día/noche
+//! (fase 6).
 //!
 //! ## Iluminación completa (fase 5) — `param1`, propagación y emisores
 //!
 //! * [`propagate_light`]: calcula la luz diurna de todos los nodos de un
-//!   [`lmap::MapBlock`] y la escribe en `param1` (ambos nibbles = día; el
-//!   ciclo día/noche es fase 6). Luz solar por columnas + propagación
-//!   lateral con atenuación `-1` por paso + emisores de contenido
-//!   (`light_source`). Determinista y sin panicos.
+//!   [`lmap::MapBlock`] y la escribe en `param1` (ambos nibbles = día; la
+//!   mezcla día/noche la aporta [`visible_light`], fase 6). Luz solar por
+//!   columnas + propagación lateral con atenuación `-1` por paso +
+//!   emisores de contenido (`light_source`). Determinista y sin panicos.
 //! * [`LIGHT_MAX`], [`pack_param1`], [`unpack_param1_day`],
 //!   [`unpack_param1_night`]: empaquetado de la luz en `param1`, con el
 //!   layout verificado en `src/mapnode.h` y `src/light.h` upstream.
@@ -19,6 +20,26 @@
 //! ajuste `lighting.enabled` está activado (default `false`, opt-in —
 //! `NOTES.md`, fase 5). El gate lo aplica `lserver` en wave-2; este crate
 //! es únicamente el mecanismo y no lee ajustes.
+//!
+//! ## Ciclo día/noche (fase 6) — [`daynight`]
+//!
+//! * [`DayNightCycle`]: tiempo de mundo normalizado a 0.0..1.0 — el mismo
+//!   flotante que upstream (`m_time_of_day_f` en `src/environment.cpp`):
+//!   `0.0` = medianoche, `0.5` = mediodía (upstream usa "millihours"
+//!   0..24000; ver [`daynight`]).
+//! * [`DayNightCycle::daylight_factor`]: la curva `time_to_daynight_ratio`
+//!   de `src/daynightratio.h` (rama `smooth`, la que usan todos los
+//!   llamadores de upstream), `175..=1000` con truncamiento `u32` como
+//!   upstream. [`DayNightCycle::sun_ratio`]/[`DayNightCycle::moon_ratio`]
+//!   son los pesos sol/luna de `blend_light` a precisión f32.
+//! * [`blend_day_night`] y [`visible_light`]: el blend de `src/light.h`
+//!   (`blend_light`) y de `MapNode::getLightBlend` (`src/mapnode.h`)
+//!   aplicado a los nibbles día/noche de `param1`.
+//! * Duración de un día por defecto: 1200 s, verificada contra el
+//!   `time_speed = 72` de upstream ([`DEFAULT_DAY_LENGTH_SECONDS`]).
+//!
+//! El tick y el gate los aporta `lserver` (wave-2); este crate es el
+//! mecanismo puro y determinista.
 //!
 //! ## Luz solar mínima (fase 3) — máscara lateral
 //!
@@ -38,8 +59,9 @@
 //! * La propagación de [`propagate_light`] NO cruza bloques: los bordes se
 //!   oscurecen (la propagación entre bloques es fase 6; el paralelismo
 //!   entre bloques lo aporta `lserver`).
-//! * Sin ciclo día/noche: ambos nibbles de `param1` llevan la luz diurna
-//!   (fase 6). El sol directo se guarda como [`LIGHT_MAX`] (upstream usa
+//! * [`propagate_light`] escribe ambos nibbles con la luz diurna; la
+//!   mezcla día/noche la aplica [`visible_light`] (ciclo [`daynight`],
+//!   fase 6). El sol directo se guarda como [`LIGHT_MAX`] (upstream usa
 //!   `LIGHT_SUN` = 15 reservado al sol; documentado en [`lighting`]).
 //! * Opacidad == [`lmap::ContentDefinition::solid`] (upstream usa
 //!   `light_propagates`/`sunlight_propagates`/`has_light` por contenido y
@@ -78,10 +100,12 @@
 //! assert!(mask.is_set(15, 15, 15));
 //! ```
 
+pub mod daynight;
 pub mod lighting;
 pub mod mask;
 pub mod sunlight;
 
+pub use daynight::{blend_day_night, visible_light, DayNightCycle, DEFAULT_DAY_LENGTH_SECONDS};
 pub use lighting::{
     pack_param1, propagate_light, unpack_param1_day, unpack_param1_night, LIGHT_MAX,
 };

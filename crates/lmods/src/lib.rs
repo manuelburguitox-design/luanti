@@ -22,10 +22,12 @@
 //! - [`ModEvent`]: lifecycle Rust → script (`Init`, `Shutdown`, `Reload`,
 //!   `Timer { pos }`). El chunk de un script puede devolver una tabla con
 //!   handlers `on_init`/`on_shutdown`/`on_reload`/`on_timer` (ver
-//!   [`luau`]).
-//! - [`ModRuntime`]/[`ModInstance`]: la puerta intercambiable. Hoy
-//!   [`luau::LuauRuntime`] (Luau sandboxed de luau-rs 0.739); en fase 5, un
-//!   backend WASM con wasmtime + fuel, sin tocar el resto.
+//!   [`luau`]); un módulo WASM exporta esas funciones (ver [`wasm`]).
+//! - [`ModRuntime`]/[`ModInstance`]: la puerta intercambiable, con dos
+//!   backends: [`luau::LuauRuntime`] (Luau sandboxed de luau-rs 0.739) y
+//!   [`wasm::WasmRuntime`] (WebAssembly con wasmtime + *fuel*, fase 6). Los
+//!   scripts son [`runtime::ScriptSource`]: texto (Luau) o binario
+//!   (`.wasm`), clasificados por el registro según la extensión.
 //! - [`ModRegistry`]: carga desde directorio, lifecycle, drenado y
 //!   [`reload`](ModRegistry::reload) (destruye el VM y lo recrea: el estado
 //!   del mundo vive en Rust, el VM es desechable).
@@ -43,6 +45,13 @@
 //! interrupt hooks) aborta bucles infinitos sin matar el mod. El aislamiento
 //! es estructural: el VM no tiene syscalls — todo efecto pasa por
 //! `host.command`/`host.query`, que el servidor valida y ejecuta.
+//!
+//! El backend WASM ([`wasm::WasmRuntime`]) aplica el mismo contrato con las
+//! garantías del sandbox WebAssembly: sin syscalls, memoria acotada a la
+//! lineal del módulo, y *fuel* de wasmtime como límite duro de instrucciones
+//! por llamada (trap [`Error::BudgetExhausted`], el mod sobrevive). Su ABI
+//! (funciones host `host_command`/`host_query` y exports de lifecycle) está
+//! documentada en [`wasm::abi`].
 //!
 //! ## Ejemplo end-to-end
 //!
@@ -107,6 +116,7 @@ pub mod luau;
 pub mod manifest;
 pub mod registry;
 pub mod runtime;
+pub mod wasm;
 pub mod watcher;
 
 pub use api::{ModCommand, ModEvent, ModQuery, ModQueryResult};

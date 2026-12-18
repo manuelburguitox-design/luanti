@@ -14,8 +14,12 @@ notify = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
+# Backend WASM de mods (fase 6): fuel = límite duro de instrucciones.
+wasmtime = { workspace = true }
 
 [dev-dependencies]
 # lcore se necesita en los tests de integración para construir `V3S`
 # (coordenadas que expone la API pública de ModCommand/ModQuery).
 lcore = { path = "../lcore" }
+# WAT→wasm en los tests del backend WASM (fase 6).
+wat = { workspace = true }

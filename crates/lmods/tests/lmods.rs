@@ -942,7 +942,7 @@ impl ModRuntime for EchoRuntime {
     fn create_instance(
         &self,
         manifest: &ModManifest,
-        _scripts: &[(String, String)],
+        _scripts: &[(String, lmods::runtime::ScriptSource)],
         _host: Arc<dyn ModHostAccess>,
     ) -> lmods::Result<Box<dyn ModInstance>> {
         self.log

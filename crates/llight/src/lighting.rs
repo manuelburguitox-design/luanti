@@ -25,8 +25,9 @@
 //! ```
 //!
 //! [`pack_param1`] y [`unpack_param1_day`]/[`unpack_param1_night`] replican
-//! ese layout. El ciclo día/noche es fase 6; de momento la luz nocturna
-//! **copia** a la diurna (ambos nibbles iguales).
+//! ese layout. [`propagate_light`] escribe ambos nibbles con la luz diurna
+//! (la nocturna **copia** a la diurna); la mezcla día/noche del ciclo de
+//! fase 6 la aplica [`crate::daynight::visible_light`] al consultar el mapa.
 //!
 //! # `LIGHT_MAX` (verificado upstream)
 //!
@@ -84,7 +85,9 @@
 //!
 //! * **La propagación NO cruza bloques**: los bordes se oscurecen
 //!   (upstream propaga entre bloques vecinos; entre bloques = fase 6).
-//! * **Sin ciclo día/noche**: ambos nibbles llevan la luz diurna (fase 6).
+//! * **Mezcla día/noche**: [`propagate_light`] escribe ambos nibbles con la
+//!   luz diurna; la mezcla la aplica [`crate::daynight::visible_light`]
+//!   (ciclo día/noche de fase 6, [`crate::daynight`]).
 //! * Opacidad == `solid` del registro (upstream usa `light_propagates` /
 //!   `sunlight_propagates` y `has_light` por contenido; ver
 //!   `ContentLightingFlags` en `src/mapnode.h`).
@@ -146,8 +149,8 @@ pub const LIGHT_MAX: u8 = 14;
 /// produce valores mayores que [`LIGHT_MAX`], así que la truncación es
 /// inalcanzable en la práctica; queda documentada como comportamiento.
 ///
-/// El ciclo día/noche es fase 6: [`propagate_light`] llama a esta función
-/// con noche == día.
+/// [`propagate_light`] llama a esta función con noche == día; la mezcla
+/// día/noche la aplica [`crate::daynight::visible_light`] (fase 6).
 ///
 /// # Ejemplo
 ///
@@ -182,7 +185,7 @@ pub fn unpack_param1_night(p: u8) -> u8 {
 }
 
 /// Calcula la luz diurna de un [`MapBlock`] y la ESCRIBE en `param1`
-/// (ambos nibbles = día por ahora; el ciclo día/noche es fase 6).
+/// (ambos nibbles = día; la mezcla la aplica [`crate::daynight::visible_light`]).
 ///
 /// Algoritmo (documentado en el módulo): luz solar por columnas
 /// (reutilizando [`compute_sunlight`]) → emisores (`light_source`) → BFS

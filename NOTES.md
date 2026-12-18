@@ -797,6 +797,25 @@ Dependencias nuevas del workspace: `wasmtime` (51), `sha2` (0.11), `rand`
 (0.10), `wat` (1, tests). `wgpu` (31) se añade en la ola 3 (cuando `lrender`
 la use, para evitar warnings de dependencia sin uso).
 
+## Flujo de compilación (decisión del propietario, 2026-12-17)
+
+Modo elegido para los agentes de implementación (a partir de la ola 2 de la
+fase 6):
+
+- **Durante el desarrollo, el agente SOLO compila local y liviano**:
+  `cargo check -p <crate>` + `cargo clippy -p <crate>` (verificación de tipos,
+  borrow-checker y lints — segundos). **NO** corre `cargo test` ni builds
+  pesados en el celular (el propietario no quiere carga pesada ahí).
+- El agente se autocorrige con ese check liviano hasta que compile limpio y te
+  lo entrega.
+- **El orquestador lo envía a la nube (CI)**: GitHub Actions hace la
+  verificación pesada completa (build + test) como puerta final. El CI queda
+  activo.
+
+Así el celular solo hace trabajo ligero (check/clippy) y la compilación pesada
++ los tests corren en la nube. (La ola 1 cerró bajo el modo cloud-first
+anterior; este cambio aplica de la ola 2 en adelante.)
+
 ## Plan de migración (fases)
 
 - [x] Fase 0: backups, vaciado del repo viejo y fork.

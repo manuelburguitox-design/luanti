@@ -17,7 +17,7 @@ use std::sync::Arc;
 use crate::api::{ModCommand, ModEvent, ModQuery, ModQueryResult};
 use crate::error::{Error, Result};
 use crate::manifest::{validate_name, Capability, ModManifest, MANIFEST_FILE};
-use crate::runtime::{ModHostAccess, ModInstance, ModRuntime};
+use crate::runtime::{ModHostAccess, ModInstance, ModRuntime, ScriptSource};
 
 /// Un mod cargado: su manifiesto validado y su instancia viva.
 pub struct LoadedMod {
@@ -282,7 +282,12 @@ impl ModRegistry {
     }
 
     /// Lee y valida los archivos de un mod: `mod.toml` + scripts en orden.
-    fn read_mod_files(&self, name: &str) -> Result<(ModManifest, Vec<(String, String)>)> {
+    ///
+    /// Los scripts se leen como bytes y se clasifican por extensión:
+    /// `*.wasm` → [`ScriptSource::Wasm`] (módulo binario); cualquier otra
+    /// extensión → [`ScriptSource::Luau`] (el archivo debe ser UTF-8
+    /// válido, si no es [`Error::NonUtf8Script`]).
+    fn read_mod_files(&self, name: &str) -> Result<(ModManifest, Vec<(String, ScriptSource)>)> {
         validate_name(name).map_err(|_| Error::InvalidModName(name.to_string()))?;
 
         let mod_dir = self.dir.join(name);
@@ -296,11 +301,19 @@ impl ModRegistry {
         let mut scripts = Vec::with_capacity(manifest.scripts.len());
         for script in &manifest.scripts {
             let path = mod_dir.join(script);
-            let code = std::fs::read_to_string(&path).map_err(|source| Error::Io {
+            let bytes = std::fs::read(&path).map_err(|source| Error::Io {
                 path: path.clone(),
                 source,
             })?;
-            scripts.push((script.clone(), code));
+            let source = if script.ends_with(".wasm") {
+                ScriptSource::Wasm(bytes)
+            } else {
+                match String::from_utf8(bytes) {
+                    Ok(code) => ScriptSource::Luau(code),
+                    Err(_) => return Err(Error::NonUtf8Script { path }),
+                }
+            };
+            scripts.push((script.clone(), source));
         }
         Ok((manifest, scripts))
     }
@@ -334,7 +347,7 @@ mod tests {
         fn create_instance(
             &self,
             _manifest: &ModManifest,
-            _scripts: &[(String, String)],
+            _scripts: &[(String, crate::runtime::ScriptSource)],
             _host: Arc<dyn ModHostAccess>,
         ) -> Result<Box<dyn ModInstance>> {
             Ok(Box::new(NoopInstance))

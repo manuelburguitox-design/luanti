@@ -1,0 +1,13 @@
+[package]
+name = "lmesh"
+description = "Malla de chunks del motor Luanti en Rust: voxels a vértices/índices con culling de caras y oclusión ambiental por vértice, paralelizada con rayon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lcore = { path = "../lcore" }
+lmap = { path = "../lmap" }
+serde = { workspace = true }
+rayon = { workspace = true }

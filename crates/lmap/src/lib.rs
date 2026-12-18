@@ -15,6 +15,11 @@
 //! * [`NodeTimers`] (módulo [`timers`]): timers temporizados por posición
 //!   de nodo, subset del `NodeTimerList` upstream (`src/nodetimer.h`) con
 //!   reloj de mundo en segundos (`f32`).
+//! * [`NodeMetadata`] (módulo [`metadata`]): metadatos clave/valor string
+//!   por posición de nodo (el `NodeMetadata` de Luanti: dueños, infotexts,
+//!   inventarios serializados como strings), con
+//!   [`NodeMetadata::to_bytes`] / [`NodeMetadata::from_bytes`] para
+//!   persistencia; registro lateral de [`Map`].
 //!
 //! La fuente de verdad de la semántica es el motor C++ original
 //! (`luanti-org/luanti` upstream); los doc comments citan los archivos
@@ -22,10 +27,12 @@
 //! bitácora de la migración está en `NOTES.md` y el contrato de crates en
 //! `AGENTS.md`.
 //!
-//! Pendiente para fases posteriores (ver `NOTES.md`): metadatos de nodos,
-//! iluminación y persistencia del mapa. La serialización bulk de bloques
-//! (módulo [`serialization`]) y los node timers ([`NodeTimers`], fase 3) ya
-//! están implementados.
+//! La serialización bulk de bloques (módulo [`serialization`]), los node
+//! timers ([`NodeTimers`], fase 3) y los metadatos de nodos
+//! ([`NodeMetadata`], fase 6) ya están implementados; el resto del alcance
+//! de la fase 6 (renderizador, backend WASM, día/noche, auth) vive en
+//! otros crates (ver `NOTES.md`). Los metadatos aún no se integran con la
+//! persistencia ni con el cable de bloques: eso es la ola 2 de la fase 6.
 //!
 //! Ejemplo de uso básico:
 //!
@@ -55,6 +62,7 @@ pub mod block;
 pub mod content;
 pub mod error;
 pub mod map;
+pub mod metadata;
 pub mod serialization;
 pub mod timers;
 
@@ -62,4 +70,5 @@ pub use block::{MapBlock, MapNode};
 pub use content::{ContentDefinition, ContentDefinitions, DrawType};
 pub use error::{Error, Result};
 pub use map::Map;
+pub use metadata::NodeMetadata;
 pub use timers::NodeTimers;
