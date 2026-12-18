@@ -917,6 +917,28 @@ capa 2 después, capa 3 al final. La ola 3 (`lrender`) se diseña con hooks de
 mods desde el día 1 (cámara pública, parámetros de render structs) para no
 reescribir el renderer después.
 
+## 2026-12-18 — Integración ola 3 + gameplay (merge a master `6d0ecb2`) — FASE 6 COMPLETA
+
+CI r2 (`1efb495`, run 50274636174) **success**: **661 tests en 34 suites**
+(+86 vs ola 2: lrender 33 + doctests 2 + gameplay 51), en ~3 min (rust-cache
+de r1). Rondas: r1 (`6aefedb`) falló SOLO 1 test de lrender
+(`view_matrix_translates_camera_to_origin`: el bucle iteraba los 4
+componentes homogéneos exigiendo |w| < 1e-6; la implementación era correcta —
+bug del test, fix `eye[..3]`). El `--no-fail-fast` (ola 2) corrió las 34
+suites y aisló el fallo en una ronda. r2 verde a la primera. Merge con árbol
+idéntico verificado (`28b67f7...`).
+
+**Cierre de la fase 6**: las 3 olas + gameplay están en master. El motor tiene
+mundo (generación+metadatos+timers), luz (solar+propagación+día/noche), red
+(handshake+login+bloques+chat+inventario-propuesto), mods (Luau+WASM+
+capacidades+inventario/crafteo), auth, ajustes, persistencia, servidor,
+cliente headless, malla de chunks (AO) y **renderizador GPU (lrender/wgpu 31)**.
+37.6k+ líneas de Rust, 661 tests.
+
+**Siguiente hito (hoja de ruta Camino A)**: frontend Android (prioridad del
+propietario) → juego por defecto (Luau) → SRP-6a/TLS. La capa de gameplay
+(inventario/crafteo) se adelantó y ya está mergeada.
+
 ## 2026-12-18 — Infraestructura de compilación: GitHub Codespace (decisión del propietario)
 
 La RAM del celular del propietario (3.8 GB, swap pesado) no da para
@@ -985,17 +1007,16 @@ anterior; este cambio aplica de la ola 2 en adelante.)
 - [x] Fase 5: sistema de ajustes (`lsettings`, todo opt-in por defecto),
       iluminación completa gateada, chat por cable, persistencia del mapa
       (`lpersist`).
-- [ ] Fase 6: renderizador + backend WASM + día/noche + auth + metadatos.
-      Ola 1 ✅ mergeada (`lmesh`, `lauth`, metadatos `lmap`, día/noche
-      `llight`, WASM `lmods`; CI r10 verde, 532 tests). Ola 2 (integración
-      `lserver`+`lclient`: login, día/noche, metadatos, runtime WASM) en
-      rama `wip/fase6-ola2`. Ola 3: `lrender` (wgpu 31) — capa de
-      presentación sobre `lmesh`; verificación por compilación en CI (el
-      runtime requiere dispositivo real).
-- [ ] Fase 7 (redefinida con el Camino A — ver "Hoja de ruta confirmada"):
-      frontend Android (pantalla táctil + cámara + controles; el renderizador
-      corriendo en el teléfono del propietario) → APIs de gameplay del motor
-      (inventario, crafteo, estado del jugador, UI) → juego por defecto
-      estilo Minecraft (Luau, original) → SRP-6a + transporte seguro (TLS).
+- [x] Fase 6: renderizador + backend WASM + día/noche + auth + metadatos.
+      Ola 1 ✅ (`lmesh`, `lauth`, metadatos `lmap`, día/noche `llight`, WASM
+      `lmods`; 532 tests). Ola 2 ✅ (integración `lserver`+`lclient`: login,
+      día/noche, metadatos, runtime WASM; 575 tests). Ola 3 + gameplay ✅
+      (`lrender` wgpu 31 + inventario/crafteo + puentes de mods; 661 tests;
+      merge `6d0ecb2`).
+- [ ] Fase 7 (Camino A — ver "Hoja de ruta confirmada"): frontend Android
+      (pantalla táctil + cámara + controles; el renderizador corriendo en el
+      teléfono del propietario) → juego por defecto estilo Minecraft (Luau,
+      original; la capa de gameplay inventario/crafteo YA está mergeada) →
+      SRP-6a + transporte seguro (TLS).
 - [ ] Futuro opcional (fuera de la ruta crítica): compatibilidad de cable
       MTP/UDP con el cliente/servidor oficial de Luanti (interop C++).
