@@ -7,6 +7,15 @@
          servidores en la LAN. -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- "Acceso a todos los archivos": el logger de diagnóstico
+         (crate::diag) escribe /sdcard/Download/luanti-log.txt para que el
+         propietario pueda diagnosticar la app (p. ej. pantalla negra)
+         desde Termux SIN adb. Se concede UNA vez en
+         Ajustes → Apps → Luanti → Permisos → Archivos y medios →
+         "Permitir administración de todos los archivos". Sin el permiso,
+         el intento de escritura falla y se loguea (la app no crashea). -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+
     <application
         android:label="Luanti"
         android:supportsRtl="true"

@@ -72,6 +72,8 @@ Módulos (los puros se testean en host; la ruta GPU se prueba en dispositivo):
 | `solo` | Mundo local instantáneo (generación + mallado + reloj día/noche). Pura. |
 | `sky` | `sun_ratio` (curva upstream `daynightratio.h`, port de `llight`) + cielo interpolado. Pura. |
 | `world` | Réplica del `Map`, registro CPU de `BlockMesh`, diffs→mallado, ediciones locales. Pura. |
+| `diag` | Logger de diagnóstico a `/sdcard/Download/luanti-log.txt` (buffer + flush + rotación; rutas inyectables para tests). Pura. |
+| `boot` | Política de fallback de backends GPU del bootstrap (retry una vez con solo-GLES; callables inyectables, testeable sin GPU). Pura. |
 | `net` | Hilo tokio: conexión, recepción, `send_edit`, reconexión. **No se lanza en el arranque** (queda para el switch futuro con servidor). |
 | `app` | `ApplicationHandler`: ciclo de vida Resumed/Suspended, frame loop, edits locales. Android. |
 | `window_handle` | `OwnedWindowHandle` (FFI `ANativeWindow_acquire/release`). Android. |
@@ -148,6 +150,41 @@ teléfono.
 El mundo es efímero: cada arranque genera el mismo mundo (semilla
 constante) SIN los edits de la sesión anterior.
 
+## Diagnóstico en el dispositivo (logger a archivo + fallback GPU)
+
+Cuando la app no tiene WiFi/PC para `adb logcat` (p. ej. **pantalla
+negra**), la app se diagnostica a sí misma:
+
+1. **Permiso "todos los archivos" (una sola vez)**: Ajustes → Apps →
+   **Luanti** → Permisos → Archivos y medios → **"Permitir
+   administración de todos los archivos"**. Sin él, el intento de
+   escritura falla y el error queda logueado (la app NO crashea).
+2. **El log**: `/sdcard/Download/luanti-log.txt` — líneas
+   `[  1234ms] mensaje` (ms desde el arranque), con flush en cada
+   milestone/error y periódico (~2 s). Al reabrir la app, el log anterior
+   se conserva en `/sdcard/Download/luanti-log-prev.txt` (uno solo).
+   Desde Termux (con el montaje de almacenamiento de Termux):
+   `~/storage/downloads/luanti-log.txt`.
+3. **Qué se registra**: `android_main` start, creación de ventana, cada
+   intento de bootstrap GPU (backends + error exacto: variante +
+   mensaje), éxito con nombre/driver del adapter, generación del mundo
+   (duración + chunks/mallas), subida inicial de chunks, **primer frame
+   renderizado** (t ms), `SurfaceOutdated/Lost/Validation`, eventos
+   Suspended/Resumed/CloseRequested, taps (ediciones y denegaciones) y
+   errores del event loop. Cada línea se espeja también a logcat
+   (paranoid-android sigue como estaba; el archivo es adicional).
+4. **Fallback de backend GPU** (sospechoso #1 del negro: driver Vulkan
+   MTK mt6765): si el bootstrap con el instance original (Vulkan+GLES)
+   falla, se loguea el error y se reintenta **una vez** con un instance
+   nuevo de **solo GLES** (handle/surface recreados limpios entre
+   intentos). Si gana el fallback, los reintentos siguientes usan GLES
+   también. Si ambos fallan: degrada a pantalla negra con logs
+   (`BootstrapAll`, cero pánico).
+
+El orquestador lee el log desde Termux con
+`~/storage/downloads/luanti-log.txt` (y `luanti-log-prev.txt` para el
+arranque anterior).
+
 ## Tests
 
 `cargo test -p landroid` (CI): `controls` (estados del joystick/swipe/tap,
@@ -156,5 +193,9 @@ contra un `Map` de prueba), `solo` (generación determinista por semilla,
 radio/bordes, mallado inicial completo, reloj día/noche inyectable con
 extremos y monotonía), `world` (diffs Map→chunks, mallado con vecinos
 cruzados, registro CPU, ediciones locales → dirty → re-malla), `sky` (curva
-día/noche), `net` (backoff, config, spawn+shutdown del hilo). Nada de tests
-GPU (la CI no tiene GPU).
+día/noche), `net` (backoff, config, spawn+shutdown del hilo), `diag`
+(formateo de líneas, rotación del previo, retención del buffer ante fallos
+de IO con ruta inyectable —nunca `/sdcard`—, tope de memoria y flush
+periódico) y `boot` (política de fallback con bootstrap inyectable/falso:
+retry exactly-once, ambos errores reportados). Nada de tests GPU (la CI no
+tiene GPU).

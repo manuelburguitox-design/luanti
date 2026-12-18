@@ -44,6 +44,18 @@
 //! [`Error`] (thiserror) tipifica los fallos de la ruta de render; la policy
 //! de la app es **loguear y degradar, nunca paniquear** (`AGENTS.md` §3): un
 //! fallo de surface deja la app en negro con logs en logcat, no un crash.
+//!
+//! # Diagnóstico en el dispositivo + fallback de backend GPU
+//!
+//! * Cada milestone/error se registra además en el archivo de diagnóstico
+//!   ([`crate::diag`]: `/sdcard/Download/luanti-log.txt`), legible desde
+//!   Termux sin adb: el propietario puede diagnosticar la pantalla negra él
+//!   solo. El flush periódico (~2 s) lo dispara [`App::update`].
+//! * Si el bootstrap con el instance original (Vulkan + GLES) falla —
+//!   sospechoso #1: driver Vulkan de MTK mt6765— se loguea el error exacto
+//!   y se reintenta UNA vez con un instance nuevo de solo GLES (ver
+//!   `App::bootstrap_renderer` + [`crate::boot`]). Si ambos fallan:
+//!   [`Error::BootstrapAll`] (loguear-y-degradar, cero pánico).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -58,7 +70,9 @@ use winit::event::{TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::{Window, WindowAttributes, WindowId};
 
+use crate::boot;
 use crate::controls::{TapAction, TouchControls};
+use crate::diag;
 use crate::net::{self, AppEvent, EventSink, NetCommand};
 use crate::ray::MAX_REACH;
 use crate::solo::{self, LocalClock};
@@ -80,6 +94,10 @@ const SPAWN_PITCH_DEG: f32 = -20.0;
 /// GPU no debe reintentar a 60 Hz).
 const BOOT_RETRY_FRAMES: u32 = 60;
 
+/// Etiquetas de backends para los logs de diagnóstico.
+const BACKENDS_PRIMARY_LABEL: &str = "vulkan+gl";
+const BACKENDS_FALLBACK_LABEL: &str = "gl";
+
 /// Errores tipados de la ruta de la app (ver el módulo: se loguean, no
 /// paniquean).
 #[derive(Debug, thiserror::Error)]
@@ -93,6 +111,12 @@ pub enum Error {
     /// El bootstrap de [`Renderer`] falló (adapter/device/formatos).
     #[error("renderer bootstrap failed")]
     Bootstrap(#[source] lrender::Error),
+    /// Ambos intentos de bootstrap fallaron (backends originales + fallback
+    /// solo GLES). Los errores EXACTOS de cada intento se loguean al
+    /// archivo de diagnóstico ([`crate::diag`]); la app degrada a pantalla
+    /// negra con logs (nunca paniquea).
+    #[error("renderer bootstrap failed on every backend")]
+    BootstrapAll,
     /// El handle de ventana no era un `ANativeWindow` de Android.
     #[error("window handle unavailable")]
     WindowHandle(#[source] raw_window_handle::HandleError),
@@ -140,6 +164,9 @@ pub fn spawn_net(
 /// App completa del event loop (ver el módulo).
 pub struct App {
     instance: wgpu::Instance,
+    /// Backends del `instance` actual (etiqueta para los logs de
+    /// diagnóstico: `vulkan+gl` al arrancar, `gl` tras el fallback).
+    backend_label: &'static str,
     /// Ventana actual (sobrevive a fallos de bootstrap para poder pedir
     /// reintentos throttled; se descarta al suspender).
     window: Option<Arc<Window>>,
@@ -162,6 +189,32 @@ pub struct App {
     /// [`AppEvent::Connected`]/[`AppEvent::Disconnected`] del futuro modo
     /// red).
     connected: bool,
+    /// Si el PRIMER frame renderizado ya se logueó (hito de diagnóstico:
+    /// prueba de que la ruta GPU completa funciona, aunque la pantalla se
+    /// vea negra por otro motivo).
+    first_frame_logged: bool,
+    /// Si la info del adapter ya se logueó (best-effort, una vez).
+    adapter_info_logged: bool,
+}
+
+/// Instance con los backends PRIMARIOS (Vulkan + GLES: GPU real en Android
+/// 8+; GLES el fallback). Decisión documentada del spike: sin `from_env`
+/// (determinismo).
+fn primary_instance() -> wgpu::Instance {
+    wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    })
+}
+
+/// Instance con SOLO GLES: el fallback cuando el driver Vulkan del
+/// dispositivo falla (sospechoso #1 de la pantalla negra: el Vulkan de MTK
+/// mt6765).
+fn gl_fallback_instance() -> wgpu::Instance {
+    wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::GL,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    })
 }
 
 impl Default for App {
@@ -178,16 +231,9 @@ impl App {
     /// arrancando en [`crate::solo::SOLO_START_TIME`].
     #[must_use]
     pub fn new() -> Self {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            // Vulkan primero (GPU real en Android 8+); GLES el fallback.
-            // Decisión documentada del spike: sin `from_env` (determinismo).
-            // wgpu 31: InstanceDescriptor no implementa Default; el
-            // constructor sin display handle es el baseline.
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
         Self {
-            instance,
+            instance: primary_instance(),
+            backend_label: BACKENDS_PRIMARY_LABEL,
             window: None,
             renderer: None,
             camera: Camera::new(SPAWN_POSITION, SPAWN_YAW_DEG, SPAWN_PITCH_DEG),
@@ -199,6 +245,8 @@ impl App {
             last_frame: Instant::now(),
             frames_since_boot_retry: 0,
             connected: false,
+            first_frame_logged: false,
+            adapter_info_logged: false,
         }
     }
 
@@ -212,16 +260,22 @@ impl App {
 
     /// Genera el mundo solo (terreno local + mallado inicial en el registro
     /// CPU; la subida GPU ocurre más abajo en [`App::resume`]). Se loguea
-    /// con su duración: es el costo de "mundo instantáneo" del arranque.
+    /// con su duración: es el costo de "mundo instantáneo" del arranque
+    /// (hito de diagnóstico en [`crate::diag`]).
     fn generate_solo_world(&mut self) {
         let started = Instant::now();
+        diag::log("solo world: generating (lworldgen + rayon)");
         solo::generate_into(&mut self.world);
+        let elapsed_ms = started.elapsed().as_millis();
+        let (chunk_count, mesh_count) = (self.world.chunk_count(), self.world.mesh_count());
         info!(
-            chunk_count = self.world.chunk_count(),
-            mesh_count = self.world.mesh_count(),
-            elapsed_ms = started.elapsed().as_millis(),
-            "landroid: solo world generated"
+            chunk_count,
+            mesh_count, elapsed_ms, "landroid: solo world generated"
         );
+        diag::log(format!(
+            "solo world: done in {elapsed_ms}ms ({chunk_count} chunks, {mesh_count} meshes)"
+        ));
+        diag::flush();
     }
 
     /// La réplica del mundo (solo lectura; tests y diagnóstico).
@@ -245,6 +299,7 @@ impl App {
         }
         if self.renderer.is_some() {
             // Ya reanudados: solo pedir un frame (Resumed redundante).
+            diag::log("resume: renderer already up (redundant Resumed)");
             if let Some(window) = &self.window {
                 window.request_redraw();
             }
@@ -257,6 +312,7 @@ impl App {
                 window
             }
             None => {
+                diag::log("window: creating");
                 let attributes = WindowAttributes::default().with_title("Luanti");
                 let created = event_loop
                     .create_window(attributes)
@@ -271,17 +327,7 @@ impl App {
         self.controls
             .set_screen_size(f64::from(size.width), f64::from(size.height));
 
-        let handle = OwnedWindowHandle::new(&window).map_err(Error::WindowHandle)?;
-        let surface = self
-            .instance
-            .create_surface(handle)
-            .map_err(Error::Surface)?;
-        // block_on del bootstrap async: en Android el event loop NO está
-        // corriendo otro futuro que compita (pollster es seguro aquí; es el
-        // patrón del ejemplo known-good).
-        let mut renderer =
-            pollster::block_on(Renderer::bootstrap(&self.instance, surface, width, height))
-                .map_err(Error::Bootstrap)?;
+        let mut renderer = self.bootstrap_renderer(&window, width, height)?;
         info!(width, height, "landroid: renderer bootstrap complete");
 
         // Re-subida del registro CPU (post-Suspended los buffers GPU
@@ -292,6 +338,7 @@ impl App {
             .map(|(pos, mesh)| (pos, mesh.clone()))
             .collect();
         let chunk_count = registry.len();
+        diag::log(format!("chunks: uploading {chunk_count} meshes to GPU"));
         for (pos, mesh) in &registry {
             renderer.upload_chunk(*pos, mesh);
         }
@@ -299,11 +346,136 @@ impl App {
             chunk_count,
             "landroid: CPU mesh registry re-uploaded to GPU"
         );
+        diag::log(format!(
+            "chunks: initial upload done ({chunk_count} chunks)"
+        ));
 
         self.renderer = Some(renderer);
         self.apply_daynight_settings();
+        // Hito: el arranque completo quedó en disco (aunque el proceso
+        // muriera justo después).
+        diag::flush();
         window.request_redraw();
         Ok(())
+    }
+
+    /// Un intento de bootstrap: handle de ventana → surface →
+    /// [`Renderer::bootstrap`]. Función asociada (NO presta `self`) para
+    /// que la política de fallback ([`boot::bootstrap_with_fallback`]) la
+    /// llame desde closures sin conflictos de borrow.
+    fn try_bootstrap(
+        instance: &wgpu::Instance,
+        window: &Window,
+        width: u32,
+        height: u32,
+    ) -> Result<Renderer<'static>, Error> {
+        let handle = OwnedWindowHandle::new(window).map_err(Error::WindowHandle)?;
+        let surface = instance.create_surface(handle).map_err(Error::Surface)?;
+        // block_on del bootstrap async: en Android el event loop NO está
+        // corriendo otro futuro que compita (pollster es seguro aquí; es el
+        // patrón del ejemplo known-good).
+        pollster::block_on(Renderer::bootstrap(instance, surface, width, height))
+            .map_err(Error::Bootstrap)
+    }
+
+    /// Bootstrap con fallback de backends (ver [`crate::boot`]): intenta con
+    /// el instance actual (etiqueta `BACKENDS_PRIMARY_LABEL`); si falla,
+    /// loguea el error exacto y reintenta UNA vez con un instance nuevo de
+    /// solo GLES
+    /// (handle + surface recreate limpios entre intentos: el surface del
+    /// intento fallido murió con el bootstrap que lo consumió). Si el
+    /// segundo intento gana (o corre), el instance GL queda como el
+    /// actual: los reintentos throttled NO vuelven a martillar el driver
+    /// Vulkan sospechoso. Ambos errores se loguean al archivo de
+    /// diagnóstico; el fallo total degrada a [`Error::BootstrapAll`]
+    /// (pantalla negra + logs, cero pánico).
+    fn bootstrap_renderer(
+        &mut self,
+        window: &Window,
+        width: u32,
+        height: u32,
+    ) -> Result<Renderer<'static>, Error> {
+        let primary_label = self.backend_label;
+        diag::log(format!(
+            "bootstrap attempt 1: backends={primary_label} {width}x{height}"
+        ));
+        let mut fallback_instance: Option<wgpu::Instance> = None;
+        let outcome = boot::bootstrap_with_fallback(
+            || Self::try_bootstrap(&self.instance, window, width, height),
+            |err| {
+                // Error exacto del intento primario (variante + mensaje).
+                diag::log(format!(
+                    "bootstrap attempt 1 FAILED ({primary_label}): {err:?} / {err}"
+                ));
+            },
+            || {
+                diag::log(format!(
+                    "bootstrap attempt 2: backends={BACKENDS_FALLBACK_LABEL} (GL-only fallback instance)"
+                ));
+                let gl = gl_fallback_instance();
+                let result = Self::try_bootstrap(&gl, window, width, height);
+                fallback_instance = Some(gl);
+                result
+            },
+        );
+        match outcome {
+            Ok(renderer) => {
+                if let Some(instance) = fallback_instance {
+                    // Ganó el fallback GLES: de aquí en adelante el
+                    // instance actual es el GL.
+                    self.instance = instance;
+                    self.backend_label = BACKENDS_FALLBACK_LABEL;
+                    diag::log("bootstrap ok (gl fallback)");
+                } else {
+                    diag::log(format!("bootstrap ok ({primary_label})"));
+                }
+                self.log_adapter_info();
+                Ok(renderer)
+            }
+            Err(err) => {
+                // Ambos fallaron: conservar el instance GL para los
+                // reintentos throttled y loguear los DOS errores exactos.
+                if let Some(instance) = fallback_instance {
+                    self.instance = instance;
+                    self.backend_label = BACKENDS_FALLBACK_LABEL;
+                }
+                // Variante + mensaje exactos de ambos intentos.
+                let (primary_err, fallback_err) = (err.primary, err.fallback);
+                diag::log(format!(
+                    "bootstrap FAILED on all backends: primary {primary_err:#?} / fallback {fallback_err:#?}"
+                ));
+                diag::flush();
+                Err(Error::BootstrapAll)
+            }
+        }
+    }
+
+    /// Diagnóstico best-effort (una vez tras un bootstrap exitoso): nombre,
+    /// driver y tipo del adapter del instance actual en el archivo de
+    /// diagnóstico. Nunca falla la app: el error se loguea y se ignora.
+    fn log_adapter_info(&mut self) {
+        if self.adapter_info_logged {
+            return;
+        }
+        self.adapter_info_logged = true;
+        let options = wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            ..Default::default()
+        };
+        match pollster::block_on(self.instance.request_adapter(&options)) {
+            Ok(adapter) => {
+                let info = adapter.get_info();
+                let (name, driver) = (info.name.as_str(), info.driver.as_str());
+                let (device_type, backend) = (&info.device_type, &info.backend);
+                diag::log(format!(
+                    "adapter info: name={name} driver={driver} device_type={device_type:?} backend={backend:?}"
+                ));
+            }
+            Err(err) => {
+                diag::log(format!("adapter info unavailable: {err}"));
+            }
+        }
     }
 
     /// Recrea surface + renderer tras `SurfaceLost`/`SurfaceValidation`
@@ -331,7 +503,8 @@ impl App {
     }
 
     /// Update del frame: dt + día/noche local + cámara desde los controles
-    /// (mirada + vuelo).
+    /// (mirada + vuelo) + flush periódico del log de diagnóstico (sin
+    /// timers externos: este update lo dispara el vsync/`request_redraw`).
     fn update(&mut self) {
         let now = Instant::now();
         // dt acotado: tras un suspend o un stall, un dt gigante no tele-
@@ -340,6 +513,10 @@ impl App {
             .duration_since(self.last_frame)
             .min(Duration::from_millis(100));
         self.last_frame = now;
+
+        // Flush periódico del archivo de diagnóstico (~2 s): así el log
+        // crece en disco aunque la pantalla siga negra.
+        diag::flush_if_due(diag::DEFAULT_FLUSH_INTERVAL);
 
         // Día/noche local (modo solo): el reloj avanza con el tiempo real
         // transcurrido (no se pausa al suspender — ver [`LocalClock`]).
@@ -384,8 +561,10 @@ impl App {
     /// ([`App::flush_dirty_meshes`]).
     ///
     /// Las denegaciones (bedrock no cavable, celda sólida, chunk sin
-    /// cargar —ver [`WorldState::apply_local_edit`]—) son silenciosas: sin
-    /// HUD no hay dónde reportarlas.
+    /// cargar —ver [`WorldState::apply_local_edit`]—) no tienen HUD: se
+    /// registran en el log de diagnóstico ([`crate::diag`]) y listo. Cada
+    /// tap (acierto/denegación/sin objetivo) también se loguea: prueba de
+    /// que el input llega aunque la pantalla esté negra.
     fn handle_tap_actions(&mut self) {
         let mut edited = false;
         for action in self.controls.take_actions() {
@@ -405,9 +584,20 @@ impl App {
                 }
             };
             let Some((pos, content)) = edit else {
-                continue; // Nada a distancia: el tap se ignora (sin HUD).
+                // Nada a distancia: el tap se ignora (sin HUD). Se loguea:
+                // confirma que el input táctil llega aunque la pantalla
+                // esté negra.
+                diag::log("tap: no target within reach (ignored)");
+                continue;
             };
-            edited |= self.world.apply_local_edit(pos, content);
+            let applied = self.world.apply_local_edit(pos, content);
+            let content_id = content.0;
+            if applied {
+                diag::log(format!("tap: edit {pos:?} content={content_id}"));
+            } else {
+                diag::log(format!("tap: edit DENIED {pos:?}"));
+            }
+            edited |= applied;
         }
         if edited {
             self.flush_dirty_meshes();
@@ -465,8 +655,10 @@ impl App {
             self.frames_since_boot_retry += 1;
             if self.frames_since_boot_retry >= BOOT_RETRY_FRAMES {
                 self.frames_since_boot_retry = 0;
+                diag::log("boot retry: reintentando bootstrap (throttle)");
                 if let Err(err) = self.resume(event_loop) {
                     error!(%err, "landroid: boot retry failed");
+                    diag::log(format!("boot retry failed: {err:?} / {err}"));
                 }
             }
             window.request_redraw();
@@ -475,20 +667,30 @@ impl App {
 
         match renderer.render(&self.camera) {
             Ok(()) => {
+                // Hito de diagnóstico: la ruta GPU completa (bootstrap +
+                // render) funciona, aunque la pantalla se vea negra por
+                // otro motivo (orientación, superficie, etc.).
+                if !self.first_frame_logged {
+                    self.first_frame_logged = true;
+                    diag::log(format!("first frame rendered ({}ms since start)", now_ms()));
+                    diag::flush();
+                }
                 // Frame exitoso: el bucle se sostiene solo (vsync del
                 // Choreographer en Android).
                 window.request_redraw();
             }
             Err(lrender::Error::SurfaceOutdated) => {
                 // La configuración quedó obsoleta: resize + reintentar.
+                diag::log("render: SurfaceOutdated -> resize + retry");
                 let size = window.inner_size();
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.resize(size.width.max(1), size.height.max(1));
                 }
                 window.request_redraw();
             }
-            Err(lrender::Error::SurfaceLost) | Err(lrender::Error::SurfaceValidation) => {
+            Err(err @ (lrender::Error::SurfaceLost | lrender::Error::SurfaceValidation)) => {
                 warn!("landroid: surface lost/invalidated; recreating");
+                diag::log(format!("render: {err:?} / {err}; recreating surface"));
                 self.recreate_surface(event_loop);
                 if let Some(window) = &self.window {
                     window.request_redraw();
@@ -498,6 +700,7 @@ impl App {
                 // NoAdapter/NoDevice/ZeroSurfaceSize/NoSurfaceFormats: el
                 // device no existe; loguear, soltar y reintentar throttled.
                 error!(%err, "landroid: render failed");
+                diag::log(format!("render failed: {err:?} / {err}"));
                 self.renderer = None;
                 window.request_redraw();
             }
@@ -508,8 +711,11 @@ impl App {
 impl ApplicationHandler<AppEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         info!("landroid: resumed");
+        diag::log("event: resumed");
         if let Err(err) = self.resume(event_loop) {
             error!(%err, "landroid: resume failed");
+            diag::log(format!("resume failed: {err:?} / {err}"));
+            diag::flush();
         }
     }
 
@@ -518,6 +724,10 @@ impl ApplicationHandler<AppEvent> for App {
         // callback termine (exigencia de winit en Android). El registro CPU
         // (world.meshes) sobrevive para la re-subida del próximo Resumed.
         info!("landroid: suspended; dropping window and renderer");
+        diag::log("event: suspended; dropping window and renderer");
+        // El OS puede matar el proceso en cualquier momento: dejar el log
+        // en disco YA.
+        diag::flush();
         self.renderer = None;
         self.window = None;
         self.controls.cancel_all();
@@ -527,6 +737,7 @@ impl ApplicationHandler<AppEvent> for App {
         match event {
             AppEvent::Connected => {
                 info!("landroid: session established");
+                diag::log("net: session established");
                 self.connected = true;
             }
             AppEvent::WorldChanged(chunks) => {
@@ -534,6 +745,7 @@ impl ApplicationHandler<AppEvent> for App {
             }
             AppEvent::Disconnected => {
                 warn!("landroid: session lost (reconnecting in background)");
+                diag::log("net: session lost (reconnecting in background)");
                 self.connected = false;
             }
             AppEvent::TimeOfDay(time) => {
@@ -557,6 +769,8 @@ impl ApplicationHandler<AppEvent> for App {
         match event {
             WindowEvent::RedrawRequested => self.render_frame(event_loop),
             WindowEvent::Resized(size) => {
+                let (width, height) = (size.width, size.height);
+                diag::log(format!("window resized: {width}x{height}"));
                 if let Some(renderer) = &mut self.renderer {
                     renderer.resize(size.width.max(1), size.height.max(1));
                 }
@@ -586,6 +800,8 @@ impl ApplicationHandler<AppEvent> for App {
             WindowEvent::CloseRequested => {
                 // Modo solo: no hay hilo de red que apagar; solo salir (en
                 // Android el proceso suele morir aquí de todos modos).
+                diag::log("close requested; exiting");
+                diag::flush();
                 event_loop.exit();
             }
             _ => {}

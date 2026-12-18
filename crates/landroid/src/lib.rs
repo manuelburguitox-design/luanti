@@ -72,6 +72,20 @@
 //!   segundo `EventLoop::build` falla (logueado) — mismo comportamiento que el
 //!   ejemplo known-good.
 //!
+//! ## Diagnóstico en el dispositivo
+//!
+//! * [`diag`]: logger de archivo en `/sdcard/Download/luanti-log.txt`
+//!   (rotación a `luanti-log-prev.txt`), legible desde Termux SIN adb: la
+//!   app se diagnostica a sí misma (pantalla negra, driver GPU, mundo,
+//!   taps). Requiere el permiso `MANAGE_EXTERNAL_STORAGE` (se concede una
+//!   vez en Ajustes); si la escritura falla, el error se loguea y se
+//!   reintenta (nunca paniquea).
+//! * [`boot`]: política de fallback de backends — si el bootstrap con
+//!   Vulkan + GLES falla (sospechoso #1: driver Vulkan de MTK mt6765), se
+//!   reintenta UNA vez con un instance solo-GLES.
+//!
+//! Ver el README (sección "Diagnóstico en el dispositivo").
+//!
 //! ## Compilación del APK
 //!
 //! ```sh
@@ -88,15 +102,23 @@
 //! ## Tests
 //!
 //! La lógica pura ([`controls`], [`ray`], [`solo`], [`world`], [`sky`],
-//! [`net`]) se testea en host (CI): generación determinista del mundo solo,
-//! ediciones locales, ciclo día/noche, diffs→mallado, backoff de red…; la
-//! ruta GPU/táctil de verdad se prueba en el dispositivo (la CI no tiene
-//! GPU). `cargo test -p landroid` en la CI.
+//! [`net`], [`diag`], [`boot`]) se testea en host (CI): generación
+//! determinista del mundo solo, ediciones locales, ciclo día/noche,
+//! diffs→mallado, backoff de red, formateo/rotación/retención del logger y
+//! política de fallback GPU (con bootstrap inyectable, sin GPU)…; la ruta
+//! GPU/táctil de verdad se prueba en el dispositivo (la CI no tiene GPU).
+//! `cargo test -p landroid` en la CI.
 
 // --- Módulos puros (compilan y se testean en cualquier target) ---
 
+/// Política de fallback de backends GPU del bootstrap (pura, testeable sin
+/// GPU: callables inyectables).
+pub mod boot;
 /// Máquina de estados de los controles táctiles (pura).
 pub mod controls;
+/// Logger de diagnóstico a archivo (`/sdcard/Download/luanti-log.txt`): la
+/// app se diagnostica a sí misma sin adb (rutas inyectables para tests).
+pub mod diag;
 /// Hilo de red: conexión, recepción, reconexión con backoff. El arranque
 /// en modo solo NO lo lanza (queda para el switch futuro con servidor).
 pub mod net;
@@ -165,6 +187,18 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
             .init();
     });
 
+    // Logger de diagnóstico a archivo (crate::diag): se inicializa una sola
+    // vez (OnceLock interno, rutas del dispositivo) y espeja cada línea a
+    // logcat. Hito obligatorio: el arranque de android_main queda escrito
+    // (flush inmediato) aunque la app muera después.
+    let log_file = diag::LOG_FILE;
+    diag::log(format!(
+        "android_main start ({} v{}); log: {log_file}",
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION")
+    ));
+    diag::flush();
+
     // El EventLoop solo puede crearse una vez por proceso (winit 0.30); si
     // android_main se llama de nuevo tras recrear la Activity, build() falla
     // y se loguea (documentado en el módulo).
@@ -172,6 +206,8 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         Ok(loop_) => loop_,
         Err(err) => {
             error!(%err, "landroid: no se pudo crear el event loop (¿Activity recreada?)");
+            diag::log(format!("event loop creation failed: {err:?} / {err}"));
+            diag::flush();
             return;
         }
     };
@@ -184,6 +220,9 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     let mut app = App::new();
     if let Err(err) = event_loop.run_app(&mut app) {
         error!(%err, "landroid: error en el event loop");
+        diag::log(format!("event loop error: {err:?} / {err}"));
     }
-    // Al salir: el proceso Android muere (no hay hilos propios que apagar).
+    // Al salir: dejar el log en disco (el proceso Android muere; no hay
+    // hilos propios que apagar).
+    diag::flush();
 }
