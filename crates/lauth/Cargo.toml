@@ -1,0 +1,15 @@
+# lauth — autenticación de jugadores del motor Luanti en Rust.
+# Ver AGENTS.md (contrato de trabajo) y NOTES.md (bitácora de la migración).
+[package]
+name = "lauth"
+description = "Autenticación de jugadores del motor Luanti en Rust: registro con hash salteado (sha256+salt), tokens de sesión y privilegios."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sha2 = { workspace = true }
+rand = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

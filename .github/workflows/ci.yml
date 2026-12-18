@@ -1,0 +1,141 @@
+# CI de la migración a Rust: formateo, lints estrictos, build y tests.
+# El entorno de desarrollo local (Termux) compila lento y con poca RAM;
+# este workflow es el verificador oficial de cada push (ver NOTES.md).
+# Corre en TODAS las ramas: usa ramas wip/* para verificar integraciones
+# pesadas antes de mergear a master; la concurrency cancela los runs
+# obsoletos de cada ref para iterar rápido.
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+# Un run por ref: pushes nuevos cancelan los runs obsoletos en curso.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  check:
+    name: fmt + clippy + build + test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build
+        run: cargo build --workspace
+      - name: Test
+        run: cargo test --workspace --no-fail-fast
+
+  # --- Fase 7: verificación del frontend Android (`landroid`) ---
+  # NO se usa android-actions/setup-android@v3: su sdkmanager (cmdline-tools
+  # 16.0) falla con exit 1 en ubuntu-latest (run 50294989607, 2026-12-18).
+  # Los runners YA traen el SDK preinstalado en /usr/local/lib/android/sdk;
+  # se detecta el NDK directamente y, si faltara, se instala r29 con el
+  # sdkmanager preinstalado. El build.rs de android-activity (vía winit) usa
+  # cc-rs y exige el toolchain clang del NDK incluso para `check` — por eso
+  # el env CC/CXX/AR del target (mismo patrón que ~/bin/android-check.sh del
+  # orquestador, verificado 2026-12-18 con landroid en el Codespace).
+  android-check:
+    name: android check (aarch64-linux-android)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Toolchain NDK (preinstalado o r29 por sdkmanager)
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK_BIN=$(ls -d "$SDK"/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin 2>/dev/null | sort -V | tail -1)
+          if [ -z "$NDK_BIN" ]; then
+            SDKMAN=$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)
+            echo "NDK preinstalado no encontrado; instalando r29 con $SDKMAN"
+            "$SDKMAN" --sdk_root="$SDK" "ndk;29.0.14206865" </dev/null
+            NDK_BIN=$(ls -d "$SDK"/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin 2>/dev/null | sort -V | tail -1)
+          fi
+          test -n "$NDK_BIN"
+          echo "$NDK_BIN" >> "$GITHUB_PATH"
+          {
+            echo "CC_aarch64_linux_android=$NDK_BIN/aarch64-linux-android26-clang"
+            echo "CXX_aarch64_linux_android=$NDK_BIN/aarch64-linux-android26-clang++"
+            echo "AR_aarch64_linux_android=$NDK_BIN/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK_BIN/aarch64-linux-android26-clang"
+          } >> "$GITHUB_ENV"
+      - name: Check del target Android
+        run: cargo check -p landroid --target aarch64-linux-android
+
+  android-apk:
+    name: android APK (arm64 debug, artefacto)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Caché de Gradle (distribución + caches)
+        uses: actions/cache@v4
+        with:
+          path: ~/.gradle
+          key: gradle-${{ runner.os }}-${{ hashFiles('crates/landroid/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-${{ runner.os }}-
+      - name: Toolchain NDK (preinstalado o r29 por sdkmanager)
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK_BIN=$(ls -d "$SDK"/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin 2>/dev/null | sort -V | tail -1)
+          if [ -z "$NDK_BIN" ]; then
+            SDKMAN=$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)
+            echo "NDK preinstalado no encontrado; instalando r29 con $SDKMAN"
+            "$SDKMAN" --sdk_root="$SDK" "ndk;29.0.14206865" </dev/null
+            NDK_BIN=$(ls -d "$SDK"/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin 2>/dev/null | sort -V | tail -1)
+          fi
+          test -n "$NDK_BIN"
+          echo "$NDK_BIN" >> "$GITHUB_PATH"
+          {
+            echo "CC_aarch64_linux_android=$NDK_BIN/aarch64-linux-android26-clang"
+            echo "CXX_aarch64_linux_android=$NDK_BIN/aarch64-linux-android26-clang++"
+            echo "AR_aarch64_linux_android=$NDK_BIN/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK_BIN/aarch64-linux-android26-clang"
+          } >> "$GITHUB_ENV"
+      - name: Instalar cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Librería nativa + APK (comandos del README de landroid)
+        working-directory: crates/landroid
+        run: |
+          cargo ndk -t arm64-v8a --platform 26 \
+              -o android/app/src/main/jniLibs/ \
+              build --release --manifest-path ../../Cargo.toml -p landroid
+          cd android && ./gradlew assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: luanti-android-debug
+          path: crates/landroid/android/app/build/outputs/apk/debug/*.apk
+          retention-days: 14
+
+  # (El job android-emulator-smoke se ELIMINÓ el 2026-12-18 tras el run
+  # 50362412124: su action `reactivecirculator/android-emulator-runner` ya
+  # no existe — "repository not found". La vía real de diagnóstico en
+  # dispositivo es el logger-a-archivo del propio APK
+  # (Descargas/luanti-log.txt, legible desde Termux sin WiFi/PC/adb). Si
+  # algún día se restaura un emulador de CI, el diseño estaba: needs
+  # android-apk + download-artifact + boot x86_64 api-31 + screenshot +
+  # logcat como artefactos, continue-on-error.)

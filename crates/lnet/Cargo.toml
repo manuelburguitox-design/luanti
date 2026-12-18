@@ -1,0 +1,14 @@
+# lnet — protocolo de red del motor Luanti en Rust.
+# Ver AGENTS.md (contrato de trabajo) y NOTES.md (bitácora de la migración).
+[package]
+name = "lnet"
+description = "Protocolo de red del motor Luanti en Rust: framing binario (u16 big-endian + bincode) y mensajes del handshake."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lcore = { path = "../lcore" }
+serde = { workspace = true }
+bincode = { workspace = true }

@@ -1,0 +1,11 @@
+[package]
+name = "lcore"
+description = "Fundamentos del motor Luanti en Rust: coordenadas, ids de nodo y errores"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }

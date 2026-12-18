@@ -1,0 +1,48 @@
+[package]
+name = "lserver"
+description = "Servidor dedicado del motor Luanti en Rust: listener TCP, handshake de conexión y mapa del mundo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lcore = { path = "../lcore" }
+lmap = { path = "../lmap" }
+lnet = { path = "../lnet" }
+# Generación de mundo (crate hermano de la fase 2; ver NOTES.md).
+lworldgen = { path = "../lworldgen" }
+# Iluminación solar paralela (crate hermano de la fase 3; ver NOTES.md).
+llight = { path = "../llight" }
+# Runtime de mods sandboxed (crate hermano de la fase 4; ver NOTES.md): el
+# servidor integra lmods en un hilo dedicado que posee el ModRegistry.
+lmods = { path = "../lmods" }
+# Sistema de ajustes (crate hermano de la fase 5; ver NOTES.md): el binario
+# carga luanti.toml y construye la ServerConfig con from_settings.
+lsettings = { path = "../lsettings" }
+# Persistencia del mapa (crate hermano de la fase 5; ver NOTES.md): el
+# servidor gatea carga/guardado con world.save_enabled.
+lpersist = { path = "../lpersist" }
+# Autenticación de jugadores (crate hermano de la fase 6; ver NOTES.md): el
+# servidor gatea el login del handshake con auth.enabled y verifica
+# credenciales con lauth::AuthManager (hash salteado en reposo; la password
+# viaja EN CLARO por TCP hasta la fase 7, SRP-6a/TLS — ver ServerConfig).
+lauth = { path = "../lauth" }
+# Paralelismo de datos (fase 3): el servidor paraleliza la iluminación entre
+# bloques sobre el mismo pool global de rayon que usan lworldgen/llight.
+rayon = { workspace = true }
+# Errores tipados (thiserror): los modelos de gameplay (inventarios +
+# crafteo) usan errores propios del crate (InventoryError/CraftError),
+# misma política que lmap/lmods. La dep ya está en el workspace.
+thiserror = { workspace = true }
+# La feature `signal` la agrega este crate (no la raíz) para el manejo de
+# Ctrl-C del binario; las demás vienen del workspace.
+tokio = { workspace = true, features = ["signal"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+# Cliente headless (crate hermano de la fase 4): los tests de integración
+# full-stack de lserver conectan con lclient (handshake completo, mundo
+# local y ediciones) contra un servidor real de este crate.
+lclient = { path = "../lclient" }

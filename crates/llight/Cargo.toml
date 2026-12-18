@@ -1,0 +1,12 @@
+[package]
+name = "llight"
+description = "Iluminación del motor Luanti en Rust: luz solar por columna, propagación con atenuación y emisores en param1, paralelizada con rayon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lcore = { path = "../lcore" }
+lmap = { path = "../lmap" }
+rayon = { workspace = true }

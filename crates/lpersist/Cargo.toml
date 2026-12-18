@@ -1,0 +1,16 @@
+[package]
+name = "lpersist"
+description = "Persistencia del mapa del motor Luanti en Rust: un archivo por bloque con magic LRS1 + bulk de lmap, escritura atómica (temp + rename)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lcore = { path = "../lcore" }
+lmap = { path = "../lmap" }
+# bincode retirado: el formato LRS1 usa magic + bulk de lmap, no bincode
+# directamente (dependencia sin uso → warning de CI). Wave-2 la reañade si
+# serializa metadatos con ella.
+thiserror = { workspace = true }
+tracing = { workspace = true }

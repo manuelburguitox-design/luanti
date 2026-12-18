@@ -1,0 +1,550 @@
+//! Máquina de estados de los controles táctiles — LÓGICA PURA (testeable en
+//! host, sin winit ni GPU).
+//!
+//! # Mapeo elegido (propuesta Minecraft-mobile, documentada en el README)
+//!
+//! La pantalla se divide en dos mitades por el ancho **en el instante del
+//! toque** (`TouchZone`):
+//!
+//! * **Mitad izquierda = zona de movimiento (`Move`)**: joystick virtual. El
+//!   punto inicial del dedo es el ancla; el desplazamiento actual se normaliza
+//!   por [`JOYSTICK_RADIUS_PX`] y se clampa al disco unitario. El eje vertical
+//!   (arriba = adelante) y el horizontal (derecha = strafe) alimentan
+//!   [`TouchControls::move_axis`] como `(adelante, strafe)` en `[-1, 1]`.
+//!   **v1 = vuelo libre**: el frontend aplica el eje a lo largo del vector
+//!   `forward` de la cámara (incluida su componente vertical) y su vector
+//!   `right` — sin gravedad ni colisiones (diferido, documentado).
+//! * **Mitad derecha = zona de mirada (`Look`)**: swipe. Cada evento
+//!   `Moved` acumula delta de yaw/pitch en grados en
+//!   [`TouchControls::take_look_delta`] (se consume cada frame). Convención de
+//!   signos: arrastrar a la derecha gira la cámara a la derecha (yaw
+//!   disminuye, porque el yaw positivo de [`lrender::Camera`] gira hacia la
+//!   izquierda); arrastrar hacia arriba levanta la mirada (pitch aumenta).
+//! * **Tap en la zona de mirada** (se suelta con movimiento total <
+//!   [`TAP_SLOP_PX`] y duración < [`TAP_MAX_DURATION_MS`]): **cavar** el
+//!   bloque objetivo (el frontend lo resuelve con raycast DDA +
+//!   `send_edit(pos, "air")`).
+//! * **Segundo dedo que aterriza en la zona de mirada** mientras ya hay otro
+//!   toque de mirada activo: **colocar** (el frontend lo resuelve con raycast
+//!   + cara adyacente). El segundo dedo queda "consumido": no controla la
+//!   mirada mientras esté activo.
+//!
+//! Todo el estado es propio de este módulo: el frontend solo le alimenta
+//! eventos de toque con coordenadas físicas y consume los resultados. El
+//! tiempo lo aporta el llamador (`now_ms`), así el módulo no depende del
+//! reloj del sistema y es determinista en tests.
+
+use std::collections::BTreeMap;
+
+/// Radio del joystick virtual en píxeles físicos: un desplazamiento del dedo
+/// de este tamaño (o mayor) desde el ancla produce el eje de movimiento
+/// completo (`±1`).
+pub const JOYSTICK_RADIUS_PX: f64 = 140.0;
+
+/// Movimiento máximo (px) para que un toque de la zona de mirada cuente como
+/// tap (cavar) al soltarse.
+pub const TAP_SLOP_PX: f64 = 14.0;
+
+/// Duración máxima (ms) de un toque para contar como tap.
+pub const TAP_MAX_DURATION_MS: u128 = 350;
+
+/// Sensibilidad de la mirada: grados de yaw/pitch por píxel de swipe.
+pub const LOOK_SENSITIVITY_DEG_PER_PX: f32 = 0.22;
+
+/// Zona de la pantalla donde nació un toque.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchZone {
+    /// Mitad izquierda: joystick virtual de movimiento.
+    Move,
+    /// Mitad derecha: swipe de mirada + tap para cavar.
+    Look,
+}
+
+/// Acción discreta encolada por una máquina de estados (el frontend la drena
+/// y la resuelve contra el mundo: raycast + edición por red).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapAction {
+    /// Tap simple en la zona de mirada: cavar el bloque objetivo.
+    Dig,
+    /// Segundo dedo en la zona de mirada: colocar un bloque en la cara
+    /// adyacente del objetivo.
+    Place,
+}
+
+/// Estado de un toque activo.
+#[derive(Clone, Copy, Debug)]
+struct TrackedTouch {
+    zone: TouchZone,
+    /// Punto de partida (ancla del joystick / origen del swipe).
+    anchor: (f64, f64),
+    /// Última posición recibida (para deltas por evento).
+    last: (f64, f64),
+    /// Instante de inicio (ms, aportado por el llamador).
+    started_ms: u128,
+    /// Máximo desplazamiento total desde el ancla (detección de tap).
+    max_move: f64,
+    /// Un toque de mirada "consumido" (segundo dedo = colocar) no controla la
+    /// mirada ni cuenta como tap.
+    consumed: bool,
+}
+
+/// Máquina de estados de los controles táctiles.
+///
+/// Flujo de uso (el frontend de Android lo hace desde `WindowEvent::Touch`):
+///
+/// 1. [`TouchControls::set_screen_size`] al crear/redimensionar la ventana.
+/// 2. [`TouchControls::on_start`] / [`TouchControls::on_move`] /
+///    [`TouchControls::on_end`] por cada evento de toque (con
+///    `now_ms` monotónico).
+/// 3. Cada frame: [`TouchControls::take_look_delta`] y
+///    [`TouchControls::take_actions`] para consumir la mirada acumulada y las
+///    acciones pendientes; [`TouchControls::move_axis`] para la velocidad de
+///    vuelo.
+/// 4. [`TouchControls::cancel_all`] al suspender la app (mueren los toques).
+#[derive(Clone, Debug)]
+pub struct TouchControls {
+    /// Toques activos por id (BTreeMap: iteración determinista en tests).
+    touches: BTreeMap<u64, TrackedTouch>,
+    screen_width: f64,
+    screen_height: f64,
+    /// Delta de mirada acumulado desde el último `take_look_delta`, en grados
+    /// `(yaw, pitch)`.
+    look_delta_deg: [f32; 2],
+    /// Eje de movimiento vivo `(adelante, strafe)` en `[-1, 1]`.
+    move_axis: [f32; 2],
+    /// Acciones de tap encoladas (se drenan con `take_actions`).
+    pending: Vec<TapAction>,
+}
+
+impl Default for TouchControls {
+    /// Controles sin pantalla conocida (0×0): todo toque cae en la zona de
+    /// mirada (el frontend fija el tamaño real en `Resumed`/`Resized`).
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TouchControls {
+    /// Controles nuevos, sin toques activos.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            touches: BTreeMap::new(),
+            screen_width: 0.0,
+            screen_height: 0.0,
+            look_delta_deg: [0.0; 2],
+            move_axis: [0.0; 2],
+            pending: Vec::new(),
+        }
+    }
+
+    /// Fija el tamaño de pantalla (píxeles físicos) usado para dividir las
+    /// zonas de toque. Con ancho ≤ 0, todo toque cae en [`TouchZone::Look`].
+    pub fn set_screen_size(&mut self, width: f64, height: f64) {
+        self.screen_width = if width.is_finite() {
+            width.max(0.0)
+        } else {
+            0.0
+        };
+        self.screen_height = if height.is_finite() {
+            height.max(0.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Ancho de pantalla conocido (px físicos).
+    #[must_use]
+    pub fn screen_width(&self) -> f64 {
+        self.screen_width
+    }
+
+    /// Alto de pantalla conocido (px físicos).
+    #[must_use]
+    pub fn screen_height(&self) -> f64 {
+        self.screen_height
+    }
+
+    /// ¿Hay algún toque activo?
+    #[must_use]
+    pub fn active_touches(&self) -> usize {
+        self.touches.len()
+    }
+
+    /// Registra el inicio del toque `id` en `(x, y)` (px físicos) al instante
+    /// `now_ms`.
+    ///
+    /// * Mitad izquierda de la pantalla → [`TouchZone::Move`] (nuevo ancla de
+    ///   joystick).
+    /// * Mitad derecha → [`TouchZone::Look`]; si ya hay otro toque de mirada
+    ///   activo no consumido, el nuevo dedo encola [`TapAction::Place`] y
+    ///   queda consumido (no mira ni cava).
+    pub fn on_start(&mut self, id: u64, x: f64, y: f64, now_ms: u128) {
+        let zone = self.zone_of(x);
+        let consumed = zone == TouchZone::Look && self.has_active_look();
+        if consumed {
+            self.pending.push(TapAction::Place);
+        }
+        self.touches.insert(
+            id,
+            TrackedTouch {
+                zone,
+                anchor: (x, y),
+                last: (x, y),
+                started_ms: now_ms,
+                max_move: 0.0,
+                consumed,
+            },
+        );
+        if zone == TouchZone::Move {
+            self.recompute_move_axis();
+        }
+    }
+
+    /// Procesa el desplazamiento del toque `id` a `(x, y)` (px físicos).
+    ///
+    /// * Toque de movimiento: actualiza [`TouchControls::move_axis`] desde el
+    ///   ancla (normalizado y clamped al disco unitario).
+    /// * Toque de mirada no consumido: acumula el delta del evento en grados
+    ///   en [`TouchControls::look_delta_deg`] y actualiza `max_move` (para la
+    ///   detección de tap al soltar).
+    ///
+    /// Un toque desconocido es un no-op.
+    pub fn on_move(&mut self, id: u64, x: f64, y: f64) {
+        let Some(touch) = self.touches.get_mut(&id) else {
+            return;
+        };
+        let dx = x - touch.last.0;
+        let dy = y - touch.last.1;
+        touch.last = (x, y);
+        let from_anchor = distance_from_anchor(touch, x, y);
+        touch.max_move = touch.max_move.max(from_anchor);
+        match touch.zone {
+            TouchZone::Move => {
+                let axis = joystick_axis(touch.anchor, (x, y));
+                self.move_axis = axis;
+            }
+            TouchZone::Look if !touch.consumed => {
+                // Arrastrar a la derecha → girar a la derecha (yaw
+                // disminuye: el yaw positivo de lrender gira a la izquierda);
+                // arrastrar arriba → levantar la mirada (pitch aumenta).
+                self.look_delta_deg[0] -= (dx as f32) * LOOK_SENSITIVITY_DEG_PER_PX;
+                self.look_delta_deg[1] -= (dy as f32) * LOOK_SENSITIVITY_DEG_PER_PX;
+            }
+            TouchZone::Look => {} // consumido: ignora el desplazamiento
+        }
+    }
+
+    /// Registra el fin (o la cancelación) del toque `id`.
+    ///
+    /// Un toque de mirada no consumido que se soltó con movimiento total <
+    /// [`TAP_SLOP_PX`] y duración < [`TAP_MAX_DURATION_MS`] encola
+    /// [`TapAction::Dig`]. Al irse el último toque de movimiento, el eje
+    /// vuelve a cero.
+    pub fn on_end(&mut self, id: u64, now_ms: u128) {
+        let Some(touch) = self.touches.remove(&id) else {
+            return;
+        };
+        let is_tap = touch.zone == TouchZone::Look
+            && !touch.consumed
+            && touch.max_move < TAP_SLOP_PX
+            && now_ms.saturating_sub(touch.started_ms) < TAP_MAX_DURATION_MS;
+        if is_tap {
+            self.pending.push(TapAction::Dig);
+        }
+        if touch.zone == TouchZone::Move {
+            self.recompute_move_axis();
+        }
+    }
+
+    /// Cancela todos los toques activos (suspensión de la app): el eje de
+    /// movimiento vuelve a cero; la mirada acumulada y las acciones pendientes
+    /// se conservan (el frontend las consume o las descarta).
+    pub fn cancel_all(&mut self) {
+        self.touches.clear();
+        self.move_axis = [0.0; 2];
+    }
+
+    /// Eje de movimiento vivo `(adelante, strafe)` en `[-1, 1]` (joystick de
+    /// la mitad izquierda).
+    #[must_use]
+    pub fn move_axis(&self) -> [f32; 2] {
+        self.move_axis
+    }
+
+    /// Consume y devuelve el delta de mirada acumulado `(yaw, pitch)` en
+    /// grados desde la última llamada.
+    pub fn take_look_delta(&mut self) -> [f32; 2] {
+        std::mem::take(&mut self.look_delta_deg)
+    }
+
+    /// Consume y devuelve las acciones de tap encoladas (en orden).
+    pub fn take_actions(&mut self) -> Vec<TapAction> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Zona de la pantalla a la que pertenece una abscisa `x` (px físicos).
+    #[must_use]
+    pub fn zone_of(&self, x: f64) -> TouchZone {
+        if self.screen_width > 0.0 && x < self.screen_width / 2.0 {
+            TouchZone::Move
+        } else {
+            TouchZone::Look
+        }
+    }
+
+    /// ¿Hay un toque de mirada activo no consumido? (regla del segundo dedo
+    /// = colocar).
+    fn has_active_look(&self) -> bool {
+        self.touches
+            .values()
+            .any(|t| t.zone == TouchZone::Look && !t.consumed)
+    }
+
+    /// Recalcula el eje de movimiento desde el toque de movimiento más viejo
+    /// activo (cero si no queda ninguno).
+    fn recompute_move_axis(&mut self) {
+        let oldest = self
+            .touches
+            .iter()
+            .filter(|(_, t)| t.zone == TouchZone::Move)
+            .min_by_key(|&(id, _)| id);
+        self.move_axis = match oldest {
+            Some((_, touch)) => joystick_axis(touch.anchor, touch.last),
+            None => [0.0; 2],
+        };
+    }
+}
+
+/// Distancia euclídea desde el ancla del toque a `(x, y)`.
+fn distance_from_anchor(touch: &TrackedTouch, x: f64, y: f64) -> f64 {
+    let dx = x - touch.anchor.0;
+    let dy = y - touch.anchor.1;
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Eje del joystick `(adelante, strafe)` desde el ancla hacia `(x, y)`:
+/// desplazamiento normalizado por [`JOYSTICK_RADIUS_PX`] y clamped al disco
+/// unitario (arriba = adelante = `+1`, derecha = strafe = `+1`).
+fn joystick_axis(anchor: (f64, f64), pos: (f64, f64)) -> [f32; 2] {
+    let dx = (pos.0 - anchor.0) / JOYSTICK_RADIUS_PX;
+    let dy = (pos.1 - anchor.1) / JOYSTICK_RADIUS_PX;
+    let mut axis = [dx as f32, dy as f32];
+    let length = (axis[0] * axis[0] + axis[1] * axis[1]).sqrt();
+    if length > 1.0 {
+        axis[0] /= length;
+        axis[1] /= length;
+    }
+    // Arriba (dy < 0) = adelante (+1).
+    axis[1] = -axis[1];
+    axis
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const W: f64 = 1000.0;
+    const H: f64 = 500.0;
+
+    fn controls() -> TouchControls {
+        let mut c = TouchControls::new();
+        c.set_screen_size(W, H);
+        c
+    }
+
+    #[test]
+    fn zones_split_at_half_width() {
+        let c = controls();
+        assert_eq!(c.zone_of(100.0), TouchZone::Move);
+        assert_eq!(c.zone_of(499.0), TouchZone::Move);
+        assert_eq!(c.zone_of(500.0), TouchZone::Look);
+        assert_eq!(c.zone_of(900.0), TouchZone::Look);
+        // Sin tamaño conocido, todo es mirada (el frontend aún no midió).
+        let bare = TouchControls::new();
+        assert_eq!(bare.zone_of(0.0), TouchZone::Look);
+        assert_eq!(bare.zone_of(5000.0), TouchZone::Look);
+    }
+
+    #[test]
+    fn left_touch_moves_joystick_up_is_forward() {
+        let mut c = controls();
+        c.on_start(1, 100.0, 400.0, 0);
+        // Dedo hacia arriba: adelante (+1 en el eje vertical del eje).
+        c.on_move(1, 100.0, 260.0);
+        let axis = c.move_axis();
+        assert!((axis[0]).abs() < 1e-6, "sin componente lateral: {axis:?}");
+        assert!(
+            (axis[1] - 1.0).abs() < 1e-6,
+            "arriba = adelante completo: {axis:?}"
+        );
+    }
+
+    #[test]
+    fn joystick_clamps_to_unit_disc() {
+        let mut c = controls();
+        c.on_start(1, 100.0, 100.0, 0);
+        // Desplazamiento enorme en diagonal: normalizado al disco unitario.
+        c.on_move(1, 100.0 + 10_000.0, 100.0 + 10_000.0);
+        let axis = c.move_axis();
+        let length = (axis[0] * axis[0] + axis[1] * axis[1]).sqrt();
+        assert!((length - 1.0).abs() < 1e-5, "longitud {length}");
+        // Diagonal abajo-derecha: strafe +1, adelante -1 (abajo = atrás).
+        assert!(axis[0] > 0.7, "strafe derecha: {axis:?}");
+        assert!(axis[1] < -0.7, "abajo = atrás: {axis:?}");
+    }
+
+    #[test]
+    fn move_axis_zero_when_last_move_touch_ends() {
+        let mut c = controls();
+        c.on_start(1, 100.0, 100.0, 0);
+        c.on_move(1, 240.0, 100.0);
+        assert_ne!(c.move_axis(), [0.0; 2]);
+        c.on_end(1, 100);
+        assert_eq!(c.move_axis(), [0.0; 2]);
+        assert_eq!(c.active_touches(), 0);
+    }
+
+    #[test]
+    fn right_swipe_accumulates_look_delta() {
+        let mut c = controls();
+        c.on_start(1, 800.0, 250.0, 0);
+        c.on_move(1, 850.0, 250.0); // +50 px a la derecha
+        let delta = c.take_look_delta();
+        // Derecha → yaw disminuye.
+        assert!(
+            (delta[0] + 50.0 * LOOK_SENSITIVITY_DEG_PER_PX).abs() < 1e-4,
+            "yaw: {:?}",
+            delta[0]
+        );
+        assert!(delta[1].abs() < 1e-6, "sin pitch: {:?}", delta[1]);
+        // Consumido: la siguiente lectura es cero.
+        assert_eq!(c.take_look_delta(), [0.0; 2]);
+    }
+
+    #[test]
+    fn swipe_up_looks_up() {
+        let mut c = controls();
+        c.on_start(1, 800.0, 250.0, 0);
+        c.on_move(1, 800.0, 200.0); // -50 px verticalmente (hacia arriba)
+        let delta = c.take_look_delta();
+        assert!(
+            (delta[1] - 50.0 * LOOK_SENSITIVITY_DEG_PER_PX).abs() < 1e-4,
+            "arriba = pitch+: {:?}",
+            delta[1]
+        );
+    }
+
+    #[test]
+    fn quick_release_in_look_zone_digs() {
+        let mut c = controls();
+        c.on_start(1, 800.0, 250.0, 1000);
+        c.on_move(1, 805.0, 252.0); // movimiento < slop
+        c.on_end(1, 1100); // 100 ms < duración máxima
+        assert_eq!(c.take_actions(), vec![TapAction::Dig]);
+        assert!(c.take_actions().is_empty());
+    }
+
+    #[test]
+    fn long_press_does_not_dig() {
+        let mut c = controls();
+        c.on_start(1, 800.0, 250.0, 0);
+        c.on_end(1, TAP_MAX_DURATION_MS + 1);
+        assert!(c.take_actions().is_empty());
+    }
+
+    #[test]
+    fn drag_beyond_slop_does_not_dig() {
+        let mut c = controls();
+        c.on_start(1, 800.0, 250.0, 0);
+        c.on_move(1, 800.0 + TAP_SLOP_PX + 1.0, 250.0);
+        c.on_end(1, 50);
+        assert!(c.take_actions().is_empty());
+    }
+
+    #[test]
+    fn second_look_finger_places_and_is_consumed() {
+        let mut c = controls();
+        // Primer dedo: mirada normal.
+        c.on_start(1, 800.0, 250.0, 0);
+        c.on_move(1, 820.0, 250.0);
+        assert_eq!(c.take_actions(), vec![]);
+        // Consume el delta de este primer movimiento: lo que queda abajo
+        // corresponde SOLO al segundo movimiento del dedo 1 (+20 px).
+        c.take_look_delta();
+        // Segundo dedo en la zona de mirada: coloca y queda consumido.
+        c.on_start(2, 900.0, 300.0, 10);
+        assert_eq!(c.take_actions(), vec![TapAction::Place]);
+        // El dedo consumido no acumula mirada...
+        c.on_move(2, 950.0, 300.0);
+        // ...pero el primer dedo sí (su delta sigue fluyendo).
+        c.on_move(1, 840.0, 250.0);
+        let delta = c.take_look_delta();
+        assert!(
+            (delta[0] + 20.0 * LOOK_SENSITIVITY_DEG_PER_PX).abs() < 1e-4,
+            "solo el dedo 1 mira: {delta:?}"
+        );
+        // Soltar el dedo consumido NO cava.
+        c.on_end(2, 20);
+        assert!(c.take_actions().is_empty());
+        // Y con el dedo 1 STILL activo, un tercer dedo también coloca.
+        c.on_start(3, 700.0, 300.0, 30);
+        assert_eq!(c.take_actions(), vec![TapAction::Place]);
+    }
+
+    #[test]
+    fn move_touch_does_not_queue_actions() {
+        let mut c = controls();
+        // Tap en la zona de MOVEMENT: no es tap de cavar.
+        c.on_start(1, 100.0, 250.0, 0);
+        c.on_end(1, 50);
+        assert!(c.take_actions().is_empty());
+    }
+
+    #[test]
+    fn unknown_touch_ids_are_noops() {
+        let mut c = controls();
+        c.on_move(42, 10.0, 10.0);
+        c.on_end(42, 10);
+        assert_eq!(c.active_touches(), 0);
+        assert_eq!(c.take_look_delta(), [0.0; 2]);
+        assert!(c.take_actions().is_empty());
+    }
+
+    #[test]
+    fn cancel_all_resets_motion_but_keeps_pending() {
+        let mut c = controls();
+        c.on_start(1, 100.0, 100.0, 0);
+        c.on_move(1, 200.0, 100.0);
+        c.on_start(2, 800.0, 250.0, 0);
+        c.on_end(2, 50); // encola Dig
+        c.cancel_all();
+        assert_eq!(c.move_axis(), [0.0; 2]);
+        assert_eq!(c.active_touches(), 0);
+        assert_eq!(c.take_actions(), vec![TapAction::Dig]);
+    }
+
+    #[test]
+    fn screen_size_sanitizes_non_finite() {
+        let mut c = TouchControls::new();
+        c.set_screen_size(f64::NAN, f64::INFINITY);
+        assert_eq!(c.screen_width(), 0.0);
+        assert_eq!(c.screen_height(), 0.0);
+        c.set_screen_size(-5.0, -5.0);
+        assert_eq!(c.screen_width(), 0.0);
+    }
+
+    #[test]
+    fn second_move_touch_takes_over_when_oldest_ends() {
+        let mut c = controls();
+        c.on_start(1, 100.0, 100.0, 0);
+        c.on_start(2, 200.0, 100.0, 1);
+        c.on_move(1, 240.0, 100.0); // dedo 1 a strafe completo
+        assert!(c.move_axis()[0] > 0.99);
+        c.on_end(1, 10);
+        // El dedo 2 pasa a gobernar: sin movimiento propio → eje cero.
+        assert_eq!(c.move_axis(), [0.0; 2]);
+        c.on_move(2, 340.0, 100.0);
+        assert!(c.move_axis()[0] > 0.99);
+    }
+}

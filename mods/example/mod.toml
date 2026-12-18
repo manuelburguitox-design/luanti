@@ -1,0 +1,16 @@
+# Mod de ejemplo de la fase 4 (integración lserver + lmods).
+#
+# Demuestra la API de mods: el script solo da órdenes (`host.command`) y
+# Rust las ejecuta. Capacidades declaradas:
+#
+# * `node_edit`:   puede encolar `set_node` (el marcador del timer).
+# * `timers`:      puede encolar `schedule_timer` (el demo de ~2 s).
+# * `server_log`:  puede encolar `log` (traza en el log del servidor).
+#
+# Sin `node_read`/`chat` a propósito: muestra que las capacidades son
+# por mod y que lo no declarado se deniega y se loguea.
+name = "example"
+title = "Mod de ejemplo"
+description = "Demuestra la API de mods: log, node timer y set_node tras el timer."
+capabilities = ["node_edit", "timers", "server_log"]
+scripts = ["init.luau"]

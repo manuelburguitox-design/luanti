@@ -1,0 +1,36 @@
+# Configuración de ejemplo — copia este archivo a `luanti.toml` y ajusta.
+#
+# Política del proyecto: toda funcionalidad nueva viene APAGADA por
+# defecto (opt-in). Los valores de este archivo son los defaults del
+# motor (ver `lsettings::default_toml()` y la sección `lsettings` de
+# `NOTES.md`).
+
+[server]
+bind_addr = "127.0.0.1:30000" # dirección IP:puerto del servidor dedicado
+
+[world]
+seed = 0             # semilla del generador de terreno
+gen_radius = 2       # radio (en bloques) del área de spawn
+save_enabled = false # guardar/cargar el mapa en disco (crate lpersist)
+world_dir = "world"  # directorio (relativo) del mundo
+
+[lighting]
+enabled = false # iluminación completa (propagación + param1)
+
+[chat]
+enabled = false # chat por cable cliente<->servidor
+
+[auth]
+# Login de jugadores (fase 6). OJO: la contraseña viaja EN CLARO por TCP
+# hasta la fase 7 (SRP-6a/TLS como el Luanti upstream); en reposo la
+# contraseña se hashea (sha256(salt||password)). No activar en redes no
+# confiables.
+enabled = false
+
+[daynight]
+enabled = false    # ciclo día/noche (llight::DayNightCycle + difusión)
+time_speed = 72    # minutos de juego por minuto real (upstream: 72 → día = 1200 s)
+
+[mods]
+dir = "mods"      # directorio de mods
+runtime = "luau"  # runtime de scripts: "luau" (default) o "wasm" (wasmtime)

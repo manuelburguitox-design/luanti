@@ -1,0 +1,8 @@
+# Artefactos de Gradle/AGP (el wrapper SÍ se commitea: gradlew +
+# gradle/wrapper/*).
+.gradle/
+build/
+local.properties
+# .so generadas por cargo-ndk (se committen? NO: se regeneran con
+# `cargo ndk ... build --release`).
+app/src/main/jniLibs/
