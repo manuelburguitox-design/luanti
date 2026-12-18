@@ -8,6 +8,13 @@
 //! flags de las features opt-in de la fase 5 (`lighting_enabled`,
 //! `chat_enabled`, `save_enabled`, `world_dir`).
 //!
+//! Fase 6 (ola 2): añade [`ServerConfig::auth_enabled`] (login de jugadores
+//! tras el handshake, gate de `TOSERVER_LOGIN`), [`ServerConfig::daynight_enabled`]
+//! + [`ServerConfig::daynight_time_speed`] (ciclo día/noche con
+//! [`llight::DayNightCycle`] y difusión `TOCLIENT_TIME_OF_DAY`) y
+//! [`ServerConfig::mod_runtime`] (selección del backend de scripts de los
+//! mods: `"luau"` o `"wasm"`).
+//!
 //! Fase 5: [`ServerConfig::from_settings`] proyecta los ajustes del motor
 //! ([`lsettings::Settings`], archivo `luanti.toml`) sobre la configuración
 //! del servidor; los defaults de ambos lados coinciden (toda feature nueva
@@ -195,15 +202,84 @@ pub struct ServerConfig {
     /// [`lsettings::WorldSettings::default`] (`"world"`): misma fuente de
     /// verdad que el archivo de ajustes.
     pub world_dir: PathBuf,
+    /// Gate del login de jugadores (fase 6, ola 2; ajuste `auth.enabled`).
+    ///
+    /// Con `true`, tras el `TOSERVER_INIT2` el servidor espera un
+    /// `TOSERVER_LOGIN` (con timeout, ver
+    /// [`DEFAULT_LOGIN_TIMEOUT`](crate::server::DEFAULT_LOGIN_TIMEOUT)) y
+    /// verifica las credenciales contra [`lauth::AuthManager`]: éxito →
+    /// `TOCLIENT_LOGIN_OK` y la conexión queda autorizada (edición/chat
+    /// permitidos; antes del login las acciones se descartan); fallo →
+    /// `TOCLIENT_ACCESS_DENIED` (`SERVER_ACCESSDENIED_WRONG_PASSWORD`) y
+    /// cierre. Un usuario desconocido se AUTO-REGISTRA en su primer login
+    /// (simplificación documentada: el registro explícito de upstream es
+    /// fase 7). Con `false` (default, política opt-in) el flujo es el de
+    /// las fases 1-5: ningún login se espera ni se exige.
+    ///
+    /// # Advertencia de seguridad (honestidad por encima de todo)
+    ///
+    /// Con este gate activo la contraseña viaja **EN CLARO** por TCP hasta
+    /// la fase 7 (SRP-6a/TLS, como hace el Luanti upstream): en reposo
+    /// `lauth` hashea con `sha256(salt||password)`, pero el cable de la ola
+    /// 2 no cifra. **No activar en redes no confiables.**
+    pub auth_enabled: bool,
+    /// Gate del ciclo día/noche (fase 6, ola 2; ajuste `daynight.enabled`).
+    ///
+    /// Con `true`, [`Server::run`](crate::Server::run) avanza un
+    /// [`llight::DayNightCycle`] en el loop de tick de mundo (gate
+    /// [`Self::daynight_time_speed`]) y difunde `TOCLIENT_TIME_OF_DAY` a
+    /// los clientes (al terminar el streaming de cada conexión y
+    /// periódicamente, ver
+    /// [`TIME_OF_DAY_BROADCAST_INTERVAL`](crate::server::TIME_OF_DAY_BROADCAST_INTERVAL)).
+    /// La hora se consulta con [`Server::daynight_time`](crate::Server::daynight_time).
+    /// Con `false` (default, política opt-in) el ciclo nunca avanza y no se
+    /// difunde nada (comportamiento de las fases 1-5).
+    pub daynight_enabled: bool,
+    /// Minutos de juego por minuto real del ciclo día/noche (fase 6; ajuste
+    /// `daynight.time_speed`, espejo del `time_speed` upstream de
+    /// `src/defaultsettings.cpp`, default `72`).
+    ///
+    /// El loop de tick avanza el [`llight::DayNightCycle`] con
+    /// `dtime * (time_speed / 72.0)` segundos por tick: con `72` (default)
+    /// un día de mundo dura [`llight::DEFAULT_DAY_LENGTH_SECONDS`] = 1200 s
+    /// reales (20 min; verificado en `src/environment.cpp` y
+    /// `src/defaultsettings.cpp` upstream, documentado en `llight::daynight`).
+    /// `0` congela el tiempo (mismo comportamiento que upstream con
+    /// `time_speed = 0`).
+    ///
+    /// Por defecto coincide con
+    /// [`lsettings::DayNightSettings::default`]: misma fuente de verdad que
+    /// el archivo de ajustes.
+    pub daynight_time_speed: u32,
+    /// Runtime de scripts de los mods (fase 6, ola 2; ajuste
+    /// `mods.runtime`): `"luau"` (default) o `"wasm"`.
+    ///
+    /// Lo usa el hilo dedicado de mods (módulo interno `crate::mods`) para
+    /// construir el [`lmods::ModRegistry`]: `"wasm"` →
+    /// [`lmods::wasm::WasmRuntime`] (wasmtime + fuel), `"luau"` →
+    /// [`lmods::luau::LuauRuntime`]. Un valor desconocido degrada a
+    /// `"luau"` con un `warn` (el arranque nunca falla por un ajuste mal
+    /// escrito). Con `"wasm"`, los mods con scripts de texto (`.lua`/
+    /// `.luau`) hacen fallar SU carga (error claro de `lmods`, logueado y
+    /// saltado por [`lmods::ModRegistry::load_all`]): el servidor sigue con
+    /// los mods que sí cargaron.
+    ///
+    /// Por defecto coincide con [`lsettings::ModsSettings::default`]
+    /// (`"luau"`): misma fuente de verdad que el archivo de ajustes.
+    pub mod_runtime: String,
 }
 
 impl Default for ServerConfig {
     /// Configuración por defecto: `127.0.0.1:30000`, protocolo `1..=8`,
     /// serialización 1, radio de streaming 2, semilla 0, directorio de
-    /// mods [`DEFAULT_MODS_DIR`] y las features opt-in de la fase 5
-    /// APAGADAS (`lighting_enabled`/`chat_enabled`/`save_enabled` =
-    /// `false`, `world_dir` = default de [`lsettings::WorldSettings`],
-    /// `"world"`). Coincide con [`ServerConfig::from_settings`] aplicado a
+    /// mods [`DEFAULT_MODS_DIR`], las features opt-in de la fase 5 APAGADAS
+    /// (`lighting_enabled`/`chat_enabled`/`save_enabled` = `false`,
+    /// `world_dir` = default de [`lsettings::WorldSettings`], `"world"`) y
+    /// las de la fase 6 (ola 2) también apagadas/neutrales
+    /// (`auth_enabled`/`daynight_enabled` = `false`,
+    /// `daynight_time_speed` = default de [`lsettings::DayNightSettings`]
+    /// (`72`), `mod_runtime` = default de [`lsettings::ModsSettings`]
+    /// (`"luau"`)). Coincide con [`ServerConfig::from_settings`] aplicado a
     /// [`lsettings::Settings::default`].
     fn default() -> Self {
         Self {
@@ -220,6 +296,12 @@ impl Default for ServerConfig {
             // Misma fuente de verdad que el archivo de ajustes (la política
             // del valor vive en lsettings).
             world_dir: PathBuf::from(lsettings::WorldSettings::default().world_dir),
+            auth_enabled: false,
+            daynight_enabled: false,
+            // Misma fuente de verdad que el archivo de ajustes.
+            daynight_time_speed: lsettings::DayNightSettings::default().time_speed,
+            // Misma fuente de verdad que el archivo de ajustes.
+            mod_runtime: lsettings::ModsSettings::default().runtime,
         }
     }
 }
@@ -311,6 +393,40 @@ impl ServerConfig {
         self
     }
 
+    /// Activa/desactiva el login de jugadores (fase 6, ola 2) y devuelve la
+    /// configuración para encadenar. Ver [`ServerConfig::auth_enabled`]
+    /// (incluye la advertencia de seguridad: la password viaja EN CLARO por
+    /// TCP hasta la fase 7).
+    pub fn with_auth_enabled(mut self, enabled: bool) -> Self {
+        self.auth_enabled = enabled;
+        self
+    }
+
+    /// Activa/desactiva el ciclo día/noche (fase 6, ola 2) y devuelve la
+    /// configuración para encadenar. Ver [`ServerConfig::daynight_enabled`].
+    pub fn with_daynight_enabled(mut self, enabled: bool) -> Self {
+        self.daynight_enabled = enabled;
+        self
+    }
+
+    /// Fija los minutos de juego por minuto real del ciclo día/noche (fase
+    /// 6) y devuelve la configuración para encadenar. Ver
+    /// [`ServerConfig::daynight_time_speed`] (`72` = un día de 1200 s
+    /// reales; `0` congela el tiempo).
+    pub fn with_daynight_time_speed(mut self, time_speed: u32) -> Self {
+        self.daynight_time_speed = time_speed;
+        self
+    }
+
+    /// Fija el runtime de scripts de los mods (fase 6: `"luau"` o
+    /// `"wasm"`) y devuelve la configuración para encadenar. Ver
+    /// [`ServerConfig::mod_runtime`]; un valor desconocido degrada a
+    /// `"luau"` en tiempo de carga (con `warn`).
+    pub fn with_mod_runtime(mut self, runtime: impl Into<String>) -> Self {
+        self.mod_runtime = runtime.into();
+        self
+    }
+
     /// Proyecta los ajustes del motor ([`lsettings::Settings`]) sobre la
     /// configuración del servidor (fase 5).
     ///
@@ -326,7 +442,11 @@ impl ServerConfig {
     ///   [`Self::save_enabled`] / [`Self::world_dir`].
     /// * `settings.lighting.enabled` / `settings.chat.enabled` →
     ///   [`Self::lighting_enabled`] / [`Self::chat_enabled`].
-    /// * `settings.mods.dir` → [`Self::mods_dir`].
+    /// * `settings.auth.enabled` → [`Self::auth_enabled`].
+    /// * `settings.daynight.enabled` / `settings.daynight.time_speed` →
+    ///   [`Self::daynight_enabled`] / [`Self::daynight_time_speed`].
+    /// * `settings.mods.dir` / `settings.mods.runtime` →
+    ///   [`Self::mods_dir`] / [`Self::mod_runtime`].
     ///
     /// Los campos de protocolo (`proto_min`, `proto_max`,
     /// `serialization_ver`) no viven en los ajustes: conservan sus defaults
@@ -362,6 +482,10 @@ impl ServerConfig {
             chat_enabled: settings.chat.enabled,
             save_enabled: settings.world.save_enabled,
             world_dir: PathBuf::from(&settings.world.world_dir),
+            auth_enabled: settings.auth.enabled,
+            daynight_enabled: settings.daynight.enabled,
+            daynight_time_speed: settings.daynight.time_speed,
+            mod_runtime: settings.mods.runtime.clone(),
         }
     }
 }
@@ -481,8 +605,54 @@ mod tests {
         );
     }
 
+    /// Fase 6 (ola 2): la config por defecto trae auth y día/noche APAGADOS
+    /// (política opt-in), `daynight_time_speed` = 72 y `mod_runtime` =
+    /// "luau", todos coincidiendo con la fuente de verdad de lsettings.
+    #[test]
+    fn default_has_fase6_flags_off_and_neutral_values() {
+        let config = ServerConfig::default();
+        assert!(!config.auth_enabled, "auth.enabled debe ser false (opt-in)");
+        assert!(
+            !config.daynight_enabled,
+            "daynight.enabled debe ser false (opt-in)"
+        );
+        assert_eq!(
+            config.daynight_time_speed,
+            lsettings::DayNightSettings::default().time_speed,
+            "misma fuente de verdad que lsettings"
+        );
+        assert_eq!(config.daynight_time_speed, 72, "time_speed upstream");
+        assert_eq!(
+            config.mod_runtime,
+            lsettings::ModsSettings::default().runtime,
+            "misma fuente de verdad que lsettings"
+        );
+        assert_eq!(config.mod_runtime, "luau");
+    }
+
+    /// Fase 6 (ola 2): los builders de auth/día/noche/runtime son
+    /// encadenables y conservan el resto de la configuración.
+    #[test]
+    fn fase6_builders_are_chainable() {
+        let config = ServerConfig::with_port(0)
+            .with_auth_enabled(true)
+            .with_daynight_enabled(true)
+            .with_daynight_time_speed(360)
+            .with_mod_runtime("wasm")
+            .with_seed(9);
+        assert!(config.auth_enabled);
+        assert!(config.daynight_enabled);
+        assert_eq!(config.daynight_time_speed, 360);
+        assert_eq!(config.mod_runtime, "wasm");
+        // El resto de la config no se vio afectado.
+        assert_eq!(config.seed, 9);
+        assert_eq!(config.bind_addr.port(), 0);
+        assert!(!config.lighting_enabled);
+    }
+
     /// `from_settings` proyecta TODOS los campos de un Settings custom:
-    /// bind_addr parseado, seed/gen_radius, los tres flags y los dos
+    /// bind_addr parseado, seed/gen_radius, los flags de la fase 5, los de
+    /// la fase 6 (auth, día/noche + velocidad, runtime de mods) y los dos
     /// directorios.
     #[test]
     fn from_settings_maps_every_field() {
@@ -498,8 +668,14 @@ mod tests {
             },
             lighting: lsettings::LightingSettings { enabled: true },
             chat: lsettings::ChatSettings { enabled: true },
+            auth: lsettings::AuthSettings { enabled: true },
+            daynight: lsettings::DayNightSettings {
+                enabled: true,
+                time_speed: 144,
+            },
             mods: lsettings::ModsSettings {
                 dir: "mis_mods".to_owned(),
+                runtime: "wasm".to_owned(),
             },
         };
         let config = ServerConfig::from_settings(&settings);
@@ -511,6 +687,11 @@ mod tests {
         assert!(config.lighting_enabled);
         assert!(config.chat_enabled);
         assert_eq!(config.mods_dir, PathBuf::from("mis_mods"));
+        // Fase 6 (ola 2): auth, día/noche y runtime de mods.
+        assert!(config.auth_enabled);
+        assert!(config.daynight_enabled);
+        assert_eq!(config.daynight_time_speed, 144);
+        assert_eq!(config.mod_runtime, "wasm");
         // Los campos de protocolo conservan sus defaults.
         assert_eq!(config.proto_min, DEFAULT_PROTO_MIN);
         assert_eq!(config.proto_max, DEFAULT_PROTO_MAX);

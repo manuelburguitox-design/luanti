@@ -18,11 +18,13 @@
 //! 1. [`Server::run`](crate::Server::run) lanza el hilo ANTES del bucle de
 //!    aceptación (decisión: los constructores `new`/`bind` NO lanzan hilos;
 //!    `run` es el arranque del ciclo de vida).
-//! 2. El hilo crea el [`ModRegistry`] con [`lmods::luau::LuauRuntime::default`]
-//!    y [`ServerHost`], hace `load_all` (un directorio ausente o un mod roto
-//!    se loguean y el servidor sigue SIN ese mod — el arranque nunca falla
-//!    por mods), despacha [`lmods::ModEvent::Init`] a todos y drena los
-//!    comandos encolados por `on_init`. Loguea los nombres cargados.
+//! 2. El hilo crea el [`ModRegistry`] con el runtime que elija
+//!    [`ServerConfig::mod_runtime`] ([`build_runtime`]: `"luau"` o `"wasm"`;
+//!    valor desconocido → fallback `"luau"` con warn) y [`ServerHost`], hace
+//!    `load_all` (un directorio ausente o un mod roto se loguean y el
+//!    servidor sigue SIN ese mod — el arranque nunca falla por mods),
+//!    despacha [`lmods::ModEvent::Init`] a todos y drena los comandos
+//!    encolados por `on_init`. Loguea los nombres cargados.
 //! 3. Bucle: recibe [`ModTask`] (con cortes de 50 ms para poder revisar el
 //!    watcher) y sondea al [`lmods::watcher::ModWatcher`] (hot reload).
 //! 4. Shutdown: [`Server::run`] envía [`ModTask::Shutdown`] y espera el join
@@ -73,7 +75,8 @@ use lmods::api::{ModCommand, ModEvent, ModQuery, ModQueryResult};
 use lmods::luau::LuauRuntime;
 use lmods::manifest::Capability;
 use lmods::registry::ModRegistry;
-use lmods::runtime::ModHostAccess;
+use lmods::runtime::{ModHostAccess, ModRuntime};
+use lmods::wasm::WasmRuntime;
 use lmods::watcher::{ModWatcher, DEFAULT_POLL_INTERVAL};
 use tracing::{debug, info, warn};
 
@@ -354,11 +357,56 @@ fn spawn_watcher(dir: &std::path::Path) -> Option<ModWatcher> {
     }
 }
 
+/// Construye el backend de runtime elegido por [`ServerConfig::mod_runtime`]
+/// (fase 6, ola 2; ajuste `mods.runtime`).
+///
+/// Selección (decisión de `lserver`, la única fuente de verdad del runtime
+/// en ejecución):
+///
+/// * `"wasm"` → [`WasmRuntime`] (wasmtime 51 + *fuel* como límite duro de
+///   instrucciones; ve [`lmods::wasm`]).
+/// * `"luau"` → [`LuauRuntime`] (default del proyecto; ve [`lmods::luau`]).
+/// * Cualquier otro valor → `tracing::warn!` + fallback `"luau"`: el
+///   arranque nunca falla por un ajuste mal escrito (misma política que
+///   `bind_addr` inválido en `ServerConfig::from_settings`).
+///
+/// # Scripts incompatibles con el runtime elegido
+///
+/// El registro de `lmods` clasifica los scripts por extensión
+/// (`*.wasm` → binario; el resto → texto, ver
+/// [`lmods::registry::ModRegistry`] / `lmods::runtime::ScriptSource`) y cada
+/// runtime acepta solo su tipo: un mod con scripts de texto (`.lua`/`.luau`)
+/// cargado con `"wasm"` hace fallar SU carga con un error claro
+/// (`lmods::Error::Wasm`, mensaje "is a text script; WasmRuntime only loads
+/// .wasm modules"), y [`ModRegistry::load_all`] loguea el fallo y CONTINÚA
+/// con los demás mods (política de aislamiento de `lmods`, verificada en
+/// `crates/lmods/src/registry.rs` y `crates/lmods/src/wasm.rs`): el servidor
+/// NO se tumba, solo arranca con los mods que sí cargaron. Lo mismo al revés
+/// (`.wasm` con `"luau"`). Por eso aquí no hace falta filtrar nada: la
+/// compatibilidad la gestiona `lmods` con error claro + skip.
+fn build_runtime(name: &str) -> Arc<dyn ModRuntime> {
+    match name {
+        "wasm" => Arc::new(WasmRuntime::new()),
+        "luau" => Arc::new(LuauRuntime::default()),
+        other => {
+            warn!(
+                runtime = %other,
+                fallback = "luau",
+                "runtime de mods desconocido (ajuste mods.runtime); se usa luau"
+            );
+            Arc::new(LuauRuntime::default())
+        }
+    }
+}
+
 /// Bucle del hilo dedicado de mods: carga, lifecycle y tareas.
 ///
 /// `host` mantiene vivo el estado compartido del servidor (mapa, timers,
 /// difusión) que las VMs tocan a través de [`ModHostAccess`]; el registro
-/// (y las VMs Luau, atadas a este hilo) nace y muere aquí.
+/// (y las VMs Luau, atadas a este hilo) nace y muere aquí. El backend de
+/// scripts lo elige [`ServerConfig::mod_runtime`] vía [`build_runtime`]
+/// (fase 6: `"luau"` o `"wasm"`; valor desconocido → fallback `"luau"` con
+/// warn).
 fn mod_thread_loop(
     host: Arc<ServerHost>,
     dir: PathBuf,
@@ -366,7 +414,7 @@ fn mod_thread_loop(
     watcher: Option<ModWatcher>,
 ) {
     let mut registry = ModRegistry::new(
-        Arc::new(LuauRuntime::default()),
+        build_runtime(&host.inner.config.mod_runtime),
         Arc::clone(&host) as Arc<dyn ModHostAccess>,
         dir.clone(),
     );
@@ -715,6 +763,80 @@ mod tests {
             rx.try_recv().is_err(),
             "con chat.enabled = false no debe difundirse nada"
         );
+    }
+
+    /// Fase 6: [`build_runtime`] honra `mods.runtime` ("wasm" →
+    /// [`WasmRuntime`], "luau" → [`LuauRuntime`]) y un valor desconocido
+    /// degrada a "luau" con warn (sin pánico). El backend en uso lo reporta
+    /// [`ModRegistry::runtime_name`].
+    #[test]
+    fn runtime_selection_honors_config_and_falls_back() {
+        let inner = Arc::new(Inner::new(
+            ServerConfig::with_port(0).with_mod_runtime("wasm"),
+        ));
+        let host = ServerHost::new(Arc::clone(&inner));
+        let registry = ModRegistry::new(
+            build_runtime(&inner.config.mod_runtime),
+            Arc::clone(&host) as Arc<dyn ModHostAccess>,
+            "/tmp/lserver-test-runtime-selection",
+        );
+        assert_eq!(registry.runtime_name(), "wasm");
+
+        // Valor desconocido → fallback "luau" (logueado, sin pánico).
+        let inner = Arc::new(Inner::new(
+            ServerConfig::with_port(0).with_mod_runtime("perl"),
+        ));
+        let host = ServerHost::new(Arc::clone(&inner));
+        let registry = ModRegistry::new(
+            build_runtime(&inner.config.mod_runtime),
+            Arc::clone(&host) as Arc<dyn ModHostAccess>,
+            "/tmp/lserver-test-runtime-selection",
+        );
+        assert_eq!(registry.runtime_name(), "luau");
+    }
+
+    /// Fase 6: con runtime "wasm", un mod con scripts de texto
+    /// (`.lua`/`.luau`) hace fallar SU carga con un error CLARO de `lmods`
+    /// y [`ModRegistry::load_all`] lo loguea y salta SIN tumbar el servidor
+    /// (política de aislamiento de `lmods`: WasmRuntime rechaza scripts de
+    /// texto con `Error::Wasm`; el registro continúa con los demás —
+    /// verificado en `crates/lmods/src/registry.rs` y `wasm.rs`).
+    #[test]
+    fn wasm_runtime_skips_text_mods_without_crashing() {
+        let dir =
+            std::env::temp_dir().join(format!("lserver-wasm-text-mod-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("textito")).expect("crear dir del mod");
+        std::fs::write(
+            dir.join("textito/mod.toml"),
+            "name = \"textito\"\nscripts = [\"init.luau\"]",
+        )
+        .expect("escribir manifest");
+        std::fs::write(dir.join("textito/init.luau"), "return {}").expect("escribir script");
+
+        let inner = test_inner();
+        let host = ServerHost::new(Arc::clone(&inner));
+        let mut registry = ModRegistry::new(
+            build_runtime("wasm"),
+            Arc::clone(&host) as Arc<dyn ModHostAccess>,
+            dir.clone(),
+        );
+
+        // Carga directa: error CLARO de lmods (no pánico) y el mod NO queda.
+        let err = registry
+            .load("textito")
+            .expect_err("un mod de texto con runtime wasm debe fallar");
+        assert!(matches!(err, lmods::Error::Wasm { .. }), "err = {err}");
+        assert!(!registry.contains("textito"));
+
+        // load_all: loguea y salta el mod incompatible; el barrido NO falla
+        // (el servidor seguiría con los mods que sí cargaran).
+        let loaded = registry
+            .load_all()
+            .expect("load_all no falla por mods incompatibles con el runtime");
+        assert_eq!(loaded, 0);
+        assert!(registry.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// El hilo dedicado de mods completo con un mod Luau real: `on_init`

@@ -797,6 +797,86 @@ Dependencias nuevas del workspace: `wasmtime` (51), `sha2` (0.11), `rand`
 (0.10), `wat` (1, tests). `wgpu` (31) se añade en la ola 3 (cuando `lrender`
 la use, para evitar warnings de dependencia sin uso).
 
+## 2026-12-17 — Fase 6, ola 2 (en curso): integración lserver + lclient
+
+Ola 1 mergeada a master (`c9eb6be`, CI r10 verde, 532 tests/31 suites). La
+ola 2 integra los crates nuevos en el servidor y el cliente. Modo de
+verificación: **liviano-local + CI** (sección "Flujo de compilación" abajo).
+
+Trabajo de cable ya hecho por el orquestador (antes de lanzar los agentes,
+para que ninguno bloquee al otro), verificado con `cargo check`/`clippy`
+livianos:
+
+- `lnet`: `TOSERVER_LOGIN` (0x8004) + `ToServerLogin { username, password }`;
+  `TOCLIENT_LOGIN_OK` (0x8005) + `ToClientLoginOk { username }`;
+  `TOCLIENT_TIME_OF_DAY` (0x8006) + `ToClientTimeOfDay { time: f32 }`.
+  Rango de extensión con justificación upstream documentada en cada constante:
+  la auth upstream es SRP-6a (sin comando "login" dedicado) y su
+  `TOCLIENT_TIME_OF_DAY = 0x29` (verificado en `networkprotocol.h`, tag
+  `master`) cablea `u16` (día = 24000 unidades) frente a nuestro `f32`
+  normalizado 0..1 — la conversión a wire upstream es fase 7.
+- `lsettings`: `[auth] enabled = false`, `[daynight] enabled = false` +
+  `time_speed = 72` (upstream `defaultsettings.cpp`), `[mods] runtime =
+  "luau"` (acepta `"wasm"`). Todo opt-in (política del propietario).
+- `luanti.example.toml` actualizado.
+
+Decisiones de alcance de la ola 2:
+
+1. **Login (lserver)**: tras el handshake de fases 1-3 (INIT2), SOLO con
+   `auth.enabled = true` el servidor espera `TOSERVER_LOGIN`; usuario
+   desconocido → **auto-registro en el primer login** (simplificación
+   documentada; el flujo de registro explícito de upstream es fase 7);
+   credenciales incorrectas → `TOCLIENT_ACCESS_DENIED` +
+   `SERVER_ACCESSDENIED_WRONG_PASSWORD` (semántica upstream) y cierre;
+   éxito → `TOCLIENT_LOGIN_OK`. Con auth activada, edición/chat exigen
+   login previo (denegación silenciosa + log, política de la fase 4). El
+   `sender` del chat se corrige al nombre autenticado.
+   **Seguridad honesta**: la password viaja EN CLARO por TCP hasta fase 7
+   (SRP-6a/TLS); en reposo `lauth` hashea `sha256(salt||password)`.
+   Documentado en `lnet` y `lsettings`; no activar en redes no confiables.
+2. **Día/noche (lserver)**: con `daynight.enabled`, el loop de tick avanza
+   `DayNightCycle` con `dtime * (time_speed / 72.0)` (mapeo documentado en
+   `llight::daynight`); difusión `TOCLIENT_TIME_OF_DAY` a clientes
+   conectados (al terminar el streaming + periódica; el periodo lo fija
+   `lserver` con constante documentada). Accessor `daynight_time()`.
+3. **Runtime de mods (lserver)**: `[mods] runtime` elige `LuauRuntime`
+   (default) o `WasmRuntime` al construir el `ModRegistry`; valor
+   desconocido → warning + `"luau"`; scripts cuya extensión no coincide con
+   el runtime se loguean y se saltan (sin tumbar el servidor).
+4. **Metadatos — re-alcance**: upstream NO difunde metadatos de nodos a
+   clientes (es estado server-side para Lua/mods; `NodeMetadataManager`), así
+   que la ola 2 NO añade mensajes de cable de metadatos. Queda: al eliminar
+   un nodo, limpiar sus metadatos (verificar comportamiento upstream y citar
+   fuente); la persistencia de metadatos en `lpersist` (formato LRS1 = solo
+   nodos bulk) queda diferida y documentada.
+5. **lclient**: credenciales opcionales en `ClientConfig`; si están, tras
+   INIT2 envía `TOSERVER_LOGIN` y espera `LOGIN_OK`/`ACCESS_DENIED` (timeout
+   → error). `ServerMessage` + variantes `LoginOk`/`TimeOfDay`; accessor de
+   la hora del día. Sin trabajo de metadatos (punto 4).
+
+## 2026-12-18 — Hoja de ruta confirmada (decisión del propietario): CAMINO A
+
+El propietario confirma la dirección del proyecto tras cerrar la ola 2:
+
+- **CAMINO A (juego independiente)**: motor Rust propio con protocolo
+  Rust↔Rust existente. La compatibilidad de cable MTP/UDP con el Luanti
+  oficial **se difiere a "futuro opcional"** — NO está en la ruta crítica.
+  SRP-6a + TLS siguen pendientes (la password del login de la ola 2 viaja en
+  claro hasta entonces; documentado en `lnet`/`lsettings`).
+- **Un solo juego por defecto**, estilo Minecraft (voxels, mundo moldeable,
+  supervivencia/creative), **original**: NO se copian los worlds/games de
+  Luanti ni se reescribe Mineclonia u otros. El motor puede soportar varios
+  "games" después (filosofía Luanti), pero primero va el suyo.
+- **Corrección técnica registrada**: el inventario/crafteo NO pueden ser
+  100% código de mod con el motor actual — el motor debe exponer primero las
+  APIs genéricas (inventario por jugador, registro de recetas, estado del
+  jugador, UI de cliente). Esas APIs se escriben UNA vez (genéricas,
+  reutilizables); el contenido específico (recetas, items, reglas) vive en
+  Luau/WASM, como intuía el propietario.
+- **Orden confirmado**: ola 2 (integración) → ola 3 (`lrender`/wgpu) →
+  frontend Android (prioridad del propietario: jugar en su teléfono) →
+  APIs de gameplay del motor → juego por defecto (Luau).
+
 ## Flujo de compilación (decisión del propietario, 2026-12-17)
 
 Modo elegido para los agentes de implementación (a partir de la ola 2 de la
@@ -827,12 +907,22 @@ anterior; este cambio aplica de la ola 2 en adelante.)
 - [x] Fase 3: multihilo (rayon) en generación e iluminación, INIT2/auth,
       node timers, luz solar paralela (`llight`). (La generación de mundo
       se adelantó a la fase 2.) Cliente/renderizador: fase 4.
-- [ ] Fase 4: API de mods (Luau sandboxed, cola de comandos, capacidades,
+- [x] Fase 4: API de mods (Luau sandboxed, cola de comandos, capacidades,
       hot reload, puerta WASM) + cliente headless + edición de nodos.
 - [x] Fase 5: sistema de ajustes (`lsettings`, todo opt-in por defecto),
       iluminación completa gateada, chat por cable, persistencia del mapa
       (`lpersist`).
-- [ ] Fase 6: renderizador (`lmesh` + `lrender`/wgpu), backend WASM de
-      mods, ciclo día/noche, jugadores/auth, metadatos de nodos, pulido.
-- [ ] Fase 7: compatibilidad de cable MTP/UDP con el C++, frontend Android
-      (display del renderizador), SRP-6a, transporte seguro (TLS).
+- [ ] Fase 6: renderizador + backend WASM + día/noche + auth + metadatos.
+      Ola 1 ✅ mergeada (`lmesh`, `lauth`, metadatos `lmap`, día/noche
+      `llight`, WASM `lmods`; CI r10 verde, 532 tests). Ola 2 (integración
+      `lserver`+`lclient`: login, día/noche, metadatos, runtime WASM) en
+      rama `wip/fase6-ola2`. Ola 3: `lrender` (wgpu 31) — capa de
+      presentación sobre `lmesh`; verificación por compilación en CI (el
+      runtime requiere dispositivo real).
+- [ ] Fase 7 (redefinida con el Camino A — ver "Hoja de ruta confirmada"):
+      frontend Android (pantalla táctil + cámara + controles; el renderizador
+      corriendo en el teléfono del propietario) → APIs de gameplay del motor
+      (inventario, crafteo, estado del jugador, UI) → juego por defecto
+      estilo Minecraft (Luau, original) → SRP-6a + transporte seguro (TLS).
+- [ ] Futuro opcional (fuera de la ruta crítica): compatibilidad de cable
+      MTP/UDP con el cliente/servidor oficial de Luanti (interop C++).

@@ -23,6 +23,11 @@ lsettings = { path = "../lsettings" }
 # Persistencia del mapa (crate hermano de la fase 5; ver NOTES.md): el
 # servidor gatea carga/guardado con world.save_enabled.
 lpersist = { path = "../lpersist" }
+# Autenticación de jugadores (crate hermano de la fase 6; ver NOTES.md): el
+# servidor gatea el login del handshake con auth.enabled y verifica
+# credenciales con lauth::AuthManager (hash salteado en reposo; la password
+# viaja EN CLARO por TCP hasta la fase 7, SRP-6a/TLS — ver ServerConfig).
+lauth = { path = "../lauth" }
 # Paralelismo de datos (fase 3): el servidor paraleliza la iluminación entre
 # bloques sobre el mismo pool global de rayon que usan lworldgen/llight.
 rayon = { workspace = true }

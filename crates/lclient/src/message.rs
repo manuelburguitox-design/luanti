@@ -2,9 +2,11 @@
 //!
 //! [`Client::read_message_with`](crate::Client::read_message_with) lee un
 //! frame de `lnet` del stream y lo convierte en un [`ServerMessage`] con
-//! [`ServerMessage::decode`]: los comandos del subset de las fases 1-5 (el
-//! chat [`ServerMessage::Chat`] es la extensión de la fase 5) se decodifican
-//! a su struct tipada de `lnet`; cualquier otro id se expone
+//! [`ServerMessage::decode`]: los comandos del subset de las fases 1-6 (el
+//! chat [`ServerMessage::Chat`] es la extensión de la fase 5; el login
+//! [`ServerMessage::LoginOk`] y la hora del mundo
+//! [`ServerMessage::TimeOfDay`] son las extensiones de la ola 2, fase 6) se
+//! decodifican a su struct tipada de `lnet`; cualquier otro id se expone
 //! como [`ServerMessage::Unknown`] sin decodificar el payload (un id
 //! desconocido no es un error de protocolo: puede ser un comando de una fase
 //! futura o de una extensión propia, como el rango `0x8000..=0xFFFF` de
@@ -14,9 +16,10 @@ use std::fmt;
 
 use lnet::{
     command_name, decode_message, ToClientAccessDenied, ToClientAddNode, ToClientAuthAccept,
-    ToClientBlockData, ToClientChatMessage, ToClientHello, ToClientRemoveNode,
-    TOCLIENT_ACCESS_DENIED, TOCLIENT_ADDNODE, TOCLIENT_AUTH_ACCEPT, TOCLIENT_BLOCKDATA,
-    TOCLIENT_CHAT_MESSAGE, TOCLIENT_HELLO, TOCLIENT_REMOVENODE,
+    ToClientBlockData, ToClientChatMessage, ToClientHello, ToClientLoginOk, ToClientRemoveNode,
+    ToClientTimeOfDay, TOCLIENT_ACCESS_DENIED, TOCLIENT_ADDNODE, TOCLIENT_AUTH_ACCEPT,
+    TOCLIENT_BLOCKDATA, TOCLIENT_CHAT_MESSAGE, TOCLIENT_HELLO, TOCLIENT_LOGIN_OK,
+    TOCLIENT_REMOVENODE, TOCLIENT_TIME_OF_DAY,
 };
 
 use crate::error::{Error, Result};
@@ -24,7 +27,7 @@ use crate::error::{Error, Result};
 /// Mensaje del servidor decodificado tras leer un frame.
 ///
 /// Las variantes cubren los comandos `TOCLIENT_*` del subset de las fases
-/// 1-5 del protocolo (ids verificados en `src/network/networkprotocol.h`
+/// 1-6 del protocolo (ids verificados en `src/network/networkprotocol.h`
 /// upstream; ver [`lnet::commands`]). Los ids ajenos al subset se exponen en
 /// [`ServerMessage::Unknown`] con su id crudo.
 #[derive(Clone, Debug, PartialEq)]
@@ -54,7 +57,21 @@ pub enum ServerMessage {
     /// de contenido, identidad del emisor) las aplica `lserver` (ver
     /// [`lnet::ToClientChatMessage`]); el cliente solo expone el mensaje.
     Chat(ToClientChatMessage),
-    /// Id de comando fuera del subset de las fases 1-5. El payload NO se
+    /// `TOCLIENT_LOGIN_OK` (`0x8005`, extensión propia de la fase 6 / ola 2):
+    /// el servidor aceptó el login del jugador tras [`Client::connect`];
+    /// lleva el username AUTENTICADO (lo fija el servidor desde las
+    /// credenciales verificadas, no lo eco del cliente; ver
+    /// [`lnet::ToClientLoginOk`]). El rechazo es [`ServerMessage::Denied`]
+    /// con [`lnet::SERVER_ACCESSDENIED_WRONG_PASSWORD`] (upstream no define
+    /// un "login rechazado" dedicado).
+    LoginOk(ToClientLoginOk),
+    /// `TOCLIENT_TIME_OF_DAY` (`0x8006`, extensión propia de la fase 6 / ola
+    /// 2): hora del mundo normalizada `0.0..=1.0` (`0.5` = mediodía; ver
+    /// [`lnet::ToClientTimeOfDay`]). El gate `daynight.enabled` lo aplica
+    /// `lserver`; este cliente la registra en
+    /// [`Client::daynight_time`](crate::Client::daynight_time) al recibirla.
+    TimeOfDay(ToClientTimeOfDay),
+    /// Id de comando fuera del subset de las fases 1-6. El payload NO se
     /// decodifica: [`ServerMessage::decode`] devuelve la variante con el id
     /// crudo y quien llama decide (loguear y seguir, o cerrar).
     Unknown(u16),
@@ -97,6 +114,12 @@ impl ServerMessage {
             TOCLIENT_CHAT_MESSAGE => {
                 ServerMessage::Chat(decode_message(payload).map_err(|e| invalid_payload(cmd, e))?)
             }
+            TOCLIENT_LOGIN_OK => ServerMessage::LoginOk(
+                decode_message(payload).map_err(|e| invalid_payload(cmd, e))?,
+            ),
+            TOCLIENT_TIME_OF_DAY => ServerMessage::TimeOfDay(
+                decode_message(payload).map_err(|e| invalid_payload(cmd, e))?,
+            ),
             other => return Ok(ServerMessage::Unknown(other)),
         };
         Ok(msg)
@@ -127,6 +150,8 @@ impl fmt::Display for ServerMessage {
             Self::Accept(_) => f.write_str("TOCLIENT_AUTH_ACCEPT"),
             Self::Denied(_) => f.write_str("TOCLIENT_ACCESS_DENIED"),
             Self::Chat(_) => f.write_str("TOCLIENT_CHAT_MESSAGE"),
+            Self::LoginOk(_) => f.write_str("TOCLIENT_LOGIN_OK"),
+            Self::TimeOfDay(_) => f.write_str("TOCLIENT_TIME_OF_DAY"),
             Self::Unknown(cmd) => write!(f, "UNKNOWN({cmd:#06x})"),
         }
     }
@@ -239,6 +264,50 @@ mod tests {
         let msg = ServerMessage::decode(cmd, &payload).expect("decode");
         assert!(matches!(&msg, ServerMessage::Chat(c) if *c == chat));
         assert_eq!(msg.to_string(), "TOCLIENT_CHAT_MESSAGE");
+    }
+
+    #[test]
+    fn decode_login_ok() {
+        // Fase 6 (ola 2): TOCLIENT_LOGIN_OK (0x8005) se decodifica a la
+        // variante LoginOk con el username autenticado.
+        let ok = ToClientLoginOk {
+            username: "alice".to_owned(),
+        };
+        let (cmd, payload) = wire!(TOCLIENT_LOGIN_OK, &ok);
+        assert_eq!(cmd, 0x8005);
+        let msg = ServerMessage::decode(cmd, &payload).expect("decode");
+        assert!(matches!(&msg, ServerMessage::LoginOk(o) if *o == ok));
+        assert_eq!(msg.to_string(), "TOCLIENT_LOGIN_OK");
+    }
+
+    #[test]
+    fn decode_time_of_day() {
+        // Fase 6 (ola 2): TOCLIENT_TIME_OF_DAY (0x8006) se decodifica a la
+        // variante TimeOfDay con el f32 exacto (mediodía).
+        let tod = ToClientTimeOfDay { time: 0.5 };
+        let (cmd, payload) = wire!(TOCLIENT_TIME_OF_DAY, &tod);
+        assert_eq!(cmd, 0x8006);
+        let msg = ServerMessage::decode(cmd, &payload).expect("decode");
+        match &msg {
+            ServerMessage::TimeOfDay(t) => assert_eq!(t.time, 0.5),
+            other => panic!("se esperaba ServerMessage::TimeOfDay, got {other}"),
+        }
+        assert_eq!(msg.to_string(), "TOCLIENT_TIME_OF_DAY");
+    }
+
+    #[test]
+    fn decode_login_and_time_of_day_corrupted_payloads_are_protocol_errors() {
+        // Mismo camino que los demás comandos conocidos: payload inválido →
+        // Error::Protocol con el nombre del comando en el mensaje.
+        let err = ServerMessage::decode(TOCLIENT_LOGIN_OK, &[0xDE, 0xAD]).expect_err("corrupt");
+        assert!(matches!(err, Error::Protocol(_)));
+        assert!(err.to_string().contains("TOCLIENT_LOGIN_OK"));
+
+        // f32 son 4 bytes: un payload de 3 está truncado.
+        let err = ServerMessage::decode(TOCLIENT_TIME_OF_DAY, &[0x00, 0x01, 0x02])
+            .expect_err("truncated");
+        assert!(matches!(err, Error::Protocol(_)));
+        assert!(err.to_string().contains("TOCLIENT_TIME_OF_DAY"));
     }
 
     #[test]

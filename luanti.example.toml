@@ -20,5 +20,17 @@ enabled = false # iluminación completa (propagación + param1)
 [chat]
 enabled = false # chat por cable cliente<->servidor
 
+[auth]
+# Login de jugadores (fase 6). OJO: la contraseña viaja EN CLARO por TCP
+# hasta la fase 7 (SRP-6a/TLS como el Luanti upstream); en reposo la
+# contraseña se hashea (sha256(salt||password)). No activar en redes no
+# confiables.
+enabled = false
+
+[daynight]
+enabled = false    # ciclo día/noche (llight::DayNightCycle + difusión)
+time_speed = 72    # minutos de juego por minuto real (upstream: 72 → día = 1200 s)
+
 [mods]
-dir = "mods" # directorio de mods (runtime Luau sandboxed)
+dir = "mods"      # directorio de mods
+runtime = "luau"  # runtime de scripts: "luau" (default) o "wasm" (wasmtime)

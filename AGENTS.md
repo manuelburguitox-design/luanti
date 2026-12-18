@@ -30,9 +30,16 @@ antes de escribir código y cumplirlo estrictamente.
 
 ## 3. Filtro de calidad (obligatorio antes de dar tu crate por terminado)
 
-1. `cargo build -p <crate>` y `cargo test -p <crate>`: 0 errores, 0 warnings.
-   Si `cargo` no está disponible en tu entorno, dilo explícitamente en el
-   resumen final.
+1. **Verificación local liviana (modo del propietario):** `cargo check -p
+   <crate>` (tipos + borrow-checker, segundos). **PROHIBIDO `cargo build` /
+   `cargo test` / cualquier carga pesada en el celular** — el propietario no
+   quiere eso ahí. La verificación pesada completa (build + test) la hace la
+   CI de GitHub Actions, a la que el orquestador envía tu crate. Itera con
+   `cargo check` (y el clippy del ítem 2) hasta que compile limpio. Los tests
+   se ESCRIBEN igual (ítem 4) pero los ejecuta la CI: escríbelos con cuidado
+   contra las APIs reales verificadas en fuente. (Ojo: la primera vez que
+   checks un crate con deps pesadas —p. ej. wasmtime vía lmods— puede tardar
+   varios minutos UNA sola vez; después queda cacheado en segundos.)
 2. `cargo clippy -p <crate> --all-targets -- -D warnings`: sin warnings.
 3. Todo item público lleva doc comment `///`.
 4. Tests unitarios que cubran la lógica principal y casos borde.

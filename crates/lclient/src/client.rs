@@ -40,6 +40,37 @@
 //!    manda con `lang: None`: el formato de 5.7.0 sin campos, que
 //!    `lserver::decode_init2` acepta explícitamente.
 //!
+//! # Login opcional (fase 6, ola 2)
+//!
+//! Si [`ClientConfig::username`] y [`ClientConfig::password`] están ambos
+//! fijados, tras `TOSERVER_INIT2` el cliente envía
+//! [`TOSERVER_LOGIN`](lnet::TOSERVER_LOGIN) (`0x8004`, subset propio
+//! Rust↔Rust gateado por `auth.enabled` —el gate lo aplica `lserver`—) con
+//! las credenciales y espera la respuesta con
+//! [`ClientConfig::login_timeout`](crate::ClientConfig::login_timeout):
+//!
+//! * [`TOCLIENT_LOGIN_OK`](lnet::TOCLIENT_LOGIN_OK) (`0x8005`) → el username
+//!   autenticado queda en [`Client::authenticated_username`].
+//! * [`TOCLIENT_ACCESS_DENIED`](lnet::TOCLIENT_ACCESS_DENIED) (`0x0A`) →
+//!   [`Error::LoginDenied`](crate::Error::LoginDenied) con código + razón
+//!   (el cliente queda descartado).
+//! * Timeout u otro mensaje → [`Error::LoginTimeout`](crate::Error::LoginTimeout)
+//!   o [`Error::Protocol`](crate::Error::Protocol) (cliente descartado).
+//!
+//! Sin credenciales el flujo es IDÉNTICO al de las fases 4-5 (servidores con
+//! `auth.enabled = false`): cero regresiones. **Advertencia de seguridad
+//! (documentada con honestidad)**: la password viaja EN CLARO por TCP hasta
+//! la fase 7 (SRP-6a/TLS upstream); es el subset Rust↔Rust de la ola 2 (ver
+//! [`lnet::ToServerLogin`]).
+//!
+//! # Hora del día (fase 6, ola 2)
+//!
+//! El servidor puede difundir [`TOCLIENT_TIME_OF_DAY`](lnet::TOCLIENT_TIME_OF_DAY)
+//! (`0x8006`, gateado por `daynight.enabled`): la hora del mundo normalizada
+//! `0.0..=1.0` (`0.5` = mediodía). El cliente la registra al recibirla
+//! ([`Client::daynight_time`]); no afecta al [`Map`](lmap::Map) local (no hay
+//! estado de mundo que aplicar —ver [`Client::apply_message`]).
+//!
 //! # Bucle de recepción
 //!
 //! [`Client::read_message`] (y [`Client::read_message_with`] para un timeout
@@ -113,8 +144,8 @@ use lmap::{Map, MapBlock, MapNode};
 use lnet::{
     command_name, decode_frame, encode_frame, ToClientAccessDenied, ToClientAddNode,
     ToClientAuthAccept, ToClientBlockData, ToClientHello, ToClientRemoveNode, ToServerChatMessage,
-    ToServerEditNode, ToServerInit, ToServerInit2, AUTH_MECHANISM_NONE, TOSERVER_CHAT_MESSAGE,
-    TOSERVER_EDIT_NODE, TOSERVER_INIT, TOSERVER_INIT2,
+    ToServerEditNode, ToServerInit, ToServerInit2, ToServerLogin, AUTH_MECHANISM_NONE,
+    TOSERVER_CHAT_MESSAGE, TOSERVER_EDIT_NODE, TOSERVER_INIT, TOSERVER_INIT2, TOSERVER_LOGIN,
 };
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
@@ -156,6 +187,26 @@ fn access_denied_error(denied: ToClientAccessDenied) -> Error {
         "el servidor negó el acceso (TOCLIENT_ACCESS_DENIED)"
     );
     Error::AccessDenied {
+        code: denied.code,
+        reason: denied.reason,
+    }
+}
+
+/// Convierte un `TOCLIENT_ACCESS_DENIED` recibido durante la etapa de login
+/// en el error tipado de login del cliente.
+///
+/// Mismo patrón que [`access_denied_error`] (loguea código + razón y los
+/// propaga), pero con [`Error::LoginDenied`]: la denegación ocurrió tras
+/// `TOSERVER_LOGIN` (credenciales rechazadas; p. ej. código
+/// `SERVER_ACCESSDENIED_WRONG_PASSWORD`), no en una etapa previa del
+/// handshake.
+fn login_denied_error(denied: ToClientAccessDenied) -> Error {
+    warn!(
+        code = denied.code,
+        reason = %denied.reason,
+        "el servidor rechazó el login (TOCLIENT_ACCESS_DENIED tras TOSERVER_LOGIN)"
+    );
+    Error::LoginDenied {
         code: denied.code,
         reason: denied.reason,
     }
@@ -314,10 +365,21 @@ pub struct Client {
     /// `TOCLIENT_AUTH_ACCEPT` del handshake (semilla del mundo, intervalo
     /// recomendado de envío).
     auth_accept: Option<ToClientAuthAccept>,
+    /// Username AUTENTICADO por el servidor (`TOCLIENT_LOGIN_OK`, fase 6 /
+    /// ola 2). `None` si el cliente se conectó sin credenciales (flujo de las
+    /// fases 4-5) o si el login aún no ha ocurrido. Lo registra
+    /// [`Client::read_message_with`] al decodificar `TOCLIENT_LOGIN_OK`.
+    authenticated_username: Option<String>,
+    /// Última hora del mundo recibida (`TOCLIENT_TIME_OF_DAY`, fase 6 / ola
+    /// 2; normalizada `0.0..=1.0`, `0.5` = mediodía). `None` hasta recibir el
+    /// primer mensaje. La registra [`Client::read_message_with`] al
+    /// decodificar el frame.
+    daynight_time: Option<f32>,
 }
 
 impl Client {
-    /// Conecta al servidor y completa el handshake de la fase 4.
+    /// Conecta al servidor y completa el handshake de las fases 1-3 (+ login
+    /// opcional de la ola 2).
     ///
     /// Flujo (idéntico a lo que `lserver` espera; ver el ejemplo del módulo
     /// y la tabla del doc de [`crate`]):
@@ -334,6 +396,20 @@ impl Client {
     ///    [`Error::AccessDenied`].
     /// 5. Envia `TOSERVER_INIT2` (ACK; `lang: None` = formato 5.7.0, válido
     ///    para `lserver::decode_init2`).
+    /// 6. **Login opcional (fase 6, ola 2)**: si [`ClientConfig::username`] y
+    ///    [`ClientConfig::password`] están ambos fijados, envía
+    ///    [`TOSERVER_LOGIN`](lnet::TOSERVER_LOGIN) con las credenciales y
+    ///    espera la respuesta con [`ClientConfig::login_timeout`]:
+    ///    `TOCLIENT_LOGIN_OK` → el username autenticado queda en
+    ///    [`Client::authenticated_username`] (lo registra
+    ///    [`Client::read_message_with`] al decodificar el mensaje) y
+    ///    `connect` devuelve el cliente; `TOCLIENT_ACCESS_DENIED` →
+    ///    [`Error::LoginDenied`]; timeout → [`Error::LoginTimeout`]; cualquier
+    ///    otro mensaje → [`Error::Protocol`]. SIN credenciales esta etapa se
+    ///    omite por completo y el flujo es idéntico a las fases 4-5 (cero
+    ///    regresiones). La password viaja EN CLARO por TCP hasta la fase 7
+    ///    (SRP-6a/TLS; advertencia honesta en
+    ///    [`ClientConfig::password`](crate::ClientConfig::password)).
     ///
     /// # Errors
     ///
@@ -342,12 +418,20 @@ impl Client {
     /// - [`Error::Timeout`]: el servidor no respondió una etapa del handshake
     ///   dentro de [`ClientConfig::read_timeout`].
     /// - [`Error::AccessDenied`]: el servidor envió `TOCLIENT_ACCESS_DENIED`
-    ///   (código + razón del servidor).
+    ///   en una etapa previa del handshake (código + razón del servidor).
+    /// - [`Error::LoginDenied`]: el servidor rechazó el login con
+    ///   `TOCLIENT_ACCESS_DENIED` (fase 6, ola 2; p. ej. código
+    ///   `SERVER_ACCESSDENIED_WRONG_PASSWORD`).
+    /// - [`Error::LoginTimeout`]: el servidor no respondió al login dentro de
+    ///   [`ClientConfig::login_timeout`].
     /// - [`Error::Protocol`]: payload inválido, comando inesperado en una
-    ///   etapa del handshake o un `HELLO` que no pasa `validate_hello`.
+    ///   etapa del handshake (incluido el login: se esperaba
+    ///   `TOCLIENT_LOGIN_OK`/`TOCLIENT_ACCESS_DENIED`) o un `HELLO` que no
+    ///   pasa `validate_hello`.
     ///
     /// En todo caso de error el cliente queda descartado (la conexión se
-    /// cierra limpiamente); nunca hay pánico.
+    /// cierra limpiamente —en las etapas que ya leyeron un frame, el cliente
+    /// simplemente se descarta y el stream TCP se suelta—); nunca hay pánico.
     pub async fn connect(config: ClientConfig) -> Result<Client> {
         let stream = TcpStream::connect(config.server_addr).await?;
         info!(
@@ -361,6 +445,8 @@ impl Client {
             map: Map::new(),
             hello: None,
             auth_accept: None,
+            authenticated_username: None,
+            daynight_time: None,
         };
 
         // Etapa 1: TOSERVER_INIT (compresión 0 = NETPROTO_COMPRESSION_NONE;
@@ -415,6 +501,56 @@ impl Client {
         // formato 5.7.0 sin campos, que lserver::decode_init2 acepta.
         let frame = encode_frame(TOSERVER_INIT2, &ToServerInit2 { lang: None })?;
         client.send_frame(frame).await?;
+
+        // Etapa 5 (fase 6, ola 2; OPCIONAL por configuración): login con
+        // credenciales. Solo si el par username+password está completo; sin
+        // credenciales el flujo es IDÉNTICO a las fases 4-5 (servidores con
+        // auth.enabled = false —el gate lo aplica lserver, no el cliente).
+        // ADVERTENCIA (documentada con honestidad): la password viaja EN
+        // CLARO por TCP hasta la fase 7 (SRP-6a/TLS upstream); subset
+        // Rust↔Rust de la ola 2 (lnet::ToServerLogin).
+        if let (Some(username), Some(password)) = (
+            client.config.username.as_deref(),
+            client.config.password.as_deref(),
+        ) {
+            let login = ToServerLogin {
+                username: username.to_owned(),
+                password: password.to_owned(),
+            };
+            let frame = encode_frame(TOSERVER_LOGIN, &login)?;
+            client.send_frame(frame).await?;
+            debug!("TOSERVER_LOGIN enviado; esperando la respuesta del servidor");
+
+            let login_timeout = client.config.login_timeout;
+            match client.read_message_with(login_timeout).await {
+                Ok(ServerMessage::LoginOk(ok)) => {
+                    // El username autenticado lo registró read_message_with
+                    // al decodificar el frame (estado de sesión); el servidor
+                    // lo fija desde las credenciales verificadas, no lo eco.
+                    debug!(
+                        username = %ok.username,
+                        "login aceptado por el servidor (TOCLIENT_LOGIN_OK)"
+                    );
+                }
+                Ok(ServerMessage::Denied(denied)) => {
+                    // Rechazo de credenciales: error tipado propio del login
+                    // (no el AccessDenied del handshake). El cliente queda
+                    // descartado al devolver Err (el stream se suelta).
+                    return Err(login_denied_error(denied));
+                }
+                Ok(other) => {
+                    return Err(Error::Protocol(format!(
+                        "expected TOCLIENT_LOGIN_OK or TOCLIENT_ACCESS_DENIED after TOSERVER_LOGIN, got {other}"
+                    )));
+                }
+                // Timeout específico de la etapa de login (mismo patrón de
+                // timeouts del crate, pero tipado para que el llamador
+                // distinga esta etapa). read_message_with ya cerró la
+                // conexión; el cliente se descarta con el Err.
+                Err(Error::Timeout(_)) => return Err(Error::LoginTimeout(login_timeout)),
+                Err(err) => return Err(err),
+            }
+        }
 
         info!("handshake completo; el cliente está listo para recibir datos del mundo");
         Ok(client)
@@ -487,6 +623,13 @@ impl Client {
     /// ([`ServerMessage::decode`]). Los comandos fuera del subset se
     /// devuelven como [`ServerMessage::Unknown`] (no son error).
     ///
+    /// Además registra el estado de sesión de los mensajes de la ola 2 (fase
+    /// 6) al decodificarlos (método privado `record_session_state`):
+    /// `TOCLIENT_TIME_OF_DAY` actualiza [`Client::daynight_time`] y
+    /// `TOCLIENT_LOGIN_OK` actualiza [`Client::authenticated_username`].
+    /// Así el estado refleja lo último RECIBIDO aunque el llamador no aplique
+    /// el mensaje al mundo con [`Client::apply_message`].
+    ///
     /// **Todo error deja la conexión cerrada** (`is_connected() == false`):
     /// un timeout o una lectura a medias pueden dejar un frame parcial en el
     /// stream, y reintentar leerlo desincronizaría el protocolo. El error ya
@@ -510,6 +653,7 @@ impl Client {
         match read_one_frame(&mut stream, timeout).await {
             Ok(msg) => {
                 self.stream = Some(stream);
+                self.record_session_state(&msg);
                 Ok(msg)
             }
             // En error el stream local se descarta aquí: la conexión queda
@@ -517,6 +661,61 @@ impl Client {
             // una lectura posterior).
             Err(err) => Err(err),
         }
+    }
+
+    /// Registra el estado de sesión a partir de un mensaje recibido (fase 6,
+    /// ola 2).
+    ///
+    /// Único punto donde el cliente actualiza su estado de sesión con lo
+    /// recibido: [`ServerMessage::TimeOfDay`] →
+    /// [`daynight_time`](Self::daynight_time); [`ServerMessage::LoginOk`] →
+    /// [`authenticated_username`](Self::authenticated_username). Lo llama
+    /// [`Client::read_message_with`] al decodificar cada frame (NO
+    /// [`Client::apply_message`], que solo toca el [`Map`]), de modo que los
+    /// accessors reflejan lo último recibido aunque el llamador no aplique el
+    /// mensaje al mundo.
+    fn record_session_state(&mut self, msg: &ServerMessage) {
+        match msg {
+            ServerMessage::TimeOfDay(tod) => {
+                self.daynight_time = Some(tod.time);
+                debug!(
+                    time = tod.time,
+                    "TOCLIENT_TIME_OF_DAY recibido; hora del mundo registrada"
+                );
+            }
+            ServerMessage::LoginOk(ok) => {
+                self.authenticated_username = Some(ok.username.clone());
+                debug!(
+                    username = %ok.username,
+                    "TOCLIENT_LOGIN_OK recibido; username autenticado registrado"
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// Username AUTENTICADO por el servidor (fase 6, ola 2).
+    ///
+    /// `Some` solo tras un [`TOSERVER_LOGIN`](lnet::TOSERVER_LOGIN) aceptado
+    /// ([`TOCLIENT_LOGIN_OK`](lnet::TOCLIENT_LOGIN_OK)): lo fija el servidor
+    /// desde las credenciales verificadas (no lo eco del cliente) y lo
+    /// registra [`Client::read_message_with`] al decodificar el mensaje.
+    /// `None` si el cliente se conectó sin credenciales (flujo de las fases
+    /// 4-5) o si el login no ha ocurrido todavía.
+    pub fn authenticated_username(&self) -> Option<&str> {
+        self.authenticated_username.as_deref()
+    }
+
+    /// Última hora del mundo recibida (fase 6, ola 2).
+    ///
+    /// Normalizada `0.0..=1.0` (`0.0` = medianoche, `0.5` = mediodía; ver
+    /// [`lnet::ToClientTimeOfDay`]). `None` hasta recibir el primer
+    /// [`TOCLIENT_TIME_OF_DAY`](lnet::TOCLIENT_TIME_OF_DAY) —el gate
+    /// `daynight.enabled` lo aplica el servidor; sin ese mensaje el cliente
+    /// nunca la recibe—. La registra [`Client::read_message_with`] al
+    /// decodificar el frame (no depende de [`Client::apply_message`]).
+    pub fn daynight_time(&self) -> Option<f32> {
+        self.daynight_time
     }
 
     /// Aplica un mensaje del servidor al mundo local.
@@ -555,6 +754,15 @@ impl Client {
     ///   loguea (remitente + contenido) y se devuelve `Ok(())` —el chat no
     ///   afecta al mundo; quien llama (p. ej. un renderizador futuro) decide
     ///   mostrarlo.
+    /// - [`ServerMessage::LoginOk`] / [`ServerMessage::TimeOfDay`] (fase 6,
+    ///   ola 2): **no tocan el `Map` porque no hay estado de mundo que
+    ///   aplicar**. El username autenticado y la hora del día son estado de
+    ///   SESIÓN, ya registrado por [`Client::read_message_with`] al
+    ///   decodificar el frame (método privado `record_session_state`); no hay nodos ni
+    ///   bloques que fijar. Que no haya más estado de mundo que aplicar no es
+    ///   un vacío del subset sino una decisión documentada en `NOTES.md` (no
+    ///   re-abrir): upstream NO difunde metadatos de nodos a clientes y la
+    ///   ola 2 no los recibe. Se loguean y se devuelven `Ok(())`.
     /// - [`ServerMessage::Hello`] / [`ServerMessage::Accept`] /
     ///   [`ServerMessage::Denied`] / [`ServerMessage::Unknown`]: no afectan
     ///   al mundo; se loguean y se devuelven `Ok(())`. Un `Denied` fuera del
@@ -585,6 +793,26 @@ impl Client {
                     sender = %chat.sender,
                     content = %chat.content,
                     "mensaje de chat recibido del servidor"
+                );
+                Ok(())
+            }
+            // Fase 6 (ola 2): estado de sesión, NO estado de mundo. El
+            // username autenticado y la hora del día los registró
+            // read_message_with al decodificar el frame (record_session_state);
+            // aquí no hay nada que aplicar al Map (decisión documentada en
+            // NOTES.md: upstream no difunde metadatos de nodos y la ola 2 no
+            // los recibe). Solo se loguea.
+            ServerMessage::LoginOk(ok) => {
+                debug!(
+                    username = %ok.username,
+                    "TOCLIENT_LOGIN_OK fuera de la etapa de login; estado de sesión ya registrado al recibirse"
+                );
+                Ok(())
+            }
+            ServerMessage::TimeOfDay(tod) => {
+                debug!(
+                    time = tod.time,
+                    "TOCLIENT_TIME_OF_DAY recibido; hora del mundo ya registrada al decodificarse (no afecta al Map)"
                 );
                 Ok(())
             }
@@ -766,7 +994,10 @@ impl Client {
 mod tests {
     use super::*;
     use lcore::NodeId;
-    use lnet::{ToClientChatMessage, AUTH_MECHANISM_SRP, SERVER_ACCESSDENIED_SHUTDOWN};
+    use lnet::{
+        ToClientChatMessage, ToClientLoginOk, ToClientTimeOfDay, AUTH_MECHANISM_SRP,
+        SERVER_ACCESSDENIED_SHUTDOWN,
+    };
     use std::sync::Arc;
 
     /// Cliente sin conexión (mundo vacío): permite probar la aplicación del
@@ -778,6 +1009,8 @@ mod tests {
             map: Map::new(),
             hello: None,
             auth_accept: None,
+            authenticated_username: None,
+            daynight_time: None,
         }
     }
 
@@ -1141,6 +1374,55 @@ mod tests {
             }))
             .expect("el chat no afecta al mundo ni falla");
         assert_eq!(client.world().block_count(), 0);
+    }
+
+    // -- fase 6 (ola 2): estado de sesión ---------------------------------
+
+    #[test]
+    fn detached_client_starts_without_session_state() {
+        // Sin conexión ni mensajes recibidos, no hay username autenticado ni
+        // hora del mundo (los accessors devuelven None).
+        let client = detached();
+        assert_eq!(client.authenticated_username(), None);
+        assert_eq!(client.daynight_time(), None);
+    }
+
+    #[test]
+    fn apply_message_does_not_touch_the_world_for_login_and_time_of_day() {
+        // Las variantes de la ola 2 no tocan el Map: no hay estado de mundo
+        // que aplicar (decisión documentada en NOTES.md: upstream no difunde
+        // metadatos de nodos y la ola 2 no los recibe). El estado de sesión
+        // lo registra read_message_with al decodificar (no apply_message),
+        // así que los accessors siguen en None al aplicar directamente.
+        let mut client = detached();
+        client
+            .apply_message(&ServerMessage::LoginOk(ToClientLoginOk {
+                username: "alice".to_owned(),
+            }))
+            .expect("LoginOk no afecta al mundo ni falla");
+        client
+            .apply_message(&ServerMessage::TimeOfDay(ToClientTimeOfDay { time: 0.5 }))
+            .expect("TimeOfDay no afecta al mundo ni falla");
+        assert_eq!(client.world().block_count(), 0);
+        assert_eq!(client.daynight_time(), None);
+        assert_eq!(client.authenticated_username(), None);
+    }
+
+    #[test]
+    fn record_session_state_updates_accessors_on_receipt() {
+        // record_session_state es el único punto de registro del estado de
+        // sesión (lo llama read_message_with al decodificar cada frame).
+        let mut client = detached();
+        client.record_session_state(&ServerMessage::TimeOfDay(ToClientTimeOfDay { time: 0.25 }));
+        assert_eq!(client.daynight_time(), Some(0.25));
+        client.record_session_state(&ServerMessage::LoginOk(ToClientLoginOk {
+            username: "alice".to_owned(),
+        }));
+        assert_eq!(client.authenticated_username(), Some("alice"));
+        // Otros mensajes no tocan el estado de sesión.
+        client.record_session_state(&ServerMessage::Unknown(0x7777));
+        assert_eq!(client.daynight_time(), Some(0.25));
+        assert_eq!(client.authenticated_username(), Some("alice"));
     }
 
     #[test]

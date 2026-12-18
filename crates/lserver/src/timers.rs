@@ -7,6 +7,12 @@
 //! como [`ModTask::Timer`] al hilo dedicado de mods, donde los scripts las
 //! manejan con `on_timer(x, y, z)` y sus comandos encolados se ejecutan.
 //!
+//! Fase 6: el mismo reloj de mundo avanza el ciclo día/noche
+//! ([`lock_daynight`], gate `daynight.enabled`, con
+//! `dtime * time_speed / 72` — mapeo documentado en [`llight::daynight`]) y
+//! el loop difunde la hora del mundo (`TOCLIENT_TIME_OF_DAY`) cada
+//! [`TIME_OF_DAY_BROADCAST_INTERVAL`] a los clientes conectados.
+//!
 //! # API testeable (reloj inyectable)
 //!
 //! * [`crate::Server::schedule_node_timer`] programa un timer
@@ -38,7 +44,14 @@ use tracing::{debug, info, warn};
 
 use crate::config::DEFAULT_WORLD_TICK_INTERVAL;
 use crate::mods::ModTask;
-use crate::server::{lock_timers, Inner};
+use crate::server::{
+    broadcast_time_of_day, lock_daynight, lock_timers, Inner, TIME_OF_DAY_BROADCAST_INTERVAL,
+};
+
+/// Factor de referencia del `time_speed` upstream: con `time_speed = 72`
+/// (default de `src/defaultsettings.cpp`) un día de mundo dura
+/// [`llight::DEFAULT_DAY_LENGTH_SECONDS`] = 1200 s reales.
+const REFERENCE_TIME_SPEED: f32 = 72.0;
 
 /// Programa un node timer en `pos` que expira en `time + delay`.
 ///
@@ -56,9 +69,28 @@ pub(crate) fn schedule(inner: &Inner, pos: V3S, delay: f32) -> lmap::Result<()> 
 /// Es el mismo camino que usa [`world_tick_loop`]; el `dtime` lo mide el loop
 /// (delta real entre ticks) o lo inyecta el test vía
 /// [`crate::Server::tick_node_timers`].
+///
+/// Fase 6: el reloj de mundo avanza LOS DOS relojes del servidor — los node
+/// timers y el ciclo día/noche ([`lock_daynight`], gate
+/// [`crate::ServerConfig::daynight_enabled`]). El avance del ciclo es
+/// `dtime * (time_speed / 72.0)`: el mapeo está documentado en
+/// [`llight::daynight`] (sección "Duración de un día por defecto"), verificada
+/// contra `src/environment.cpp` y `src/defaultsettings.cpp` upstream — con
+/// `time_speed = 72` (default) un día dura 1200 s reales y `DayNightCycle::advance`
+/// ya convierte segundos a días con [`llight::DEFAULT_DAY_LENGTH_SECONDS`];
+/// para emular otra velocidad S se escala el delta por `S / 72.0`. `time_speed
+/// = 0` congela el tiempo (mismo comportamiento que upstream). Con el flag
+/// apagado (default) el ciclo no se toca (comportamiento de las fases 1-5).
 pub(crate) fn tick(inner: &Inner, dtime: f32) -> lmap::Result<Vec<V3S>> {
     let mut timers = lock_timers(&inner.timers);
     timers.advance(dtime)?;
+    // Fase 6 (gate daynight_enabled): el mismo delta del world tick avanza el
+    // ciclo día/noche escalado por time_speed (mapeo documentado en
+    // llight::daynight; ver la doc de esta función).
+    if inner.config.daynight_enabled {
+        let scale = inner.config.daynight_time_speed as f32 / REFERENCE_TIME_SPEED;
+        lock_daynight(&inner.daynight).advance(dtime * scale);
+    }
     Ok(timers.step())
 }
 
@@ -72,12 +104,21 @@ pub(crate) fn tick(inner: &Inner, dtime: f32) -> lmap::Result<Vec<V3S>> {
 ///
 /// 1. Espera el tick de `tokio::time::interval` o la señal de shutdown.
 /// 2. Mide el delta real desde el tick anterior (el primer tick es
-///    inmediato; su delta es ≈ 0) y avanza el reloj con [`tick`].
+///    inmediato; su delta es ≈ 0) y avanza el reloj con [`tick`] (node
+///    timers + ciclo día/noche si `daynight_enabled`, ver la doc de
+///    [`tick`]).
 /// 3. Loguea con `info!` las posiciones expiradas y, por cada una, envía
 ///    [`ModTask::Timer { pos }`] por el canal del hilo de mods (fase 4: el
 ///    handler `on_timer(x, y, z)` de los scripts reacciona ahí; el hilo lo
 ///    despacha y drena los comandos encolados). `mod_tx = None` desactiva
 ///    el despacho (tests sin mods).
+/// 4. Fase 6 (gate [`crate::ServerConfig::daynight_enabled`]): difunde la
+///    hora del mundo (`TOCLIENT_TIME_OF_DAY` vía
+///    [`broadcast_time_of_day`]) a los clientes conectados cada
+///    [`TIME_OF_DAY_BROADCAST_INTERVAL`] (30 s, constante documentada). La
+///    primera difusión periódica llega ≈ 30 s después de arrancar el loop;
+///    cada conexión nueva recibe además la hora al terminar el streaming de
+///    su spawn (ver [`crate::server::serve_client`]).
 ///
 /// Nunca paniquea: un fallo de `advance` (imposible con deltas medidos, que
 /// son ≥ 0) se loguea y el loop continúa; un canal de mods caído también se
@@ -93,6 +134,10 @@ pub(crate) async fn world_tick_loop(inner: Arc<Inner>, mod_tx: Option<Sender<Mod
     // select y sigue registrado como waiter del `Notify` compartido.
     let mut notified = std::pin::pin!(inner.shutdown.notified());
     let mut last = Instant::now();
+    // Fase 6: ritmo de la difusión periódica de la hora del día (solo se
+    // usa con daynight_enabled; el primer envío periódico sale ≈ 30 s
+    // después de arrancar el loop).
+    let mut last_time_of_day = Instant::now();
     loop {
         tokio::select! {
             _ = interval.tick() => {
@@ -119,6 +164,15 @@ pub(crate) async fn world_tick_loop(inner: Arc<Inner>, mod_tx: Option<Sender<Mod
                     }
                     Ok(_) => {}
                     Err(err) => warn!(%err, "fallo avanzando el reloj de node timers"),
+                }
+                // Fase 6 (gate daynight_enabled): difusión periódica de la
+                // hora del día (constante documentada
+                // TIME_OF_DAY_BROADCAST_INTERVAL).
+                if inner.config.daynight_enabled
+                    && last_time_of_day.elapsed() >= TIME_OF_DAY_BROADCAST_INTERVAL
+                {
+                    broadcast_time_of_day(&inner);
+                    last_time_of_day = Instant::now();
                 }
             }
             _ = &mut notified => {
@@ -228,6 +282,44 @@ mod tests {
         assert!(
             time > 0.0,
             "el loop debe haber avanzado el reloj (obtuvo {time})"
+        );
+    }
+
+    /// Fase 6: con `daynight.enabled` activo, el loop de tick también avanza
+    /// el ciclo día/noche (mismo delta, escalado por `time_speed`; ver
+    /// [`tick`]).
+    #[tokio::test]
+    async fn world_tick_loop_advances_daynight_when_enabled() {
+        let inner = Arc::new(Inner::new(
+            ServerConfig::with_port(0).with_daynight_enabled(true),
+        ));
+        let task = tokio::spawn(world_tick_loop(Arc::clone(&inner), None));
+        // ≥ 3 periodos de 100 ms: el ciclo debe haber avanzado.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        inner.shutting_down.store(true, Ordering::Relaxed);
+        inner.shutdown.notify_waiters();
+        let _ = timeout(Duration::from_secs(2), task).await;
+        let time = lock_daynight(&inner.daynight).time();
+        assert!(
+            time > 0.0,
+            "el loop debe haber avanzado el ciclo día/noche (obtuvo {time})"
+        );
+    }
+
+    /// Fase 6: con `daynight.enabled` apagado (default), el loop de tick NO
+    /// toca el ciclo día/noche (regresión: comportamiento de las fases 1-5).
+    #[tokio::test]
+    async fn world_tick_loop_keeps_daynight_frozen_when_disabled() {
+        let inner = test_inner(); // daynight off por defecto
+        let task = tokio::spawn(world_tick_loop(Arc::clone(&inner), None));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        inner.shutting_down.store(true, Ordering::Relaxed);
+        inner.shutdown.notify_waiters();
+        let _ = timeout(Duration::from_secs(2), task).await;
+        assert_eq!(
+            lock_daynight(&inner.daynight).time(),
+            0.0,
+            "flag inactivo: el ciclo no avanza"
         );
     }
 

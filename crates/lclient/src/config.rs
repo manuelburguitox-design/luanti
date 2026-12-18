@@ -24,6 +24,19 @@ pub const DEFAULT_PLAYER_NAME: &str = "rust_client";
 /// timeouts mucho menores vía [`ClientConfig::with_read_timeout`].
 pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Timeout de lectura por defecto de [`ClientConfig::login_timeout`]: 10 s.
+///
+/// La respuesta al login (`TOCLIENT_LOGIN_OK` o `TOCLIENT_ACCESS_DENIED`)
+/// puede tardar más que un mensaje cualquiera del bucle normal porque el
+/// servidor verifica las credenciales contra su almacén (`lauth`). Mismo
+/// patrón que [`DEFAULT_READ_TIMEOUT`]: generoso en producción, inyectable en
+/// tests vía [`ClientConfig::with_login_timeout`] (un timeout corto permite
+/// probar el camino de [`Error::LoginTimeout`](crate::Error::LoginTimeout)
+/// sin esperar 10 s).
+///
+/// [`Error::LoginTimeout`]: crate::Error::LoginTimeout
+pub const DEFAULT_LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Versión del formato de serialización que el cliente soporta (la anuncia en
 /// `TOSERVER_INIT.serialization_ver`; C++: `SER_FMT_VER_HIGHEST_READ`).
 ///
@@ -53,8 +66,9 @@ const _: () = assert!(PROTOCOL_VERSION_MIN <= PROTOCOL_VERSION_MAX);
 /// Configuración del cliente headless.
 ///
 /// Por defecto conecta a `127.0.0.1:30000` (puerto de Luanti) como jugador
-/// `"rust_client"`, con un timeout de lectura de 5 s. Los constructores
-/// `with_*` son encadenables.
+/// `"rust_client"`, con un timeout de lectura de 5 s y **sin credenciales**
+/// (flujo de las fases 4-5: servidores con `auth.enabled = false`). Los
+/// constructores `with_*` son encadenables.
 ///
 /// El handshake que usa esta configuración está documentado en
 /// [`Client::connect`](crate::Client::connect).
@@ -73,16 +87,63 @@ pub struct ClientConfig {
     ///
     /// [`Client::read_message`]: crate::Client::read_message
     pub read_timeout: Duration,
+    /// Nombre de usuario para el login opcional post-handshake
+    /// (fase 6, ola 2; se envía en [`lnet::TOSERVER_LOGIN`]).
+    ///
+    /// Semántica: el login SOLO se intenta si [`username`] y [`password`]
+    /// son ambos `Some` (conjunto completo de credenciales vía
+    /// [`ClientConfig::with_credentials`]). Si falta cualquiera de las dos
+    /// (por defecto: ambas son `None`), el cliente NO hace login y se
+    /// comporta exactamente como en las fases 4-5 (servidores con
+    /// `auth.enabled = false`): cero regresiones. Un servidor con auth ON
+    /// rechazará al cliente que no mande login —eso lo aplica el servidor,
+    /// no el cliente—; este campo solo permite que el cliente PUEDA hacerlo.
+    ///
+    /// **Advertencia de seguridad (honestidad documentada)**: la contraseña
+    /// viaja EN CLARO por TCP hasta la fase 7 (SRP-6a/TLS upstream; ver
+    /// `NOTES.md` y [`lnet::ToServerLogin`]). Es el subset Rust↔Rust de la
+    /// ola 2: no activar credenciales en redes no confiables.
+    ///
+    /// [`username`]: ClientConfig::username
+    /// [`password`]: ClientConfig::password
+    pub username: Option<String>,
+    /// Contraseña del login opcional post-handshake (fase 6, ola 2).
+    ///
+    /// Viaja EN CLARO por TCP (ver la advertencia de seguridad de
+    /// [`username`](ClientConfig::username) y [`lnet::ToServerLogin`]): la auth
+    /// upstream es SRP-6a (la contraseña nunca viaja en claro) y SRP-6a/TLS
+    /// es fase 7; este subset es Rust↔Rust. El servidor verifica contra
+    /// `lauth` (en reposo hashea con `sha256(salt||password)`, pero EN LA RED
+    /// no hay protección en tránsito).
+    pub password: Option<String>,
+    /// Timeout de la respuesta al login (`TOCLIENT_LOGIN_OK` /
+    /// `TOCLIENT_ACCESS_DENIED` tras [`lnet::TOSERVER_LOGIN`]). Por defecto
+    /// [`DEFAULT_LOGIN_TIMEOUT`] (10 s). Al expirar, [`Client::connect`]
+    /// devuelve [`Error::LoginTimeout`](crate::Error::LoginTimeout) y la
+    /// conexión queda cerrada (el cliente se descarta).
+    ///
+    /// Separado de [`read_timeout`](Self::read_timeout) porque la etapa de
+    /// login es puntual y el servidor puede tardar en verificar credenciales;
+    /// los tests inyectan un valor corto vía
+    /// [`ClientConfig::with_login_timeout`] para probar el timeout sin
+    /// esperas largas.
+    ///
+    /// [`Error::LoginTimeout`]: crate::Error::LoginTimeout
+    pub login_timeout: Duration,
 }
 
 impl Default for ClientConfig {
     /// Configuración por defecto: `127.0.0.1:30000`, jugador
-    /// `"rust_client"`, timeout de lectura 5 s.
+    /// `"rust_client"`, timeout de lectura 5 s, timeout de login 10 s y
+    /// **sin credenciales** (sin login: flujo de las fases 4-5).
     fn default() -> Self {
         Self {
             server_addr: SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)),
             player_name: DEFAULT_PLAYER_NAME.to_owned(),
             read_timeout: DEFAULT_READ_TIMEOUT,
+            username: None,
+            password: None,
+            login_timeout: DEFAULT_LOGIN_TIMEOUT,
         }
     }
 }
@@ -118,6 +179,34 @@ impl ClientConfig {
         self.read_timeout = read_timeout;
         self
     }
+
+    /// Fija las credenciales del login opcional (fase 6, ola 2) y devuelve la
+    /// configuración para encadenar.
+    ///
+    /// Ambas se fijan JUNTAS a propósito: el login solo se intenta con el
+    /// par completo (ver [`username`](ClientConfig::username)); con este builder es
+    /// imposible dejar un conjunto a medias. **Advertencia de seguridad**: la
+    /// password viaja EN CLARO por TCP hasta la fase 7 (SRP-6a/TLS); ver la
+    /// doc de los campos.
+    pub fn with_credentials(
+        mut self,
+        username: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Self {
+        self.username = Some(username.into());
+        self.password = Some(password.into());
+        self
+    }
+
+    /// Fija el timeout de la respuesta al login y devuelve la configuración
+    /// para encadenar. Útil en tests para probar [`Error::LoginTimeout`]
+    /// (por defecto [`DEFAULT_LOGIN_TIMEOUT`]).
+    ///
+    /// [`Error::LoginTimeout`]: crate::Error::LoginTimeout
+    pub fn with_login_timeout(mut self, login_timeout: Duration) -> Self {
+        self.login_timeout = login_timeout;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -134,12 +223,25 @@ mod tests {
     }
 
     #[test]
+    fn default_has_no_credentials_and_10s_login_timeout() {
+        // Política de la ola 2: SIN credenciales por defecto (el flujo de las
+        // fases 4-5 no cambia); el login es opt-in.
+        let config = ClientConfig::default();
+        assert_eq!(config.username, None);
+        assert_eq!(config.password, None);
+        assert_eq!(config.login_timeout, DEFAULT_LOGIN_TIMEOUT);
+        assert_eq!(DEFAULT_LOGIN_TIMEOUT, Duration::from_secs(10));
+    }
+
+    #[test]
     fn with_port_zero_is_ephemeral() {
         let config = ClientConfig::with_port(0);
         assert_eq!(config.server_addr.port(), 0);
         assert!(config.server_addr.ip().is_loopback());
         // El resto conserva los defaults.
         assert_eq!(config.player_name, DEFAULT_PLAYER_NAME);
+        assert_eq!(config.username, None);
+        assert_eq!(config.password, None);
     }
 
     #[test]
@@ -150,6 +252,24 @@ mod tests {
         assert_eq!(config.server_addr.port(), 1234);
         assert_eq!(config.player_name, "alice");
         assert_eq!(config.read_timeout, Duration::from_millis(250));
+    }
+
+    #[test]
+    fn with_credentials_sets_the_pair_together() {
+        // El builder fija username y password JUNTOS (imposible dejar medias:
+        // el login solo se intenta con el par completo).
+        let config = ClientConfig::default().with_credentials("alice", "s3cret!");
+        assert_eq!(config.username.as_deref(), Some("alice"));
+        assert_eq!(config.password.as_deref(), Some("s3cret!"));
+        // El resto de campos se conserva.
+        assert_eq!(config.player_name, DEFAULT_PLAYER_NAME);
+        assert_eq!(config.login_timeout, DEFAULT_LOGIN_TIMEOUT);
+    }
+
+    #[test]
+    fn with_login_timeout_is_chainable() {
+        let config = ClientConfig::default().with_login_timeout(Duration::from_millis(300));
+        assert_eq!(config.login_timeout, Duration::from_millis(300));
     }
 
     #[test]

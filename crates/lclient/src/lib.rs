@@ -25,6 +25,11 @@
 //! TOSERVER_INIT2 (ACK, lang: None)  --------->
 //!                                              (a partir de aquí el
 //!                                               servidor streamea datos)
+//! TOSERVER_LOGIN (opcional: solo con         -->
+//!   username+password en la config)
+//! <-------------------------------------------  TOCLIENT_LOGIN_OK
+//!                                              (o ACCESS_DENIED: login
+//!                                               rechazado)
 //! ```
 //!
 //! Un `TOCLIENT_ACCESS_DENIED` en cualquier etapa se reporta limpiamente
@@ -72,6 +77,27 @@
 //! `chat.enabled` (apagado por defecto), límite de
 //! [`CHAT_MAX_CONTENT_BYTES`] bytes e identidad del emisor— la aplica el
 //! SERVIDOR; el cliente solo pre-chequea la longitud.
+//!
+//! ## Login opcional y hora del día (fase 6, ola 2)
+//!
+//! Si [`ClientConfig::username`] y [`ClientConfig::password`] están ambos
+//! fijados, [`Client::connect`] envía [`lnet::TOSERVER_LOGIN`] (`0x8004`)
+//! tras `TOSERVER_INIT2` y espera `TOCLIENT_LOGIN_OK` (`0x8005`) o el
+//! rechazo `TOCLIENT_ACCESS_DENIED` (`0x0A`, código
+//! `SERVER_ACCESSDENIED_WRONG_PASSWORD`) con
+//! [`DEFAULT_LOGIN_TIMEOUT`] (10 s; inyectable con
+//! [`ClientConfig::with_login_timeout`]): éxito →
+//! [`Client::authenticated_username`]; rechazo → [`Error::LoginDenied`];
+//! timeout → [`Error::LoginTimeout`]. SIN credenciales el flujo es idéntico
+//! a las fases 4-5 (cero regresiones). **Advertencia de seguridad
+//! (honestidad documentada)**: la password viaja EN CLARO por TCP hasta la
+//! fase 7 (SRP-6a/TLS upstream); subset Rust↔Rust de la ola 2 (ver
+//! [`lnet::ToServerLogin`]).
+//!
+//! El servidor puede difundir [`lnet::TOCLIENT_TIME_OF_DAY`] (`0x8006`,
+//! gateado por `daynight.enabled`): la hora del mundo normalizada
+//! `0.0..=1.0` (`0.5` = mediodía). El cliente la registra al recibirla
+//! ([`Client::daynight_time`]); no afecta al [`Map`] local.
 //!
 //! ## Errores
 //!
@@ -122,8 +148,8 @@ pub mod message;
 
 pub use client::{Client, CHAT_MAX_CONTENT_BYTES};
 pub use config::{
-    ClientConfig, DEFAULT_PLAYER_NAME, DEFAULT_PORT, DEFAULT_READ_TIMEOUT, PROTOCOL_VERSION_MAX,
-    PROTOCOL_VERSION_MIN, SERIALIZATION_VERSION,
+    ClientConfig, DEFAULT_LOGIN_TIMEOUT, DEFAULT_PLAYER_NAME, DEFAULT_PORT, DEFAULT_READ_TIMEOUT,
+    PROTOCOL_VERSION_MAX, PROTOCOL_VERSION_MIN, SERIALIZATION_VERSION,
 };
 pub use error::{Error, Result};
 pub use message::ServerMessage;

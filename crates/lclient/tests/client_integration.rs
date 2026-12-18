@@ -15,6 +15,15 @@
 //!   recibe como `ServerMessage::Chat`; `send_chat` manda
 //!   `TOSERVER_CHAT_MESSAGE` con `sender` = `player_name`; un payload de
 //!   chat corrupto devuelve `Error::Protocol` y cierra la conexión.
+//! * login (fase 6, ola 2): con credenciales el cliente manda
+//!   `TOSERVER_LOGIN` (cabecera BE `0x80 0x04` verificada en el mock) y el
+//!   `TOCLIENT_LOGIN_OK` lo autentica (`authenticated_username`), pudiendo
+//!   recibir mensajes normales después; `TOCLIENT_ACCESS_DENIED` con código
+//!   `SERVER_ACCESSDENIED_WRONG_PASSWORD` → `Error::LoginDenied`; silencio
+//!   tras el login → `Error::LoginTimeout` (timeout corto inyectado). Sin
+//!   credenciales el handshake sigue funcionando IGUAL (regresión) y
+//!   `daynight_time` es `None` hasta recibir un `TOCLIENT_TIME_OF_DAY`
+//!   (cabecera BE `0x80 0x06` verificada en el mock).
 //! * timeouts: servidor mudo tras el handshake → `read_message` devuelve
 //!   `Err(Error::Timeout)` sin colgarse.
 //! * handshake fallido: `TOCLIENT_ACCESS_DENIED` → `Error::AccessDenied`
@@ -31,11 +40,13 @@ use lcore::{NodeId, V3S};
 use lmap::{MapBlock, MapNode};
 use lnet::{
     decode_frame, decode_message, encode_frame, ToClientAccessDenied, ToClientAddNode,
-    ToClientAuthAccept, ToClientBlockData, ToClientChatMessage, ToClientHello, ToClientRemoveNode,
-    ToServerChatMessage, ToServerEditNode, ToServerInit, ToServerInit2,
+    ToClientAuthAccept, ToClientBlockData, ToClientChatMessage, ToClientHello, ToClientLoginOk,
+    ToClientRemoveNode, ToClientTimeOfDay, ToServerChatMessage, ToServerEditNode, ToServerInit,
+    ToServerInit2, ToServerLogin, SERVER_ACCESSDENIED_WRONG_PASSWORD,
     SERVER_ACCESSDENIED_WRONG_VERSION, TOCLIENT_ACCESS_DENIED, TOCLIENT_ADDNODE,
     TOCLIENT_AUTH_ACCEPT, TOCLIENT_BLOCKDATA, TOCLIENT_CHAT_MESSAGE, TOCLIENT_HELLO,
-    TOCLIENT_REMOVENODE, TOSERVER_CHAT_MESSAGE, TOSERVER_EDIT_NODE, TOSERVER_INIT, TOSERVER_INIT2,
+    TOCLIENT_LOGIN_OK, TOCLIENT_REMOVENODE, TOCLIENT_TIME_OF_DAY, TOSERVER_CHAT_MESSAGE,
+    TOSERVER_EDIT_NODE, TOSERVER_INIT, TOSERVER_INIT2, TOSERVER_LOGIN,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -617,6 +628,331 @@ async fn corrupted_chat_payload_is_protocol_error() {
     assert!(
         !client.is_connected(),
         "el error de lectura cierra la conexión (frame posiblemente parcial)"
+    );
+
+    server.await.expect("la tarea del mock terminó sin pánico");
+}
+
+// ---------------------------------------------------------------------------
+// Fase 6 (ola 2): login opcional y hora del día
+// ---------------------------------------------------------------------------
+
+/// Login exitoso: con credenciales, el cliente manda `TOSERVER_LOGIN`
+/// (cabecera big-endian `0x80 0x04` verificada en el mock) tras el handshake;
+/// el mock responde `TOCLIENT_LOGIN_OK` (`0x8005`) y el cliente queda
+/// autenticado (`authenticated_username() == Some`), pudiendo recibir mensajes
+/// normales después (aquí, un `TOCLIENT_TIME_OF_DAY`).
+#[tokio::test]
+async fn login_success_authenticates_client_and_session_continues() {
+    let (listener, addr) = bind_mock().await;
+    let (tx, rx) = oneshot::channel::<ToServerLogin>();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.expect("accept del mock");
+        mock_handshake(&mut stream, 7, 0, "alice").await;
+
+        // El siguiente frame debe ser el login (0x8004). Se verifica la
+        // cabecera big-endian de la extensión ANTES de decodificar (mismo
+        // patrón que los tests de cable de lnet).
+        let frame = read_frame(&mut stream).await.expect("mock: leer login");
+        assert_eq!(
+            &frame[..2],
+            &[0x80, 0x04],
+            "la cabecera BE de TOSERVER_LOGIN (0x8004) debe ser 0x80 0x04"
+        );
+        let (cmd, payload) = decode_frame(&frame).expect("mock: separar frame");
+        assert_eq!(cmd, TOSERVER_LOGIN);
+        let login: ToServerLogin = decode_message(&payload).expect("mock: decodificar login");
+        tx.send(login).expect("mock: notificar al test");
+
+        // Acepta el login con el username AUTENTICADO (lo fija el servidor).
+        let ok = ToClientLoginOk {
+            username: "alice".to_owned(),
+        };
+        let frame = encode_frame(TOCLIENT_LOGIN_OK, &ok).expect("codificar LOGIN_OK");
+        assert_eq!(
+            &frame[..2],
+            &[0x80, 0x05],
+            "la cabecera BE de TOCLIENT_LOGIN_OK (0x8005) debe ser 0x80 0x05"
+        );
+        write_frame(&mut stream, &frame)
+            .await
+            .expect("enviar LOGIN_OK");
+
+        // Mensaje normal posterior al login: hora del mundo (0x8006).
+        let tod = ToClientTimeOfDay { time: 0.5 };
+        let frame = encode_frame(TOCLIENT_TIME_OF_DAY, &tod).expect("codificar TIME_OF_DAY");
+        write_frame(&mut stream, &frame)
+            .await
+            .expect("enviar TIME_OF_DAY");
+        // Al terminar la tarea el stream se suelta: el cliente ve EOF en la
+        // siguiente lectura (los bytes ya escritos llegan antes que el FIN).
+    });
+
+    let config = ClientConfig::new(addr)
+        .with_player_name("alice")
+        .with_credentials("alice", "s3cret!")
+        .with_read_timeout(Duration::from_secs(5));
+    let mut client = Client::connect(config)
+        .await
+        .expect("handshake + login con el mock deben completar");
+    assert!(client.is_connected());
+    assert_eq!(
+        client.authenticated_username(),
+        Some("alice"),
+        "el login exitoso autentica al cliente"
+    );
+    // El TIME_OF_DAY aún no se ha leído: la hora sigue siendo None.
+    assert_eq!(client.daynight_time(), None);
+
+    // El login llegó al mock con las credenciales configuradas.
+    let received = tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("el login debe llegar sin timeout")
+        .expect("el canal del mock debe estar abierto");
+    assert_eq!(received.username, "alice");
+    assert_eq!(received.password, "s3cret!");
+
+    // Mensajes normales después del login: el TIME_OF_DAY del mock.
+    let msg = client
+        .read_message()
+        .await
+        .expect("TIME_OF_DAY después del login");
+    assert!(
+        matches!(msg, ServerMessage::TimeOfDay(ref t) if t.time == 0.5),
+        "se esperaba TimeOfDay(0.5), got {msg}"
+    );
+    client
+        .apply_message(&msg)
+        .expect("apply_message con TimeOfDay debe ser Ok");
+    assert_eq!(
+        client.daynight_time(),
+        Some(0.5),
+        "la hora queda registrada al recibir el mensaje"
+    );
+
+    server.await.expect("la tarea del mock terminó sin pánico");
+}
+
+/// Login rechazado: el mock responde `TOCLIENT_ACCESS_DENIED` con código
+/// `SERVER_ACCESSDENIED_WRONG_PASSWORD` (0) → `connect` falla con el error
+/// tipado `Error::LoginDenied` (código + razón del servidor), sin pánico.
+#[tokio::test]
+async fn login_denied_wrong_password_is_typed_error() {
+    let (listener, addr) = bind_mock().await;
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.expect("accept del mock");
+        mock_handshake(&mut stream, 7, 0, "alice").await;
+
+        // Leer el TOSERVER_LOGIN del cliente.
+        let frame = read_frame(&mut stream).await.expect("mock: leer login");
+        let (cmd, _) = decode_frame(&frame).expect("mock: separar frame");
+        assert_eq!(cmd, TOSERVER_LOGIN, "el login llega tras INIT2");
+
+        // Rechazo: ACCESS_DENIED con WRONG_PASSWORD (código 0; semántica
+        // upstream de la verificación fallida, ver lnet::TOSERVER_LOGIN).
+        let denied = ToClientAccessDenied {
+            code: SERVER_ACCESSDENIED_WRONG_PASSWORD,
+            reason: "Invalid password".to_owned(),
+            reconnect: false,
+        };
+        let frame = encode_frame(TOCLIENT_ACCESS_DENIED, &denied).expect("codificar DENIED");
+        write_frame(&mut stream, &frame)
+            .await
+            .expect("enviar DENIED");
+        // Cierre limpio al terminar la tarea.
+    });
+
+    let config = ClientConfig::new(addr)
+        .with_player_name("alice")
+        .with_credentials("alice", "wrong!")
+        .with_read_timeout(Duration::from_secs(5));
+    let err = Client::connect(config)
+        .await
+        .expect_err("login rechazado → connect debe fallar limpiamente");
+    match err {
+        Error::LoginDenied { code, reason } => {
+            assert_eq!(code, SERVER_ACCESSDENIED_WRONG_PASSWORD);
+            assert_eq!(reason, "Invalid password");
+        }
+        other => panic!("se esperaba LoginDenied, got {other:?}"),
+    }
+
+    server.await.expect("la tarea del mock terminó sin pánico");
+}
+
+/// Timeout de login: el mock completa el handshake y recibe el
+/// `TOSERVER_LOGIN`, pero NO responde → `connect` falla con
+/// `Error::LoginTimeout` tras el `login_timeout` inyectado (300 ms; el valor
+/// de producción es 10 s — `DEFAULT_LOGIN_TIMEOUT`— y sería innecesariamente
+/// lento en tests).
+#[tokio::test]
+async fn login_timeout_is_typed_error() {
+    let (listener, addr) = bind_mock().await;
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.expect("accept del mock");
+        mock_handshake(&mut stream, 7, 0, DEFAULT_PLAYER_NAME).await;
+
+        // Leer el login del cliente (sí lo envió) y guardar silencio.
+        let frame = read_frame(&mut stream).await.expect("mock: leer login");
+        let (cmd, _) = decode_frame(&frame).expect("mock: separar frame");
+        assert_eq!(cmd, TOSERVER_LOGIN);
+        // Silencio absoluto: el mock mantiene la conexión abierta un rato
+        // (el test aborta la tarea al terminar).
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+
+    // Credenciales SÍ requeridas: sin el par completo, `connect` salta la
+    // etapa de login por diseño (flujo de las fases 4-5) y nunca llegaría el
+    // timeout que este test exercise. El mock espera recibir `TOSERVER_LOGIN`
+    // (lo assert-ea abajo) y guardarse silencio → `LoginTimeout`.
+    let config = ClientConfig::new(addr)
+        .with_credentials("alice", "s3cret!")
+        .with_read_timeout(Duration::from_secs(5))
+        .with_login_timeout(Duration::from_millis(300));
+    let started = Instant::now();
+    let err = Client::connect(config)
+        .await
+        .expect_err("sin respuesta al login → connect debe fallar");
+    assert!(
+        matches!(err, Error::LoginTimeout(d) if d == Duration::from_millis(300)),
+        "debe ser LoginTimeout con el timeout configurado, got {err:?}"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(200),
+        "debe esperar al menos el login_timeout configurado"
+    );
+
+    server.abort(); // no esperar los 30 s de silencio del mock
+}
+
+/// Regresión (sin credenciales): el handshake completo sigue funcionando
+/// IGUAL que en las fases 4-5 (INIT → HELLO + AUTH_ACCEPT → INIT2, sin
+/// `TOSERVER_LOGIN`), y `daynight_time()` es `None` hasta recibir un
+/// `TOCLIENT_TIME_OF_DAY`.
+#[tokio::test]
+async fn handshake_without_credentials_is_unchanged() {
+    let (listener, addr) = bind_mock().await;
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.expect("accept del mock");
+        mock_handshake(&mut stream, 7, 0xBEEF, DEFAULT_PLAYER_NAME).await;
+        // Centinela: comando desconocido (0x7777) para que el bucle del test
+        // pare. Si el cliente hubiera mandado un TOSERVER_LOGIN inesperado,
+        // mock_handshake ya lo habría detectado (lee INIT2 y termina).
+        write_frame(&mut stream, &[0x77, 0x77, 0xDE, 0xAD])
+            .await
+            .expect("enviar centinela");
+    });
+
+    // Sin credenciales (defaults): flujo idéntico a las fases 4-5.
+    let config = ClientConfig::new(addr).with_read_timeout(Duration::from_secs(5));
+    let mut client = Client::connect(config)
+        .await
+        .expect("handshake sin credenciales debe completar");
+    assert!(client.is_connected());
+    assert_eq!(
+        client.authenticated_username(),
+        None,
+        "sin login, nadie está autenticado"
+    );
+    assert_eq!(
+        client.daynight_time(),
+        None,
+        "sin TOCLIENT_TIME_OF_DAY recibido, no hay hora del mundo"
+    );
+    // Los datos del handshake quedan accesible como siempre (regresión).
+    assert!(client.hello().is_some());
+    assert!(client.auth_accept().is_some());
+
+    // El bucle de recepción sigue funcionando igual (centinela Unknown).
+    let msg = client.read_message().await.expect("centinela del mock");
+    assert!(matches!(msg, ServerMessage::Unknown(0x7777)));
+    client
+        .apply_message(&msg)
+        .expect("apply_message con Unknown debe ser Ok");
+
+    server.await.expect("la tarea del mock terminó sin pánico");
+}
+
+/// `TOCLIENT_TIME_OF_DAY` (0x8006): el mock envía la hora con la cabecera
+/// big-endian de extensión verificada (`0x80 0x06`, mismo patrón que los
+/// tests de cable de chat/edición) y `daynight_time()` refleja el valor;
+/// `apply_message` no lo toca (no hay estado de mundo que aplicar).
+#[tokio::test]
+async fn time_of_day_updates_daynight_time() {
+    let (listener, addr) = bind_mock().await;
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.expect("accept del mock");
+        mock_handshake(&mut stream, 7, 0, DEFAULT_PLAYER_NAME).await;
+
+        // Mediodía (0.5).
+        let tod = ToClientTimeOfDay { time: 0.5 };
+        let frame = encode_frame(TOCLIENT_TIME_OF_DAY, &tod).expect("codificar TIME_OF_DAY");
+        assert_eq!(
+            &frame[..2],
+            &[0x80, 0x06],
+            "la cabecera BE de TOCLIENT_TIME_OF_DAY (0x8006) debe ser 0x80 0x06"
+        );
+        write_frame(&mut stream, &frame)
+            .await
+            .expect("enviar TIME_OF_DAY");
+
+        // Medianoche (0.0): el segundo mensaje actualiza el valor registrado.
+        let tod = ToClientTimeOfDay { time: 0.0 };
+        let frame = encode_frame(TOCLIENT_TIME_OF_DAY, &tod).expect("codificar TIME_OF_DAY");
+        write_frame(&mut stream, &frame)
+            .await
+            .expect("enviar TIME_OF_DAY 2");
+        // Al terminar la tarea el stream se suelta: el cliente ve EOF.
+    });
+
+    let config = ClientConfig::new(addr).with_read_timeout(Duration::from_secs(5));
+    let mut client = Client::connect(config)
+        .await
+        .expect("handshake con el mock");
+    assert_eq!(
+        client.daynight_time(),
+        None,
+        "aún no se recibió ningún TOCLIENT_TIME_OF_DAY"
+    );
+
+    let msg = client
+        .read_message()
+        .await
+        .expect("TIME_OF_DAY 0.5 del mock");
+    assert!(
+        matches!(msg, ServerMessage::TimeOfDay(ref t) if t.time == 0.5),
+        "se esperaba TimeOfDay(0.5), got {msg}"
+    );
+    client
+        .apply_message(&msg)
+        .expect("apply_message con TimeOfDay debe ser Ok (no toca el Map)");
+    assert_eq!(
+        client.daynight_time(),
+        Some(0.5),
+        "daynight_time refleja el valor recibido"
+    );
+    assert_eq!(
+        client.world().block_count(),
+        0,
+        "TimeOfDay no añade bloques al mundo local"
+    );
+
+    let msg = client
+        .read_message()
+        .await
+        .expect("TIME_OF_DAY 0.0 del mock");
+    client
+        .apply_message(&msg)
+        .expect("apply_message con TimeOfDay debe ser Ok");
+    assert_eq!(
+        client.daynight_time(),
+        Some(0.0),
+        "el segundo mensaje actualiza la hora registrada"
     );
 
     server.await.expect("la tarea del mock terminó sin pánico");

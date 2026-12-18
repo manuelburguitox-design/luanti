@@ -149,6 +149,67 @@ pub struct ChatSettings {
     pub enabled: bool,
 }
 
+/// Sección `[auth]`: login de jugadores (fase 6, ola 2).
+///
+/// Default: [`enabled`](AuthSettings::enabled) = `false` — política del
+/// propietario: opt-in.
+///
+/// **Advertencia de seguridad (honestidad por encima de todo)**: con
+/// `auth.enabled = true` la contraseña viaja EN CLARO por TCP hasta la fase 7
+/// (SRP-6a/TLS, como hace el Luanti upstream). En reposo `lauth` hashea con
+/// `sha256(salt||password)`, pero el cable de la ola 2 no cifra. No activar en
+/// redes no confiables.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AuthSettings {
+    /// Exigir login (`TOSERVER_LOGIN`) tras el handshake antes de permitir
+    /// edición/chat.
+    ///
+    /// Default: `false` (opt-in). El `Default` derivado produce exactamente
+    /// ese valor: la política documentada coincide con el valor derivado
+    /// (clippy::derivable_impls).
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+/// Sección `[daynight]`: ciclo día/noche del mundo (fase 6, ola 2).
+///
+/// Default: [`enabled`](DayNightSettings::enabled) = `false` — política del
+/// propietario: opt-in.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct DayNightSettings {
+    /// Activar el ciclo día/noche (`llight::DayNightCycle` en el loop de
+    /// tick del servidor + difusión `TOCLIENT_TIME_OF_DAY`).
+    ///
+    /// Default: `false` (opt-in).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Minutos de juego por minuto real (ajuste upstream `time_speed`,
+    /// `src/defaultsettings.cpp`: `72`). Con `72`, un día de mundo dura
+    /// 1200 s reales (20 min), ver el análisis de `llight::daynight`.
+    ///
+    /// Default: `72`. El default de serde apunta a `default_time_speed`
+    /// (valor de política; el del tipo sería 0 — un día instantáneo).
+    #[serde(default = "default_time_speed")]
+    pub time_speed: u32,
+}
+
+/// Default de serde para `DayNightSettings::time_speed` (fuente única del
+/// valor de política; espeja `time_speed = 72` de upstream).
+fn default_time_speed() -> u32 {
+    72
+}
+
+impl Default for DayNightSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            time_speed: default_time_speed(),
+        }
+    }
+}
+
 /// Sección `[mods]`: runtime de mods.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
@@ -159,6 +220,19 @@ pub struct ModsSettings {
     /// (valor de política; el del tipo sería vacío).
     #[serde(default = "default_mods_dir")]
     pub dir: String,
+    /// Runtime de scripts: `"luau"` (default) o `"wasm"` (fase 6, ola 2).
+    ///
+    /// Con `"wasm"` los mods con scripts `.wasm` se ejecutan en
+    /// `lmods::WasmRuntime` (wasmtime); los `.lua` de un mod se reportan
+    /// como incompatibles con el runtime elegido (se loguean y se salta,
+    /// sin tumbar el servidor). Un valor desconocido degrada a `"luau"`
+    /// con un warning (decisión de `lserver`, la única fuente de verdad
+    /// del runtime en ejecución).
+    ///
+    /// Default: `"luau"`. El default de serde apunta a
+    /// `default_mod_runtime` (valor de política).
+    #[serde(default = "default_mod_runtime")]
+    pub runtime: String,
 }
 
 /// Default de serde para `ModsSettings::dir` (fuente única del valor de
@@ -167,17 +241,24 @@ fn default_mods_dir() -> String {
     "mods".to_string()
 }
 
+/// Default de serde para `ModsSettings::runtime` (fuente única del valor de
+/// política).
+fn default_mod_runtime() -> String {
+    "luau".to_string()
+}
+
 impl Default for ModsSettings {
     fn default() -> Self {
         Self {
             dir: default_mods_dir(),
+            runtime: default_mod_runtime(),
         }
     }
 }
 
 /// Configuración completa del motor: la raíz del archivo `luanti.toml`.
 ///
-/// Las cinco secciones son opcionales ([`serde(default)]` a nivel de
+/// Las siete secciones son opcionales ([`serde(default)]` a nivel de
 /// struct Y de campo): un TOML vacío o con secciones a medias parsea y
 /// rellena con los [`Default`](Settings::default) documentados.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -198,6 +279,15 @@ pub struct Settings {
     /// Sección `[chat]`.
     #[serde(default)]
     pub chat: ChatSettings,
+
+    /// Sección `[auth]` (fase 6, ola 2; opt-in, ver la advertencia de
+    /// seguridad de [`AuthSettings`]).
+    #[serde(default)]
+    pub auth: AuthSettings,
+
+    /// Sección `[daynight]` (fase 6, ola 2; opt-in).
+    #[serde(default)]
+    pub daynight: DayNightSettings,
 
     /// Sección `[mods]`.
     #[serde(default)]
@@ -292,8 +382,9 @@ const EXAMPLE_HEADER: &str = "\
 # Luanti — configuración del motor (formato TOML)
 #
 # Archivo de EJEMPLO con los valores por defecto. Cualquier
-# sección ([server], [world], [lighting], [chat], [mods]) o
-# campo ausente usa su default documentado abajo.
+# sección ([server], [world], [lighting], [chat], [auth],
+# [daynight], [mods]) o campo ausente usa su default
+# documentado abajo.
 #
 # POLÍTICA DEL PROYECTO (fase 5 de NOTES.md): toda
 # funcionalidad nueva viene APAGADA por defecto (opt-in).
@@ -301,9 +392,14 @@ const EXAMPLE_HEADER: &str = "\
 #   - world.save_enabled = true  → persistencia del mapa
 #   - lighting.enabled   = true  → iluminación completa
 #   - chat.enabled       = true  → chat por cable
+#   - auth.enabled       = true  → login de jugadores
+#     (OJO: la contraseña viaja EN CLARO por TCP hasta la
+#      fase 7 / SRP-6a+TLS; no activar en redes no confiables)
+#   - daynight.enabled   = true  → ciclo día/noche
 #
 # Campos principales: server.bind_addr, world.seed,
-# world.gen_radius, world.world_dir, mods.dir.
+# world.gen_radius, world.world_dir, daynight.time_speed,
+# mods.dir, mods.runtime (\"luau\" o \"wasm\").
 # ============================================================
 ";
 
@@ -373,8 +469,14 @@ mod tests {
             },
             lighting: LightingSettings { enabled: true },
             chat: ChatSettings { enabled: true },
+            auth: AuthSettings { enabled: true },
+            daynight: DayNightSettings {
+                enabled: true,
+                time_speed: 144,
+            },
             mods: ModsSettings {
                 dir: "mis_mods".to_string(),
+                runtime: "wasm".to_string(),
             },
         }
     }
@@ -397,6 +499,14 @@ mod tests {
             !s.chat.enabled,
             "chat.enabled debe ser false por defecto (política opt-in)"
         );
+        assert!(
+            !s.auth.enabled,
+            "auth.enabled debe ser false por defecto (política opt-in)"
+        );
+        assert!(
+            !s.daynight.enabled,
+            "daynight.enabled debe ser false por defecto (política opt-in)"
+        );
 
         // Resto de defaults documentados en el contrato.
         assert_eq!(s.server.bind_addr, "127.0.0.1:30000");
@@ -404,6 +514,8 @@ mod tests {
         assert_eq!(s.world.gen_radius, 2);
         assert_eq!(s.world.world_dir, "world");
         assert_eq!(s.mods.dir, "mods");
+        assert_eq!(s.mods.runtime, "luau");
+        assert_eq!(s.daynight.time_speed, 72);
 
         // Nombre del archivo de configuración del contrato.
         assert_eq!(DEFAULT_CONFIG_PATH, "luanti.toml");
@@ -425,7 +537,7 @@ mod tests {
         let path = temp_path("partial-section");
         let _guard = TempFile(path.clone());
 
-        // Solo [server]: las otras cuatro secciones deben quedar en sus
+        // Solo [server]: las otras seis secciones deben quedar en sus
         // defaults completos.
         fs::write(&path, "[server]\nbind_addr = \"0.0.0.0:1234\"\n").expect("escribir");
         let s = Settings::load(&path).expect("TOML parcial debe parsear");
@@ -434,6 +546,8 @@ mod tests {
         assert_eq!(s.world, WorldSettings::default());
         assert_eq!(s.lighting, LightingSettings::default());
         assert_eq!(s.chat, ChatSettings::default());
+        assert_eq!(s.auth, AuthSettings::default());
+        assert_eq!(s.daynight, DayNightSettings::default());
         assert_eq!(s.mods, ModsSettings::default());
     }
 
@@ -454,6 +568,8 @@ mod tests {
         assert_eq!(s.server, ServerSettings::default());
         assert_eq!(s.lighting, LightingSettings::default());
         assert_eq!(s.chat, ChatSettings::default());
+        assert_eq!(s.auth, AuthSettings::default());
+        assert_eq!(s.daynight, DayNightSettings::default());
         assert_eq!(s.mods, ModsSettings::default());
 
         // Documento vacío: TODO son defaults (ningún campo obligatorio).

@@ -46,25 +46,49 @@
 //!   * `save_enabled`: [`crate::persistence`] carga el mundo de
 //!     [`ServerConfig::world_dir`] al arrancar y lo guarda al apagar (antes
 //!     del shutdown de mods). Con el flag apagado, cero escrituras en disco.
+//! * **Fase 6 (ola 2) — login, día/noche, metadatos y runtime de mods**:
+//!   * `auth_enabled`: tras el `TOSERVER_INIT2` el servidor espera un
+//!     [`TOSERVER_LOGIN`] (timeout [`DEFAULT_LOGIN_TIMEOUT`]) y verifica las
+//!     credenciales contra [`lauth::AuthManager`] (usuario desconocido →
+//!     auto-registro; fallo → [`TOCLIENT_ACCESS_DENIED`]
+//!     `SERVER_ACCESSDENIED_WRONG_PASSWORD` + cierre; éxito →
+//!     [`TOCLIENT_LOGIN_OK`]). Antes del login las acciones
+//!     (edición/chat) se descartan con log. **La password viaja EN CLARO por
+//!     TCP hasta la fase 7 (SRP-6a/TLS)**; en reposo `lauth` hashea con
+//!     `sha256(salt||password)`.
+//!   * `daynight_enabled`: el loop de tick ([`crate::timers`]) avanza un
+//!     [`DayNightCycle`] con `dtime * (time_speed / 72.0)` y la hora se
+//!     difunde como [`TOCLIENT_TIME_OF_DAY`] (al terminar el streaming de
+//!     cada conexión + cada [`TIME_OF_DAY_BROADCAST_INTERVAL`]); accessor
+//!     [`Server::daynight_time`].
+//!   * Ediciones que eliminan un nodo (contenido `"air"`) limpian los
+//!     metadatos de la posición (comportamiento verificado de upstream
+//!     `src/map.cpp`: `removeNodeAndUpdate` → `removeNodeMetadata`); ver
+//!     [`apply_node`].
+//!   * `mod_runtime`: selección del backend de scripts de los mods
+//!     (módulo interno `crate::mods`).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
 
 use lcore::{Error, NodeId, Result, MAP_BLOCK_SIZE, V3F, V3S};
-use llight::SunlightMask;
+use llight::{DayNightCycle, SunlightMask};
 use lmap::{ContentDefinitions, Map, MapBlock, MapNode, NodeTimers};
 use lnet::{
     command_name, decode_frame, decode_message, encode_frame, ToClientAccessDenied,
-    ToClientAddNode, ToClientAuthAccept, ToClientChatMessage, ToClientHello, ToServerChatMessage,
-    ToServerEditNode, ToServerInit, ToServerInit2, AUTH_MECHANISM_NONE,
+    ToClientAddNode, ToClientAuthAccept, ToClientChatMessage, ToClientHello, ToClientLoginOk,
+    ToClientTimeOfDay, ToServerChatMessage, ToServerEditNode, ToServerInit, ToServerInit2,
+    ToServerLogin, AUTH_MECHANISM_NONE, SERVER_ACCESSDENIED_WRONG_PASSWORD,
     SERVER_ACCESSDENIED_WRONG_VERSION, TOCLIENT_ACCESS_DENIED, TOCLIENT_ADDNODE,
-    TOCLIENT_AUTH_ACCEPT, TOCLIENT_CHAT_MESSAGE, TOCLIENT_HELLO, TOSERVER_CHAT_MESSAGE,
-    TOSERVER_EDIT_NODE, TOSERVER_INIT, TOSERVER_INIT2,
+    TOCLIENT_AUTH_ACCEPT, TOCLIENT_CHAT_MESSAGE, TOCLIENT_HELLO, TOCLIENT_LOGIN_OK,
+    TOCLIENT_TIME_OF_DAY, TOSERVER_CHAT_MESSAGE, TOSERVER_EDIT_NODE, TOSERVER_INIT, TOSERVER_INIT2,
+    TOSERVER_LOGIN,
 };
 use lworldgen::{TerrainGenerator, WorldGenSettings};
-use tokio::net::tcp::OwnedWriteHalf;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, oneshot, Notify};
 use tracing::{debug, error, info, warn};
@@ -109,6 +133,20 @@ pub(crate) fn lock_sunlight(
     sunlight: &Mutex<HashMap<V3S, SunlightMask>>,
 ) -> MutexGuard<'_, HashMap<V3S, SunlightMask>> {
     lock_shared("luz solar", sunlight)
+}
+
+/// Bloquea el ciclo día/noche del mundo, recuperándose de un veneno
+/// (fase 6).
+///
+/// Elección de sincronización documentada: `Mutex` y no atómico. El ciclo
+/// ([`DayNightCycle`], un `f32` `Copy`) lo comparten el loop de tick (lo
+/// avanza cada 100 ms) y las conexiones (leen la hora para difundirla y
+/// [`Server::daynight_time`]); la contención es despreciable (locks de
+/// nanosegundos sin `.await` dentro) y un atómico obligaría a codificar el
+/// `f32` a mano (`to_bits`/`from_bits`) sin beneficio real. Misma política
+/// que `map`/`timers`/`sunlight`: lock corto, veneno recuperado.
+pub(crate) fn lock_daynight(daynight: &Mutex<DayNightCycle>) -> MutexGuard<'_, DayNightCycle> {
+    lock_shared("ciclo día/noche", daynight)
 }
 
 /// Bloquea un bloque para lectura, recuperándose de un veneno.
@@ -184,6 +222,21 @@ pub(crate) struct Inner {
     /// escaneando el espacio de `NodeId` una sola vez al crear el `Inner`
     /// (ver [`build_content_names`]).
     pub(crate) content_names: HashMap<String, NodeId>,
+    /// Registro de autenticación de jugadores (fase 6, gate
+    /// [`ServerConfig::auth_enabled`]): lo usan [`wait_for_login`] y
+    /// [`check_login`] en la etapa de login de cada conexión.
+    /// [`lauth::AuthManager`] es `Send + Sync` (estado interior detrás de su
+    /// propio `Mutex` con veneno recuperado; `Clone` comparte el estado),
+    /// así que el `Arc` se comparte entre todas las tareas de conexión sin
+    /// lock exterior. En memoria únicamente (sin persistencia en fase 6).
+    pub(crate) auth: Arc<lauth::AuthManager>,
+    /// Ciclo día/noche del mundo (fase 6, gate
+    /// [`ServerConfig::daynight_enabled`]): lo avanza el loop de tick
+    /// ([`crate::timers::tick`] con `dtime * time_speed / 72.0`) y lo leen
+    /// las conexiones para difundir [`TOCLIENT_TIME_OF_DAY`] y
+    /// [`Server::daynight_time`]. Detrás de `Mutex` (ver [`lock_daynight`]:
+    /// elección de sincronización documentada).
+    pub(crate) daynight: Mutex<DayNightCycle>,
 }
 
 /// Capacidad del canal de difusión de frames (fase 4), en frames por
@@ -196,6 +249,33 @@ pub(crate) struct Inner {
 /// loguea (los frames más viejos se pierden para ÉSE cliente; el mundo del
 /// servidor manda).
 pub(crate) const BROADCAST_CAPACITY: usize = 128;
+
+/// Tiempo máximo que el servidor espera el `TOSERVER_LOGIN` tras el
+/// `TOSERVER_INIT2` (fase 6, gate [`ServerConfig::auth_enabled`]).
+///
+/// Subset propio: el handshake SRP upstream no tiene un "timeout de login"
+/// explícito en el servidor dedicado (la conexión SRP vive hasta que el
+/// cliente termina o el servidor la cierra), así que este subset fija una
+/// constante documentada y conservadora: 10 segundos dan margen a un cliente
+/// humano que teclea la contraseña (el cliente headless de `lclient` manda el
+/// login de inmediato). Vencido el plazo: loguea (`warn`) y cierra la
+/// conexión (nunca pánico). Durante la espera, `TOSERVER_EDIT_NODE` y
+/// `TOSERVER_CHAT_MESSAGE` se descartan con log (denegación silenciosa
+/// para el cliente, política de la fase 4) y cualquier otro comando fuera de
+/// etapa cierra la conexión.
+pub(crate) const DEFAULT_LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Intervalo de difusión periódica de `TOCLIENT_TIME_OF_DAY` (fase 6, gate
+/// [`ServerConfig::daynight_enabled`]).
+///
+/// El loop de tick ([`crate::timers::world_tick_loop`]) difunde la hora del
+/// mundo a los clientes conectados cada 30 segundos (constante documentada:
+/// suficiente para que un cliente nuevo o rezagado converja pronto, y barata
+/// —un frame de 8 bytes por suscriptor—). Además de esta difusión
+/// periódica, cada conexión recibe la hora al terminar el streaming de su
+/// spawn (ver [`serve_client`]). La hora viaja normalizada a `0.0..=1.0`
+/// (`0.5` = mediodía; ver [`lnet::ToClientTimeOfDay`]).
+pub(crate) const TIME_OF_DAY_BROADCAST_INTERVAL: Duration = Duration::from_secs(30);
 
 impl Inner {
     /// Construye el estado compartido: registra los contenidos de mundo y
@@ -226,6 +306,12 @@ impl Inner {
             sunlight: Mutex::new(HashMap::new()),
             broadcast,
             content_names,
+            // Fase 6: registro de auth vacío (los jugadores se auto-registran
+            // en su primer login con auth.enabled; sin persistencia en fase 6)
+            // y ciclo día/noche en medianoche (el loop de tick lo avanza si
+            // daynight.enabled).
+            auth: Arc::new(lauth::AuthManager::new()),
+            daynight: Mutex::new(DayNightCycle::new()),
         }
     }
 }
@@ -296,6 +382,16 @@ pub(crate) fn resolve_content(inner: &Inner, content: &str) -> Option<NodeId> {
     inner.content_names.get(content).copied()
 }
 
+/// ¿Es `id` el contenido `"air"` del registro del servidor? (fase 6)
+///
+/// `"air"` lo registra [`lworldgen::register_contents`]
+/// ([`lworldgen::ID_AIR`]); si no estuviera registrado (imposible en la
+/// práctica), la comparación da `false` y no se limpia nada (default seguro:
+/// los metadatos se conservan).
+fn is_air_content(inner: &Inner, id: NodeId) -> bool {
+    inner.content_names.get("air") == Some(&id)
+}
+
 /// Aplica `id` como contenido del nodo en la posición absoluta `pos`.
 ///
 /// Crea el bloque si falta (`get_or_create_block`) y escribe el nodo bajo el
@@ -310,10 +406,36 @@ pub(crate) fn resolve_content(inner: &Inner, content: &str) -> Option<NodeId> {
 /// ANTES de difundir `TOCLIENT_ADDNODE` o serializar el bloque), así todo
 /// consumidor posterior del mapa ve `param1` al día. Con el flag apagado
 /// (default) `param1` no se toca: comportamiento de las fases 3-4.
+///
+/// Fase 6 — metadatos al eliminar un nodo (decisión verificada en upstream,
+/// `AGENTS.md` §4): cuando el contenido aplicado es `"air"` (la edición
+/// elimina/cava el nodo), se limpian TODOS los metadatos de `pos` con
+/// [`Map::clear_metadata`], ANTES de escribir el nodo. Fuente: `src/map.cpp`
+/// de luanti-org/luanti (master, consultado el 2026-12-17):
+/// `Map::removeNodeAndUpdate(p, modified_blocks)` se implementa como
+/// `addNodeAndUpdate(p, MapNode(CONTENT_AIR), modified_blocks, true)` —el
+/// último argumento es `remove_metadata`— y `Map::addNodeAndUpdate` ejecuta
+/// `if (remove_metadata) { removeNodeMetadata(p); }` antes de escribir el
+/// nodo; `Map::removeNodeMetadata` borra los metadatos de la posición en el
+/// bloque. Este subset espeja ese orden (limpiar → escribir).
+///
+/// Subset documentado: solo la eliminación (contenido `"air"`) limpia
+/// metadatos; reemplazar un nodo por OTRO contenido no los borra aquí (el
+/// camino de colocación de upstream, `Map::addNodeWithEvent`, recibe
+/// `remove_metadata` del llamador según el evento `MEET_ADDNODE`/
+/// `MEET_SWAPNODE`; fuera del alcance de la ola 2). Los metadatos NO se
+/// difunden a los clientes por cable (decisión ya tomada y documentada en
+/// `NOTES.md`: upstream tampoco los difunde en este subset).
 pub(crate) fn apply_node(inner: &Inner, pos: V3S, id: NodeId) {
     let (block_pos, local) = split_node_position(pos);
+    // Fase 6: la eliminación de nodo (contenido "air") limpia los metadatos
+    // de la posición, como upstream (ver la doc de la función: src/map.cpp).
+    let clear_metadata = is_air_content(inner, id);
     let block = {
         let mut map = lock_map(&inner.map);
+        if clear_metadata {
+            map.clear_metadata(pos);
+        }
         map.get_or_create_block(block_pos)
     };
     let mut guard = write_block(&block);
@@ -398,6 +520,39 @@ pub(crate) fn broadcast_chat(inner: &Inner, sender: &str, content: &str) {
     }
 }
 
+/// Difunde la hora del mundo actual (`TOCLIENT_TIME_OF_DAY`) a TODAS las
+/// conexiones suscritas (fase 6, gate [`ServerConfig::daynight_enabled`]).
+///
+/// # Estrategia de difusión (documentada)
+///
+/// Reutiliza el canal de difusión existente ([`Inner::broadcast`], el mismo
+/// que `ADDNODE`/`REMOVENODE`/chat): el frame se codifica aquí y las bombas
+/// de salida (`outbound_pump`) de cada conexión lo escriben en su socket.
+/// Como cada conexión se SUSCRIBE antes del streaming del spawn y la bomba
+/// arranca después, los frames difundidos llegan SIEMPRE después de los
+/// bloques del streaming inicial —orden que se preserva también para la
+/// hora: bloques primero, `TIME_OF_DAY` después (ver [`serve_client`]). No
+/// hace falta un canal propio: la hora es un frame más del mismo tipo de
+/// difusión (frames ya codificados, capacidad
+/// [`BROADCAST_CAPACITY`], atrasados → `Lagged` logueado).
+///
+/// Sin suscriptores (o con el canal cerrado) es un no-op logueado a `debug`
+/// (mismo tratamiento que [`broadcast_chat`]: no hay nada que reparar).
+pub(crate) fn broadcast_time_of_day(inner: &Inner) {
+    let time = lock_daynight(&inner.daynight).time();
+    let message = ToClientTimeOfDay { time };
+    match encode_frame(TOCLIENT_TIME_OF_DAY, &message) {
+        Ok(frame) => {
+            if let Err(err) = inner.broadcast.send(frame) {
+                debug!(%err, "difusión de hora del día sin suscriptores (o canal cerrado)");
+            }
+        }
+        Err(err) => {
+            error!(%err, "no se pudo codificar el frame TIME_OF_DAY difundido");
+        }
+    }
+}
+
 /// Procesa un `TOSERVER_CHAT_MESSAGE` de un cliente (fase 5).
 ///
 /// Gates y validación, en orden (todos con denegación SILENCIOSA para el
@@ -407,13 +562,19 @@ pub(crate) fn broadcast_chat(inner: &Inner, sender: &str, content: &str) {
 ///    sin difusión ni cierre de conexión.
 /// 2. Contenido > [`MAX_CHAT_CONTENT_LEN`] bytes UTF-8: denegado.
 /// 3. **Corrección del remitente (decisión documentada)**: si `sender` no
-///    coincide con el nombre del jugador autenticado en la conexión
-///    (`TOSERVER_INIT.player_name`), se loguea y se CORRIGE al autenticado
-///    en vez de denegar: el subset de auth es `NONE` (no hay credenciales
-///    que verificar más allá del nombre de la conexión), y corregir mantiene
-///    la difusión viva ante clientes maliciosos o torpes. Un cliente no puede
-///    hacer pasar un mensaje por otro emisor: el `sender` difundido es SIEMPRE
-///    el de la conexión.
+///    coincide con la identidad autenticada de la conexión
+///    (`connection_player`), se loguea y se CORRIGE a esa identidad en vez
+///    de denegar: corregir mantiene la difusión viva ante clientes
+///    maliciosos o torpes. Un cliente no puede hacer pasar un mensaje por
+///    otro emisor: el `sender` difundido es SIEMPRE el de la conexión.
+///
+/// Identidad de la conexión (fase 6): `connection_player` es el nombre
+/// AUTENTICADO del login ([`TOSERVER_LOGIN`]) cuando [`ServerConfig::auth_enabled`]
+/// está activo y el login tuvo éxito; sin ese gate (default) es el
+/// `player_name` del `TOSERVER_INIT` (comportamiento de la fase 5). La
+/// corrección prefiere siempre la identidad autenticada: con auth activo,
+/// un cliente que declare en `sender` el `player_name` del INIT (distinto del
+/// nombre de login) ve su mensaje corregido al nombre autenticado.
 ///
 /// Si pasa todo: se difunde [`lnet::ToClientChatMessage`] con el `sender`
 /// corregido al canal de difusión (TODOS los clientes, incluido el emisor).
@@ -452,6 +613,282 @@ pub(crate) fn handle_chat_message(
     broadcast_chat(inner, sender, &msg.content);
 }
 
+/// Resultado de la verificación de credenciales de un `TOSERVER_LOGIN`
+/// (fase 6).
+enum LoginCheck {
+    /// Credenciales correctas: sesión de [`lauth`] abierta.
+    Accepted {
+        /// Nombre de usuario AUTENTICADO (lo fija [`check_login`] a partir
+        /// de las credenciales verificadas; el cliente lo recibe en
+        /// [`TOCLIENT_LOGIN_OK`]).
+        username: String,
+        /// Token de sesión activo: se invalida al terminar la conexión
+        /// (ver [`SessionGuard`]).
+        token: lauth::SessionToken,
+    },
+    /// Credenciales rechazadas: username vacío, usuario desconocido cuyo
+    /// auto-registro falló (p. ej. nombre inválido para la política de
+    /// `lauth`) o contraseña incorrecta.
+    Rejected {
+        /// Razón para el log del servidor. El cliente NO la ve: recibe una
+        /// denegación genérica única
+        /// ([`SERVER_ACCESSDENIED_WRONG_PASSWORD`]) para no filtrar por qué
+        /// falló el registro ni si la cuenta existe (ver [`check_login`]).
+        reason: String,
+    },
+}
+
+/// Verifica las credenciales de un `TOSERVER_LOGIN` contra
+/// [`Inner::auth`] (fase 6, gate [`ServerConfig::auth_enabled`]).
+///
+/// Flujo (simplificación documentada — el registro explícito de upstream es
+/// fase 7):
+///
+/// 1. Username vacío → [`LoginCheck::Rejected`] (mismo camino que la
+///    contraseña incorrecta: el cliente solo ve la denegación genérica).
+/// 2. Usuario DESCONOCIDO por [`lauth::AuthManager`]
+///    ([`lauth::Error::UnknownUser`]) → **auto-registro** en el primer
+///    login ([`lauth::AuthManager::register`], con los
+///    [`lauth::DEFAULT_PRIVILEGES`]). Simplificación frente a upstream: el
+///    registro upstream es un flujo explícito separado (base de datos de
+///    auth + comando dedicado); aquí cualquier usuario desconocido se
+///    registra con la contraseña que presenta. Si el registro falla (p. ej.
+///    nombre que no cumple la política de `lauth`: 3..=16 caracteres
+///    alfanuméricos, `_` o `-`) → [`LoginCheck::Rejected`] (la razón real se
+///    loguea en el servidor; el cliente solo ve la denegación genérica, lo
+///    que evita filtrar por qué falló el registro).
+/// 3. Usuario conocido (o recién auto-registrado) →
+///    [`lauth::AuthManager::authenticate`]: correctas →
+///    [`LoginCheck::Accepted`] con token de sesión; incorrectas →
+///    [`LoginCheck::Rejected`].
+///
+/// # Seguridad honesta (el propietario exige no omitirla)
+///
+/// La contraseña llega **EN CLARO** por TCP hasta la fase 7 (SRP-6a/TLS,
+/// como hace el Luanti upstream): en reposo `lauth` hashea con
+/// `sha256(salt||password)` (sal aleatoria por registro), pero el cable de
+/// la ola 2 no cifra. **No activar `auth.enabled` en redes no confiables.**
+/// Además, [`lauth::AuthManager::authenticate`] distingue
+/// `UnknownUser` de `WrongPassword` (inherente al esquema, documentado en
+/// `lauth`); este servidor NO propaga esa distinción al cliente: todas las
+/// denegaciones de login son el mismo
+/// [`SERVER_ACCESSDENIED_WRONG_PASSWORD`] genérico.
+fn check_login(inner: &Inner, username: &str, password: &str) -> LoginCheck {
+    if username.is_empty() {
+        return LoginCheck::Rejected {
+            reason: "empty username".to_owned(),
+        };
+    }
+    match inner.auth.authenticate(username, password) {
+        Ok(token) => LoginCheck::Accepted {
+            username: username.to_owned(),
+            token,
+        },
+        Err(lauth::Error::UnknownUser(name)) => {
+            // Auto-registro en el primer login (simplificación documentada;
+            // el registro explícito de upstream es fase 7).
+            if let Err(err) = inner.auth.register(&name, password) {
+                warn!(
+                    player = %name,
+                    %err,
+                    "login: auto-registro fallido (nombre inválido para la política de lauth); denegado"
+                );
+                return LoginCheck::Rejected {
+                    reason: format!("auto-registration failed: {err}"),
+                };
+            }
+            match inner.auth.authenticate(&name, password) {
+                Ok(token) => {
+                    info!(
+                        player = %name,
+                        "login: jugador nuevo auto-registrado y autenticado"
+                    );
+                    LoginCheck::Accepted {
+                        username: name,
+                        token,
+                    }
+                }
+                Err(err) => {
+                    // No debería ocurrir (la contraseña acaba de registrarse
+                    // con ella): fail closed.
+                    warn!(
+                        player = %name,
+                        %err,
+                        "login: autenticación fallida tras el auto-registro"
+                    );
+                    LoginCheck::Rejected {
+                        reason: format!("authentication failed after auto-registration: {err}"),
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            // WrongPassword (o hash almacenado corrupto): fail closed.
+            warn!(player = %username, %err, "login: credenciales incorrectas; denegado");
+            LoginCheck::Rejected {
+                reason: err.to_string(),
+            }
+        }
+    }
+}
+
+/// Mantiene viva la sesión de login durante la conexión y la invalida al
+/// soltarla (fase 6).
+///
+/// Los tokens de [`lauth`] NO expiran en fase 6 (sin TTL; documentado en
+/// [`lauth::AuthManager::authenticate`]), y la doc de `lauth` recomienda
+/// invalidarlos al desconectarse un cliente para que el manager no filtre
+/// memoria con cada login. Este guard hace exactamente eso: en su drop —fin
+/// normal de la conexión, denegación, error de E/S o pánico de la tarea—
+/// invalida la sesión vía
+/// [`lauth::AuthManager::invalidate_session`].
+struct SessionGuard {
+    auth: Arc<lauth::AuthManager>,
+    token: lauth::SessionToken,
+}
+
+impl SessionGuard {
+    /// Toma propiedad de la sesión (el guard la invalida al soltarlo).
+    fn new(auth: Arc<lauth::AuthManager>, token: lauth::SessionToken) -> Self {
+        Self { auth, token }
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        if !self.auth.invalidate_session(&self.token) {
+            debug!("la sesión de login ya estaba invalidada (o no existía)");
+        }
+    }
+}
+
+/// Espera el `TOSERVER_LOGIN` tras el `TOSERVER_INIT2` y lo verifica
+/// (fase 6, gate [`ServerConfig::auth_enabled`]).
+///
+/// Devuelve el nombre autenticado y el [`SessionGuard`] de la sesión (que
+/// invalida el token al soltarlo). En cualquier fallo devuelve `Err`: el
+/// llamador cierra la conexión (logueado, nunca pánico). Comportamiento, en
+/// orden:
+///
+/// * **Timeout** ([`DEFAULT_LOGIN_TIMEOUT`], documentada): loguea (`warn`)
+///   y cierra (no se envía mensaje de rechazo: el cliente simplemente no
+///   recibió `TOCLIENT_LOGIN_OK` ni `TOCLIENT_ACCESS_DENIED`).
+/// * [`TOSERVER_LOGIN`] con payload inválido: error de protocolo → cierre
+///   (misma política que los payloads inválidos de otras etapas).
+/// * Credenciales rechazadas ([`check_login`]): envía
+///   [`TOCLIENT_ACCESS_DENIED`] con [`SERVER_ACCESSDENIED_WRONG_PASSWORD`]
+///   (razón genérica, `reconnect: false`) y cierra.
+/// * Credenciales correctas: envía [`TOCLIENT_LOGIN_OK`] con el nombre
+///   autenticado y devuelve el par (nombre, guard).
+/// * [`TOSERVER_EDIT_NODE`] / [`TOSERVER_CHAT_MESSAGE`] ANTES del login
+///   exitoso: se DESCARTAN con log (denegación silenciosa para el cliente —
+///   política de la fase 4, ver [`handle_client_edit`]); la espera
+///   continúa. Este es el gate de acciones previas al login.
+/// * Cualquier otro comando en esta etapa: fuera del subset → cierre
+///   (logueado).
+///
+/// # Seguridad honesta
+///
+/// La contraseña viaja EN CLARO por TCP hasta la fase 7 (SRP-6a/TLS); ver
+/// [`check_login`] para el detalle completo.
+async fn wait_for_login(
+    reader: &mut OwnedReadHalf,
+    writer: &mut OwnedWriteHalf,
+    inner: &Inner,
+) -> Result<(String, SessionGuard)> {
+    // Plazo del login pineado una sola vez: sobrevive entre iteraciones del
+    // select (mismo patrón que el `Notified` del loop de tick, ver
+    // crate::timers::world_tick_loop) y acumula el tiempo de espera total.
+    let deadline = tokio::time::sleep(DEFAULT_LOGIN_TIMEOUT);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            received = framing::read_frame(reader) => {
+                let frame = received
+                    .map_err(|err| Error::Protocol(format!("login: reading frame: {err}")))?;
+                let (cmd, payload) = decode_frame(&frame)
+                    .map_err(|err| Error::Protocol(format!("login: malformed frame: {err}")))?;
+                match cmd {
+                    TOSERVER_LOGIN => {
+                        let login: ToServerLogin = decode_message(&payload)
+                            .map_err(|err| {
+                                Error::Protocol(format!("invalid TOSERVER_LOGIN payload: {err}"))
+                            })?;
+                        match check_login(inner, &login.username, &login.password) {
+                            LoginCheck::Accepted { username, token } => {
+                                // El guard se construye ANTES de escribir el
+                                // LOGIN_OK: si la escritura fallara (error de
+                                // E/S), el guard cae aquí y la sesión ya
+                                // emitida se invalida (sin filtrar memoria en
+                                // el manager de lauth).
+                                let guard = SessionGuard::new(Arc::clone(&inner.auth), token);
+                                let ok = encode_frame(
+                                    TOCLIENT_LOGIN_OK,
+                                    &ToClientLoginOk {
+                                        username: username.clone(),
+                                    },
+                                )?;
+                                framing::write_frame(writer, &ok).await?;
+                                info!(
+                                    player = %username,
+                                    "login aceptado (TOCLIENT_LOGIN_OK enviado)"
+                                );
+                                return Ok((username, guard));
+                            }
+                            LoginCheck::Rejected { reason } => {
+                                warn!(
+                                    reason = %reason,
+                                    "login denegado (TOCLIENT_ACCESS_DENIED enviado); cerrando la conexión"
+                                );
+                                let denied = ToClientAccessDenied {
+                                    code: SERVER_ACCESSDENIED_WRONG_PASSWORD,
+                                    // Razón genérica para el cliente: el
+                                    // mensaje por defecto de upstream para
+                                    // este código. No se filtra la razón
+                                    // interna (ni si la cuenta existe).
+                                    reason: "Invalid password".to_owned(),
+                                    reconnect: false,
+                                };
+                                let frame = encode_frame(TOCLIENT_ACCESS_DENIED, &denied)?;
+                                framing::write_frame(writer, &frame).await?;
+                                return Err(Error::Protocol(format!("login denied: {reason}")));
+                            }
+                        }
+                    }
+                    TOSERVER_EDIT_NODE | TOSERVER_CHAT_MESSAGE => {
+                        // Gate de acciones previas al login (fase 6):
+                        // denegación silenciosa con log (política de la
+                        // fase 4; el cliente NO recibe respuesta).
+                        warn!(
+                            cmd,
+                            name = command_name(cmd),
+                            "acción antes del login exitoso: descartada (silenciosa para el cliente; auth.enabled)"
+                        );
+                    }
+                    other => {
+                        warn!(
+                            cmd = other,
+                            name = command_name(other),
+                            "comando fuera de etapa durante el login (se esperaba TOSERVER_LOGIN); cerrando la conexión"
+                        );
+                        return Err(Error::Protocol(format!(
+                            "expected TOSERVER_LOGIN, got {other} ({})",
+                            command_name(other)
+                        )));
+                    }
+                }
+            }
+            _ = &mut deadline => {
+                warn!(
+                    timeout_secs = DEFAULT_LOGIN_TIMEOUT.as_secs(),
+                    "timeout esperando TOSERVER_LOGIN tras INIT2 (auth.enabled); cerrando la conexión"
+                );
+                return Err(Error::Protocol("login timeout".to_owned()));
+            }
+        }
+    }
+}
+
 /// Servidor dedicado del motor.
 ///
 /// Posee el mundo ([`Map`], [`ContentDefinitions`] registrados por
@@ -463,15 +900,21 @@ pub(crate) fn handle_chat_message(
 /// ([`timers::world_tick_loop`]) y termina hasta que se señaliza el apagado
 /// con [`Server::shutdown`] o [`Server::shutdown_handle`].
 ///
-/// Por conexión (fases 2-5): compuerta de versión en `TOSERVER_INIT` (ver
+/// Por conexión (fases 2-6): compuerta de versión en `TOSERVER_INIT` (ver
 /// [`ServerConfig`]), respuesta `TOCLIENT_HELLO` (auth `NONE` solamente) o
 /// rechazo `TOCLIENT_ACCESS_DENIED`, `TOCLIENT_AUTH_ACCEPT` inmediato,
-/// espera del `TOSERVER_INIT2` del cliente y streaming paralelo del área de
-/// spawn con `TOCLIENT_BLOCKDATA` cuando `config.gen_radius > 0`. Tras el
-/// handshake, `TOSERVER_EDIT_NODE` (fase 4) edita nodos y se difunde
+/// espera del `TOSERVER_INIT2` del cliente y —gate
+/// [`ServerConfig::auth_enabled`] (fase 6)— espera del `TOSERVER_LOGIN`
+/// (`TOCLIENT_LOGIN_OK` / `TOCLIENT_ACCESS_DENIED`; ver [`wait_for_login`])
+/// antes del streaming paralelo del área de spawn con `TOCLIENT_BLOCKDATA`
+/// cuando `config.gen_radius > 0`. Tras el handshake,
+/// `TOSERVER_EDIT_NODE` (fase 4) edita nodos y se difunde
 /// `TOCLIENT_ADDNODE` a todos, y `TOSERVER_CHAT_MESSAGE` (fase 5, gate
 /// [`ServerConfig::chat_enabled`]) se valida y difunde
 /// `TOCLIENT_CHAT_MESSAGE`; cualquier otro comando cierra la conexión.
+/// Gate [`ServerConfig::daynight_enabled`] (fase 6): cada conexión recibe
+/// la hora del mundo (`TOCLIENT_TIME_OF_DAY`) al terminar el streaming y el
+/// loop de tick la difunde periódicamente (ver [`broadcast_time_of_day`]).
 ///
 /// [`Server::run`] lanza además el hilo dedicado de mods (fase 4, módulo
 /// interno `crate::mods`): carga los mods de `config.mods_dir`, despacha
@@ -544,6 +987,25 @@ impl Server {
         lock_sunlight(&self.inner.sunlight).get(&pos).cloned()
     }
 
+    /// Hora del día normalizada del ciclo día/noche (fase 6).
+    ///
+    /// Devuelve el tiempo del [`DayNightCycle`] del mundo, normalizado a
+    /// `0.0..1.0`: `0.0` = medianoche, `0.5` = mediodía (ver
+    /// [`llight::DayNightCycle`]). Lo avanza el loop de tick de
+    /// [`Server::run`] ([`crate::timers::world_tick_loop`] vía
+    /// [`crate::timers::tick`]) con `dtime * (time_speed / 72.0)` segundos
+    /// por tick —mapeo documentado en `llight::daynight` (con `time_speed`
+    /// 72, un día dura [`llight::DEFAULT_DAY_LENGTH_SECONDS`] = 1200 s
+    /// reales)— cuando [`ServerConfig::daynight_enabled`] está activo.
+    ///
+    /// Con el flag apagado (default) el ciclo nunca avanza y este método
+    /// devuelve `0.0` (medianoche): comportamiento de las fases 1-5. El
+    /// reloj también es testeable con `dtime` inyectable a través de
+    /// [`Server::tick_node_timers`] (mismo camino que el loop de tick).
+    pub fn daynight_time(&self) -> f32 {
+        lock_daynight(&self.inner.daynight).time()
+    }
+
     /// Programa un node timer en `pos` que expira en `time + delay`.
     ///
     /// Subset fase 3 de `NodeTimerList` upstream (ver [`lmap::NodeTimers`]):
@@ -570,6 +1032,13 @@ impl Server {
     /// ([`timers::world_tick_loop`]), con el `dtime` inyectable para tests:
     /// no depende del tiempo real ni del loop. En el loop el `dtime` es el
     /// delta real medido entre ticks de `interval`.
+    ///
+    /// Fase 6: el reloj de mundo avanza LOS DOS relojes — los node timers y
+    /// el ciclo día/noche ([`Server::daynight_time`], gate
+    /// [`ServerConfig::daynight_enabled`], con `dtime * time_speed / 72.0`).
+    /// Así los tests del ciclo día/noche usan este mismo camino inyectable
+    /// (patrón de los tests de node timers). Con el flag apagado (default)
+    /// el ciclo no se toca.
     ///
     /// # Errors
     ///
@@ -805,7 +1274,7 @@ fn check_version(server: &ServerConfig, client: &ToServerInit) -> VersionCheck {
     VersionCheck::Accept { proto_version: hi }
 }
 
-/// Atiende una conexión de cliente a través del handshake y la fase 4.
+/// Atiende una conexión de cliente a través del handshake y las fases 4-6.
 ///
 /// Etapas (ver [`ServerConfig`] para la compuerta de versión):
 ///
@@ -819,12 +1288,24 @@ fn check_version(server: &ServerConfig, client: &ToServerInit) -> VersionCheck {
 ///    send data"). Payload vacío válido (`lang: None`, espejo del
 ///    `if (pkt->getSize() > 0)` de `Server::handleCommand_Init2`); basura →
 ///    cierre.
-/// 3. **Streaming**: solo tras el `INIT2`, el área de spawn
-///    ([`streaming::stream_spawn_area`], generación paralela) si
+/// 3. **Login (fase 6, gate [`ServerConfig::auth_enabled`])**: con el flag
+///    activo, [`wait_for_login`] espera el `TOSERVER_LOGIN` (timeout
+///    [`DEFAULT_LOGIN_TIMEOUT`] → cierre), verifica las credenciales contra
+///    [`Inner::auth`] (usuario desconocido → auto-registro) y responde
+///    `TOCLIENT_LOGIN_OK` o `TOCLIENT_ACCESS_DENIED` + cierre. Las acciones
+///    (edición/chat) antes del login exitoso se descartan con log. Con el
+///    flag apagado (default) esta etapa no existe: comportamiento de las
+///    fases 1-5. **La contraseña viaja EN CLARO por TCP hasta la fase 7**
+///    (ver [`check_login`]).
+/// 4. **Streaming**: tras el login (o tras el `INIT2` sin auth), el área de
+///    spawn ([`streaming::stream_spawn_area`], generación paralela) si
 ///    `gen_radius > 0`. Antes del streaming la conexión ya está SUSCRITA al
 ///    canal de difusión (fase 4): las ediciones aplicadas mientras se
 ///    envían los bloques se encolan para este cliente en vez de perderse.
-/// 4. **Edición de nodos (fase 4) y chat (fase 5)**: tras el streaming
+///    Gate [`ServerConfig::daynight_enabled`]: al terminar el streaming se
+///    difunde la hora del mundo (`TOCLIENT_TIME_OF_DAY`, ver
+///    [`broadcast_time_of_day`]).
+/// 5. **Edición de nodos (fase 4) y chat (fase 5)**: tras el streaming
 ///    arranca la bomba de salida ([`outbound_pump`]: escribe los frames
 ///    difundidos en el socket, así el cliente recibe primero los bloques y
 ///    después los `ADDNODE`/chat encolados) y el bucle de lectura acepta:
@@ -835,9 +1316,10 @@ fn check_version(server: &ServerConfig, client: &ToServerInit) -> VersionCheck {
 ///      `lnet::TOSERVER_EDIT_NODE`).
 ///    * [`TOSERVER_CHAT_MESSAGE`] (gate [`ServerConfig::chat_enabled`]):
 ///      [`handle_chat_message`] valida (≤ [`MAX_CHAT_CONTENT_LEN`] bytes
-///      UTF-8, `sender` corregido al jugador autenticado de la conexión) y
-///      difunde `TOCLIENT_CHAT_MESSAGE` a todos. Con el flag apagado se
-///      loguea e ignora (la conexión NO se cierra).
+///      UTF-8, `sender` corregido a la identidad de la conexión: nombre
+///      autenticado del login con `auth.enabled`, `player_name` del INIT
+///      sin él) y difunde `TOCLIENT_CHAT_MESSAGE` a todos. Con el flag
+///      apagado se loguea e ignora (la conexión NO se cierra).
 ///
 /// Comando desconocido, frame malformado, payload inválido o EOF en esta
 /// etapa: se loguea y la conexión se cierra — nunca pánico. Devuelve `Ok(())`
@@ -895,6 +1377,27 @@ async fn serve_client(stream: TcpStream, inner: Arc<Inner>) -> Result<()> {
         "TOSERVER_INIT2 recibido; el cliente ACKeó AUTH_ACCEPT"
     );
 
+    // Fase 6 (gate auth_enabled): login tras el INIT2. El login ocurre
+    // DESPUÉS del handshake de fases 1-3 (decisión documentada: el subset de
+    // auth de este motor no es el SRP upstream —que ocurre antes del
+    // INIT2—; aquí el handshake NONE completa y ENTONCES se verifican las
+    // credenciales). Con el gate apagado (default) no se espera nada:
+    // comportamiento idéntico a las fases 1-5. Ver wait_for_login para el
+    // detalle (timeout, auto-registro, gate de acciones previas al login y
+    // la advertencia de seguridad de la contraseña en claro).
+    let mut session: Option<SessionGuard> = None;
+    let authenticated: Option<String> = if inner.config.auth_enabled {
+        let (username, guard) = wait_for_login(&mut reader, &mut writer, &inner).await?;
+        session = Some(guard);
+        Some(username)
+    } else {
+        None
+    };
+    // Identidad para el chat (fase 6): el nombre AUTENTICADO del login
+    // tiene prioridad; sin auth (default) es el player_name del INIT
+    // (comportamiento de la fase 5). Ver handle_chat_message.
+    let chat_identity = authenticated.clone().unwrap_or_else(|| player_name.clone());
+
     // Fase 4: suscripción a la difusión ANTES del streaming: cualquier
     // edición aplicada mientras se envían los bloques queda encolada para
     // esta conexión (el broadcast retiene los frames por suscriptor).
@@ -907,6 +1410,17 @@ async fn serve_client(stream: TcpStream, inner: Arc<Inner>) -> Result<()> {
     // propio documentado): así el orden canónico es el único camino.
     if inner.config.gen_radius > 0 {
         streaming::stream_spawn_area(&mut writer, &inner).await?;
+    }
+
+    // Fase 6 (gate daynight_enabled): la hora del mundo viaja al cliente al
+    // terminar el streaming. Estrategia documentada (ver
+    // broadcast_time_of_day): frame por el canal de difusión existente; la
+    // conexión YA está suscrita, así que la bomba de salida lo escribe
+    // JUSTO después de los bloques (orden: bloques → hora). Con
+    // gen_radius = 0 no hay streaming y la hora se envía igualmente al
+    // quedar la conexión lista.
+    if inner.config.daynight_enabled {
+        broadcast_time_of_day(&inner);
     }
 
     // Etapa 4 (fase 4): bomba de salida + bucle de edición de nodos. La
@@ -956,7 +1470,10 @@ async fn serve_client(stream: TcpStream, inner: Arc<Inner>) -> Result<()> {
                         break;
                     }
                 };
-                handle_chat_message(&inner, &player_name, &chat);
+                // Fase 6: la identidad es el nombre AUTENTICADO del login
+                // cuando auth.enabled; sin ese gate, el player_name del
+                // INIT (fase 5). Ver chat_identity / handle_chat_message.
+                handle_chat_message(&inner, &chat_identity, &chat);
             }
             other => {
                 warn!(
@@ -976,6 +1493,11 @@ async fn serve_client(stream: TcpStream, inner: Arc<Inner>) -> Result<()> {
     if let Err(err) = pump.await {
         warn!(%err, "la bomba de salida terminó anormalmente");
     }
+    // Fase 6: la sesión de login se invalida AQUÍ (drop del guard; los
+    // tokens de lauth no expiran en fase 6, ver SessionGuard). En las rutas
+    // de error intermedias el guard también cae (drop al salir del scope) y
+    // la sesión se invalida igualmente. Sin auth_enabled es `None`: no-op.
+    drop(session);
     Ok(())
 }
 
@@ -1778,5 +2300,200 @@ mod tests {
         assert_eq!(exposed.param1, 0, "flag inactivo: param1 sin tocar");
         let edited = read_block(&block).get_node(local).expect("coordenada");
         assert_eq!(edited.content(), lworldgen::ID_AIR);
+    }
+
+    /// Fase 6 (login): `check_login` auto-registra al usuario desconocido en
+    /// su primer login (simplificación documentada; el registro explícito
+    /// de upstream es fase 7) y autentica al conocido; la contraseña
+    /// incorrecta, el username vacío y el nombre inválido para la política
+    /// de `lauth` se rechazan (fail closed).
+    #[test]
+    fn check_login_auto_registers_and_authenticates() {
+        let inner = Inner::new(ServerConfig::with_port(0));
+
+        // Usuario desconocido → auto-registro + aceptación (sesión viva).
+        match check_login(&inner, "alice", "s3cret") {
+            LoginCheck::Accepted { username, token } => {
+                assert_eq!(username, "alice");
+                assert_eq!(
+                    inner.auth.session_name(&token).as_deref(),
+                    Some("alice"),
+                    "la sesión emitida es resoluble"
+                );
+            }
+            LoginCheck::Rejected { reason } => panic!("rechazo inesperado: {reason}"),
+        }
+        assert!(
+            inner.auth.list_names().contains(&"alice".to_string()),
+            "el auto-registro dejó al jugador en el manager"
+        );
+
+        // Segundo login con la misma contraseña: usuario conocido → aceptación.
+        assert!(matches!(
+            check_login(&inner, "alice", "s3cret"),
+            LoginCheck::Accepted { .. }
+        ));
+
+        // Contraseña incorrecta → rechazo (fail closed).
+        assert!(matches!(
+            check_login(&inner, "alice", "wrong"),
+            LoginCheck::Rejected { .. }
+        ));
+
+        // Username vacío → rechazo (mismo camino que contraseña incorrecta).
+        assert!(matches!(
+            check_login(&inner, "", "qualquier-cosa"),
+            LoginCheck::Rejected { .. }
+        ));
+
+        // Nombre inválido para la política de lauth (2 chars): el
+        // auto-registro falla → rechazo y el usuario NO queda registrado.
+        assert!(matches!(
+            check_login(&inner, "ab", "pw"),
+            LoginCheck::Rejected { .. }
+        ));
+        assert!(!inner.auth.list_names().contains(&"ab".to_string()));
+    }
+
+    /// Fase 6 (login): `SessionGuard` invalida la sesión al soltarlo (los
+    /// tokens de `lauth` no expiran en fase 6; sin el guard el manager
+    /// filtraría memoria con cada login).
+    #[test]
+    fn session_guard_invalidates_on_drop() {
+        let inner = Inner::new(ServerConfig::with_port(0));
+        let LoginCheck::Accepted { token, .. } = check_login(&inner, "bob", "pw") else {
+            panic!("el login de un usuario nuevo debe aceptarse");
+        };
+        assert!(inner.auth.session_name(&token).is_some());
+        {
+            let _guard = SessionGuard::new(Arc::clone(&inner.auth), token.clone());
+            // Mientras el guard vive, la sesión sigue activa.
+            assert!(inner.auth.session_name(&token).is_some());
+        }
+        // Al soltar el guard (fin de bloque), la sesión se invalida.
+        assert!(
+            inner.auth.session_name(&token).is_none(),
+            "el drop del guard invalida la sesión"
+        );
+    }
+
+    /// Fase 6 (metadatos): una edición que elimina el nodo (contenido
+    /// `"air"`) limpia los metadatos de la posición (comportamiento
+    /// verificado de upstream `src/map.cpp`: `removeNodeAndUpdate` →
+    /// `removeNodeMetadata`); reemplazar por otro contenido NO los borra
+    /// (subset documentado en [`apply_node`]).
+    #[test]
+    fn edit_to_air_clears_node_metadata() {
+        let inner = Inner::new(ServerConfig::with_port(0));
+        let pos = V3S::new(3, 60, 3);
+
+        // Metadatos preexistentes en la posición.
+        lock_map(&inner.map).set_metadata(pos, "sign", "hola".to_owned());
+        assert!(lock_map(&inner.map).has_metadata(pos));
+
+        // Edición a "air" (el nodo se elimina): metadatos limpiados.
+        handle_client_edit(
+            &inner,
+            &ToServerEditNode {
+                pos,
+                content: "air".to_owned(),
+            },
+        );
+        assert!(
+            !lock_map(&inner.map).has_metadata(pos),
+            "la edición a air limpia los metadatos (upstream src/map.cpp)"
+        );
+        assert!(lock_map(&inner.map).metadata(pos).is_none());
+
+        // Edición a contenido NO aire: los metadatos se conservan.
+        lock_map(&inner.map).set_metadata(pos, "sign", "otro".to_owned());
+        handle_client_edit(
+            &inner,
+            &ToServerEditNode {
+                pos,
+                content: "stone".to_owned(),
+            },
+        );
+        assert!(
+            lock_map(&inner.map).has_metadata(pos),
+            "reemplazar por stone no borra metadatos (subset documentado)"
+        );
+        assert_eq!(
+            lock_map(&inner.map).get_metadata(pos, "sign").as_deref(),
+            Some("otro")
+        );
+    }
+
+    /// Fase 6 (día/noche): el reloj de mundo inyectable (mismo camino que el
+    /// loop de tick, vía `tick_node_timers`) avanza el ciclo con
+    /// `dtime * time_speed / 72` y `daynight_time()` refleja el avance (con
+    /// wrap en 1.0 → 0.0).
+    #[test]
+    fn daynight_advances_with_injected_clock() {
+        // time_speed por defecto (72): 300 s = 1/4 del día de 1200 s.
+        let server = Server::new(ServerConfig::with_port(0).with_daynight_enabled(true));
+        assert_eq!(server.daynight_time(), 0.0, "arranca en medianoche");
+        server.tick_node_timers(300.0).expect("dtime válido");
+        assert!(
+            (server.daynight_time() - 0.25).abs() < 1e-6,
+            "300 s a speed 72 → 0.25 de día"
+        );
+
+        // time_speed 144 (2×): 300 s reales avanzan 600 s de mundo.
+        let server = Server::new(
+            ServerConfig::with_port(0)
+                .with_daynight_enabled(true)
+                .with_daynight_time_speed(144),
+        );
+        server.tick_node_timers(300.0).expect("dtime válido");
+        assert!(
+            (server.daynight_time() - 0.5).abs() < 1e-6,
+            "300 s a speed 144 → 0.5 de día"
+        );
+
+        // Wrap: 0.75 + 300 s (speed 72) = 1.0 → 0.0 (medianoche).
+        let server = Server::new(ServerConfig::with_port(0).with_daynight_enabled(true));
+        lock_daynight(&server.inner.daynight).set_time(0.75);
+        server.tick_node_timers(300.0).expect("dtime válido");
+        assert!(
+            server.daynight_time().abs() < 1e-6,
+            "el wrap de 1.0 vuelve a medianoche"
+        );
+    }
+
+    /// Fase 6 (día/noche): con `daynight.enabled` apagado (default) el ciclo
+    /// NO avanza aunque el reloj de mundo tickée (comportamiento de las
+    /// fases 1-5; regresión).
+    #[test]
+    fn daynight_disabled_does_not_advance() {
+        let server = Server::new(ServerConfig::with_port(0)); // daynight off
+        server.tick_node_timers(300.0).expect("dtime válido");
+        server.tick_node_timers(900.0).expect("dtime válido");
+        assert_eq!(
+            server.daynight_time(),
+            0.0,
+            "flag inactivo: tiempo congelado"
+        );
+    }
+
+    /// Fase 6 (día/noche): `broadcast_time_of_day` difunde
+    /// `TOCLIENT_TIME_OF_DAY` con la hora normalizada del ciclo a los
+    /// suscriptores del canal; sin suscriptores es un no-op silencioso.
+    #[test]
+    fn broadcast_time_of_day_delivers_to_subscribers() {
+        let server = Server::new(ServerConfig::with_port(0).with_daynight_enabled(true));
+        lock_daynight(&server.inner.daynight).set_time(0.25);
+        let mut rx = server.inner.broadcast.subscribe();
+
+        broadcast_time_of_day(&server.inner);
+        let frame = rx.try_recv().expect("el suscriptor recibe el frame");
+        let (cmd, payload) = lnet::decode_frame(&frame).expect("frame válido");
+        assert_eq!(cmd, TOCLIENT_TIME_OF_DAY);
+        let message: lnet::ToClientTimeOfDay = lnet::decode_message(&payload).expect("payload");
+        assert!((message.time - 0.25).abs() < 1e-6);
+
+        // Sin suscriptores: no panifica (el sender devuelve Err y se loguea).
+        drop(rx);
+        broadcast_time_of_day(&server.inner);
     }
 }

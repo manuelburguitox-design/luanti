@@ -40,6 +40,6 @@ mod settings;
 
 pub use crate::error::{Error, Result};
 pub use crate::settings::{
-    default_toml, ChatSettings, LightingSettings, ModsSettings, ServerSettings, Settings,
-    WorldSettings, DEFAULT_CONFIG_PATH,
+    default_toml, AuthSettings, ChatSettings, DayNightSettings, LightingSettings, ModsSettings,
+    ServerSettings, Settings, WorldSettings, DEFAULT_CONFIG_PATH,
 };

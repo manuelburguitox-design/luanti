@@ -1,8 +1,10 @@
 //! Mensajes del protocolo de red: handshake (fase 1), transferencia de
 //! bloques (fase 2), aceptación de auth con `INIT2` (fase 3), edición de
-//! nodos (fase 4, [`ToServerEditNode`]) y chat cliente↔servidor (fase 5,
+//! nodos (fase 4, [`ToServerEditNode`]), chat cliente↔servidor (fase 5,
 //! [`ToServerChatMessage`]/[`ToClientChatMessage`]; subset propio
-//! Rust↔Rust gateado por el ajuste `chat.enabled`).
+//! Rust↔Rust gateado por el ajuste `chat.enabled`), login de jugadores y
+//! hora del día (fase 6, [`ToServerLogin`]/[`ToClientLoginOk`]/
+//! [`ToClientTimeOfDay`]; gateados por `auth.enabled`/`daynight.enabled`).
 //!
 //! Las structs reflejan los campos que el Luanti upstream escribe/lee para
 //! cada mensaje, verificados en `src/network/networkprotocol.h` y en los
@@ -400,6 +402,69 @@ pub struct ToClientChatMessage {
     /// Contenido del mensaje: texto plano en UTF-8, ya validado por el
     /// servidor (wave-2).
     pub content: String,
+}
+
+/// Payload de [`crate::TOSERVER_LOGIN`] (cliente → servidor, id de extensión
+/// `0x8004`). Subset propio Rust↔Rust de la fase 6 (ola 2), gateado por
+/// `auth.enabled` (default `false`).
+///
+/// **Seguridad honesta (decisión documentada)**: `password` viaja EN CLARO
+/// sobre TCP. La auth upstream es SRP-6a (la contraseña nunca viaja en claro);
+/// SRP-6a + TLS es fase 7 (`NOTES.md`). En reposo `lauth` hashea con
+/// `sha256(salt||password)`, pero este cable no lo protege en tránsito: no
+/// activar `auth.enabled` en redes no confiables.
+///
+/// Validación que aplica `lserver` (ola 2), NO este crate:
+///
+/// * `username` no vacío y sin caracteres prohibidos (política del servidor).
+/// * Credenciales verificadas contra `lauth::AuthManager`; usuario desconocido
+///   → registro automático en el primer login (simplificación documentada,
+///   fase 7 la sustituye por el flujo de registro explícito de upstream).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToServerLogin {
+    /// Nombre de usuario del jugador (sin normalizar; la política de casing
+    /// la decide `lserver`, espejando `legacy_player_name_casing` de
+    /// [`crate::ToClientHello`]).
+    pub username: String,
+    /// Contraseña en texto plano UTF-8 — vía EN CLARO hasta la fase 7 (SRP-6a/
+    /// TLS); ver la advertencia de seguridad del struct.
+    pub password: String,
+}
+
+/// Payload de [`crate::TOCLIENT_LOGIN_OK`] (servidor → cliente, id de
+/// extensión `0x8005`). Respuesta a [`crate::TOSERVER_LOGIN`] cuando las
+/// credenciales son correctas y `auth.enabled = true`.
+///
+/// Upstream no tiene comando equivalente dedicado (tras el éxito de SRP-6a
+/// sigue la sesión sin un "login OK" explícito); el rechazo es
+/// [`crate::TOCLIENT_ACCESS_DENIED`] con
+/// [`crate::SERVER_ACCESSDENIED_WRONG_PASSWORD`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToClientLoginOk {
+    /// Nombre de usuario AUTENTICADO (lo fija el servidor a partir de las
+    /// credenciales verificadas, no lo eco del cliente).
+    pub username: String,
+}
+
+/// Payload de [`crate::TOCLIENT_TIME_OF_DAY`] (servidor → cliente, id de
+/// extensión `0x8006`). Subset propio de la fase 6 (ola 2), gateado por
+/// `daynight.enabled`; lo difunde `lserver` desde su ciclo
+/// `llight::DayNightCycle`.
+///
+/// El cable upstream (`TOCLIENT_TIME_OF_DAY = 0x29`) usa `u16` (día = 24000
+/// unidades, ver `llight::daynight`); este subset bincode usa `f32` normalizado
+/// — conversión a wire upstream en fase 7 (verificación completa en
+/// [`crate::TOCLIENT_TIME_OF_DAY`]).
+///
+/// Nota: `f32` no es `Eq` (ni lo debe ser: los tiempos de tick difieren en
+/// bits), porque el struct deriva `PartialEq` y no `Eq`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToClientTimeOfDay {
+    /// Hora del día normalizada: `0.0..=1.0`, donde `0.0` = medianoche,
+    /// `0.5` = mediodía y `1.0` = un día completo (equivale a
+    /// `DayNightCycle::time` en `llight`). Fuera de rango el receptor puede
+    /// normalizarla con `% 1.0`; el servidor siempre emite dentro de rango.
+    pub time: f32,
 }
 
 #[cfg(test)]
@@ -854,6 +919,108 @@ mod tests {
         let (_, payload) = decode_frame(&frame).expect("decode frame");
         let err = decode_message::<ToClientChatMessage>(&payload[..payload.len() - 1])
             .expect_err("truncated");
+        assert!(matches!(err, lcore::Error::Protocol(_)));
+    }
+
+    fn sample_login() -> ToServerLogin {
+        ToServerLogin {
+            username: "alice".to_owned(),
+            password: "s3cret!".to_owned(),
+        }
+    }
+
+    fn sample_login_ok() -> ToClientLoginOk {
+        ToClientLoginOk {
+            username: "alice".to_owned(),
+        }
+    }
+
+    #[test]
+    fn toserver_login_round_trip() {
+        let msg = sample_login();
+        let frame = encode_frame(commands::TOSERVER_LOGIN, &msg).expect("encode");
+        let (cmd, payload) = decode_frame(&frame).expect("decode frame");
+        assert_eq!(cmd, commands::TOSERVER_LOGIN);
+        let decoded: ToServerLogin = decode_message(&payload).expect("decode");
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn toclient_login_ok_round_trip() {
+        let msg = sample_login_ok();
+        let frame = encode_frame(commands::TOCLIENT_LOGIN_OK, &msg).expect("encode");
+        let (cmd, payload) = decode_frame(&frame).expect("decode frame");
+        assert_eq!(cmd, commands::TOCLIENT_LOGIN_OK);
+        let decoded: ToClientLoginOk = decode_message(&payload).expect("decode");
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn login_frame_headers_are_extension_ids_big_endian() {
+        // 0x8004 → (0x80, 0x04) y 0x8005 → (0x80, 0x05): el bit alto marca
+        // extensión propia, igual que los comandos de las fases 4-5.
+        let frame = encode_frame(commands::TOSERVER_LOGIN, &sample_login()).expect("encode");
+        assert_eq!(frame[0], 0x80);
+        assert_eq!(frame[1], 0x04);
+        let frame = encode_frame(commands::TOCLIENT_LOGIN_OK, &sample_login_ok()).expect("encode");
+        assert_eq!(frame[0], 0x80);
+        assert_eq!(frame[1], 0x05);
+    }
+
+    #[test]
+    fn toclient_time_of_day_round_trip() {
+        // Valores representativos del ciclo: medianoche, cuartos, mediodía
+        // y fin de día.
+        for time in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+            let msg = ToClientTimeOfDay { time };
+            let frame = encode_frame(commands::TOCLIENT_TIME_OF_DAY, &msg).expect("encode");
+            let (cmd, payload) = decode_frame(&frame).expect("decode frame");
+            assert_eq!(cmd, commands::TOCLIENT_TIME_OF_DAY);
+            let decoded: ToClientTimeOfDay = decode_message(&payload).expect("decode");
+            assert_eq!(decoded.time, time);
+        }
+    }
+
+    #[test]
+    fn time_of_day_frame_header_is_extension_id_big_endian_and_f32_survives() {
+        // 0x8006 → (0x80, 0x06).
+        let msg = ToClientTimeOfDay { time: 0.5 };
+        let frame = encode_frame(commands::TOCLIENT_TIME_OF_DAY, &msg).expect("encode");
+        assert_eq!(frame[0], 0x80);
+        assert_eq!(frame[1], 0x06);
+
+        // Caso borde: el cable bincode transporta cualquier f32 (fuera del
+        // rango 0..=1 que emite el servidor); el receptor normaliza.
+        let extreme = ToClientTimeOfDay {
+            time: f32::from_bits(0x7F7F_FFFF),
+        };
+        let frame = encode_frame(commands::TOCLIENT_TIME_OF_DAY, &extreme).expect("encode");
+        let (_, payload) = decode_frame(&frame).expect("decode frame");
+        let decoded: ToClientTimeOfDay = decode_message(&payload).expect("decode");
+        assert_eq!(decoded.time, extreme.time);
+    }
+
+    #[test]
+    fn corrupted_login_and_time_of_day_payloads_are_rejected() {
+        // Caso borde: payload truncado y vacío en los tres mensajes nuevos.
+        let frame = encode_frame(commands::TOSERVER_LOGIN, &sample_login()).expect("encode");
+        let (_, payload) = decode_frame(&frame).expect("decode frame");
+        let err =
+            decode_message::<ToServerLogin>(&payload[..payload.len() - 1]).expect_err("truncated");
+        assert!(matches!(err, lcore::Error::Protocol(_)));
+        let err = decode_message::<ToServerLogin>(&[]).expect_err("empty");
+        assert!(matches!(err, lcore::Error::Protocol(_)));
+
+        let frame = encode_frame(commands::TOCLIENT_LOGIN_OK, &sample_login_ok()).expect("encode");
+        let (_, payload) = decode_frame(&frame).expect("decode frame");
+        let err = decode_message::<ToClientLoginOk>(&payload[..1]).expect_err("truncated");
+        assert!(matches!(err, lcore::Error::Protocol(_)));
+
+        // f32 son 4 bytes: un payload de 3 está truncado.
+        let msg = ToClientTimeOfDay { time: 0.5 };
+        let frame = encode_frame(commands::TOCLIENT_TIME_OF_DAY, &msg).expect("encode");
+        let (_, payload) = decode_frame(&frame).expect("decode frame");
+        let err = decode_message::<ToClientTimeOfDay>(&payload[..3]).expect_err("truncated");
         assert!(matches!(err, lcore::Error::Protocol(_)));
     }
 }

@@ -32,22 +32,38 @@
 //!    = AUTH_MECHANISM_NONE`).
 //! 3. El servidor **espera** el `TOSERVER_INIT2` del cliente (ACK según
 //!    upstream: "Sent as an ACK for TOCLIENT_AUTH_ACCEPT. After this, the
-//!    server can send data") y **solo tras recibirlo** streamea el área de
+//!    server can send data"). Tras el `INIT2`, gate
+//!    [`ServerConfig::auth_enabled`] (fase 6): espera el `TOSERVER_LOGIN`
+//!    (timeout [`server::DEFAULT_LOGIN_TIMEOUT`]), verifica las credenciales
+//!    contra [`lauth::AuthManager`] (usuario desconocido → auto-registro) y
+//!    responde `TOCLIENT_LOGIN_OK` o `TOCLIENT_ACCESS_DENIED` + cierre; las
+//!    acciones previas al login se descartan con log. **La contraseña viaja
+//!    EN CLARO por TCP hasta la fase 7 (SRP-6a/TLS)**; en reposo `lauth`
+//!    hashea con `sha256(salt||password)`. Con el gate apagado (default) no
+//!    hay login: el flujo sigue a las fases 1-5.
+//! 4. **Solo tras el login (o el `INIT2` sin auth)** streamea el área de
 //!    spawn con `TOCLIENT_BLOCKDATA` en orden canónico determinista
 //!    (generación paralela con rayon —[`lworldgen::TerrainGenerator::generate_blocks_parallel`]—,
 //!    luz solar lateral con [`llight`] y bloques reutilizados entre
 //!    conexiones) cuando `ServerConfig::gen_radius > 0` (ver [`streaming`]).
-//! 4. Tras el handshake, `TOSERVER_EDIT_NODE` (extensión `0x8001`, fase 4):
+//!    Gate [`ServerConfig::daynight_enabled`] (fase 6): al terminar el
+//!    streaming se difunde la hora del mundo (`TOCLIENT_TIME_OF_DAY`) y el
+//!    loop de tick la difunde cada [`server::TIME_OF_DAY_BROADCAST_INTERVAL`].
+//! 5. Tras el handshake, `TOSERVER_EDIT_NODE` (extensión `0x8001`, fase 4):
 //!    el servidor resuelve el nombre del contenido contra su registro,
 //!    aplica el nodo al `Map` (creando el bloque si falta) y difunde
 //!    `TOCLIENT_ADDNODE` a TODOS los clientes suscritos (el editor
 //!    incluido). Las denegaciones (contenido desconocido) son silenciosas
-//!    para el cliente y se loguean (decisión documentada en `lnet`).
-//! 5. Fase 5 (gate [`ServerConfig::chat_enabled`]):
+//!    para el cliente y se loguean (decisión documentada en `lnet`). Fase 6:
+//!    si el contenido es `"air"` (el nodo se elimina), se limpian los
+//!    metadatos de la posición (comportamiento verificado de upstream
+//!    `src/map.cpp`; ver [`server::apply_node`]).
+//! 6. Fase 5 (gate [`ServerConfig::chat_enabled`]):
 //!    `TOSERVER_CHAT_MESSAGE` (extensión `0x8002`) se valida (contenido
-//!    ≤ 512 bytes UTF-8, `sender` corregido al jugador autenticado de la
-//!    conexión) y se difunde `TOCLIENT_CHAT_MESSAGE` (`0x8003`) a todos los
-//!    clientes; con el flag apagado se loguea e ignora.
+//!    ≤ 512 bytes UTF-8, `sender` corregido a la identidad de la conexión —
+//!    nombre autenticado del login con `auth.enabled`, `player_name` del
+//!    INIT sin él—) y se difunde `TOCLIENT_CHAT_MESSAGE` (`0x8003`) a todos
+//!    los clientes; con el flag apagado se loguea e ignora.
 //!    Cualquier otro frame posterior cierra la conexión.
 //!
 //! Ante un frame malformado, un payload inválido, un id de comando
@@ -129,6 +145,48 @@
 //!   lo guarda al apagar, ANTES del shutdown de mods (mecanismo:
 //!   `lpersist`, módulo interno [`persistence`]). Con el flag apagado, cero
 //!   escrituras en disco.
+//!
+//! ## Fase 6 (ola 2): login, día/noche, metadatos y runtime de mods
+//!
+//! Cuatro añadidos, todos gateados por [`ServerConfig`] (misma política
+//! opt-in: apagados/neutrales por defecto):
+//!
+//! * **[`ServerConfig::auth_enabled`]** — login de jugadores: tras el
+//!   `TOSERVER_INIT2` el servidor espera `TOSERVER_LOGIN` (timeout
+//!   [`server::DEFAULT_LOGIN_TIMEOUT`]) y verifica las credenciales contra
+//!   [`lauth::AuthManager`] (`Inner::auth`): usuario desconocido →
+//!   auto-registro en el primer login (simplificación documentada; el
+//!   registro explícito de upstream es fase 7), usuario conocido →
+//!   `authenticate`. Éxito → `TOCLIENT_LOGIN_OK` (la sesión se invalida al
+//!   desconectar la conexión); fallo → `TOCLIENT_ACCESS_DENIED`
+//!   (`SERVER_ACCESSDENIED_WRONG_PASSWORD`, razón genérica) + cierre. Las
+//!   ediciones/chats antes del login exitoso se descartan con log y el
+//!   `sender` del chat pasa a ser el nombre AUTENTICADO. **Seguridad honesta:
+//!   la contraseña viaja EN CLARO por TCP hasta la fase 7 (SRP-6a/TLS)**; en
+//!   reposo `lauth` hashea con `sha256(salt||password)`.
+//! * **[`ServerConfig::daynight_enabled`] +
+//!   [`ServerConfig::daynight_time_speed`]** — ciclo día/noche: el loop de
+//!   tick ([`timers`]) avanza un [`llight::DayNightCycle`] con
+//!   `dtime * (time_speed / 72.0)` (mapeo documentado en `llight::daynight`;
+//!   con `time_speed` 72, un día dura
+//!   [`llight::DEFAULT_DAY_LENGTH_SECONDS`] = 1200 s reales) y la hora se
+//!   difunde como `TOCLIENT_TIME_OF_DAY` (al terminar el streaming de cada
+//!   conexión + cada [`server::TIME_OF_DAY_BROADCAST_INTERVAL`] = 30 s).
+//!   Accessor público: [`Server::daynight_time`].
+//! * **Metadatos al eliminar nodos** (sin gate): una edición cuyo contenido
+//!   es `"air"` limpia los metadatos de la posición
+//!   ([`lmap::Map::clear_metadata`] vía [`server::apply_node`]),
+//!   comportamiento verificado en upstream `src/map.cpp`
+//!   (`removeNodeAndUpdate` → `removeNodeMetadata`); la cita completa está
+//!   en la doc de [`server::apply_node`]. Sin mensajes de cable nuevos de
+//!   metadatos (decisión de `NOTES.md`: upstream tampoco los difunde en este
+//!   subset).
+//! * **[`ServerConfig::mod_runtime`]** — backend de scripts de los mods
+//!   (`"luau"` default o `"wasm"`; valor desconocido → fallback `"luau"` con
+//!   warn): lo usa el hilo de mods (módulo interno [`mods`]) para construir
+//!   el `ModRegistry`. Con `"wasm"`, los mods de scripts de texto fallan SU
+//!   carga (error claro de `lmods`, logueado y saltado por `load_all`): el
+//!   servidor no se tumba.
 //!
 //! ## Ejemplo
 //!

@@ -60,7 +60,8 @@ async fn main() {
 
     // Fase 5: ajustes del motor (`luanti.toml`). Carga tolerante: archivo
     // ausente o malformado → defaults (todos los flags opt-in apagados); el
-    // arranque nunca falla por ajustes.
+    // arranque nunca falla por ajustes. Fase 6 (ola 2): añade auth.enabled,
+    // daynight.enabled + time_speed y mods.runtime.
     let settings = lsettings::Settings::load_or_default(lsettings::DEFAULT_CONFIG_PATH);
     let config = ServerConfig::from_settings(&settings);
     info!(
@@ -73,8 +74,23 @@ async fn main() {
         save_enabled = config.save_enabled,
         world_dir = %config.world_dir.display(),
         mods_dir = %config.mods_dir.display(),
+        auth_enabled = config.auth_enabled,
+        daynight_enabled = config.daynight_enabled,
+        daynight_time_speed = config.daynight_time_speed,
+        mod_runtime = %config.mod_runtime,
         "ajustes activos (toda feature nueva es opt-in: ver luanti.toml)"
     );
+    // Fase 6: advertencia de seguridad HONESTA del login en claro (el
+    // propietario exige no omitirla): hasta la fase 7 (SRP-6a/TLS) la
+    // contraseña viaja sin cifrar por TCP.
+    if config.auth_enabled {
+        warn!(
+            "auth.enabled activo: la contraseña de los jugadores viaja EN CLARO \
+             por TCP hasta la fase 7 (SRP-6a/TLS, como el Luanti upstream); en \
+             reposo lauth hashea con sha256(salt||password). NO exponga este \
+             servidor a redes no confiables"
+        );
+    }
 
     let mut server = Server::new(config);
     // En el binario se permite propagar el fallo de bind como salida con

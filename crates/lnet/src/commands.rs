@@ -1,7 +1,8 @@
 //! Ids de comando del protocolo de red de Luanti (fase 1: handshake;
 //! fase 2: transferencia de bloques; fase 3: `INIT2`/aceptación de auth;
-//! fase 4: edición de nodos y fase 5: chat cliente↔servidor, con los
-//! comandos del rango de extensión propio [`EXTENSION_BASE`]).
+//! fase 4: edición de nodos; fase 5: chat cliente↔servidor; fase 6: login
+//! de jugadores y hora del día), con los comandos del rango de extensión
+//! propio [`EXTENSION_BASE`].
 //!
 //! # Fuentes
 //!
@@ -297,6 +298,81 @@ pub const TOSERVER_CHAT_MESSAGE: u16 = EXTENSION_BASE + 2;
 /// ya viene validado/formateado por el servidor (wave-2).
 pub const TOCLIENT_CHAT_MESSAGE: u16 = EXTENSION_BASE + 3;
 
+// ---------------------------------------------------------------------------
+// Fase 6 (ola 2): login de jugadores y hora del día — rango de extensión
+// ---------------------------------------------------------------------------
+//
+// La autenticación upstream es SRP-6a (handlers `Server::handleCommand_FirstSrp`
+// / `handleCommand_SrpBytesA` / `handleCommand_SrpBytesM` en
+// `src/network/serverpackethandler.cpp`; la contraseña NUNCA viaja en claro
+// por la red). SRP-6a completo + TLS es fase 7 (ver `NOTES.md`). El subset de
+// la ola 2 usa un login propio de extensión (`TOSERVER_LOGIN`) con la
+// contraseña en claro sobre TCP — decisión honesta y documentada, gateada por
+// `auth.enabled` (default `false`): en reposo `lauth` hashea con
+// `sha256(salt||password)`, pero EN LA RED el password viaja en claro hasta que
+// la fase 7 añada SRP-6a/TLS. No activar `auth.enabled` en redes no confiables.
+
+/// `TOSERVER_LOGIN` — inicio de sesión de un jugador tras el handshake
+/// (cliente → servidor). Subset propio Rust↔Rust de la fase 6 (ola 2),
+/// gateado por el ajuste `auth.enabled` (default `false`; el gate lo aplica
+/// `lserver`).
+///
+/// Id de extensión: [`EXTENSION_BASE`] + 4. **No existe en el Luanti
+/// upstream**: la auth upstream es SRP-6a (ver la sección de arriba; los
+/// comandos SRP tienen sus propios ids upstream y este subset no los
+/// implementa). Payload: [`crate::ToServerLogin`].
+///
+/// Flujo (lo implementa `lserver` en la ola 2): el cliente completa el
+/// handshake de fases 1-3 (`TOSERVER_INIT` → `TOCLIENT_HELLO` →
+/// `TOCLIENT_AUTH_ACCEPT` → `TOSERVER_INIT2`) y a continuación, SOLO si
+/// `auth.enabled = true`, envía [`TOSERVER_LOGIN`]. El servidor verifica las
+/// credenciales contra `lauth::AuthManager`:
+///
+/// * Éxito → [`TOCLIENT_LOGIN_OK`] (`0x8005`) y la conexión queda
+///   autorizada (edición/chat permitidos).
+/// * Fallo → [`TOCLIENT_ACCESS_DENIED`] (`0x0A`) con el código
+///   [`crate::SERVER_ACCESSDENIED_WRONG_PASSWORD`] (semántica upstream: es el
+///   código que usa upstream cuando falla la verificación SRP) y cierre de la
+///   conexión.
+///
+/// Simplificación documentada (fase 7 la elimina): si el `username` es
+/// desconocido, `lserver` lo REGISTRA automáticamente en el primer login
+/// (upstream tiene un flujo de registro explícito separado). Con
+/// `auth.enabled = false` el flujo de fases 1-3 es idéntico a las fases
+/// previas: no se espera este mensaje.
+pub const TOSERVER_LOGIN: u16 = EXTENSION_BASE + 4;
+
+/// `TOCLIENT_LOGIN_OK` — el servidor acepta el login del jugador
+/// (servidor → cliente). Subset propio de la fase 6 (ola 2); respuesta a
+/// [`TOSERVER_LOGIN`] cuando `auth.enabled = true`.
+///
+/// Id de extensión: [`EXTENSION_BASE`] + 5. Upstream NO tiene un comando
+/// equivalente dedicado: tras el éxito de SRP-6a el servidor sigue con la
+/// sesión (formspec/media, etc.) sin un "login OK" explícito. Este subset
+/// hace explícita la aceptación con el nombre de usuario autenticado. Payload:
+/// [`crate::ToClientLoginOk`]. El rechazo es [`TOCLIENT_ACCESS_DENIED`] (`0x0A`)
+/// con [`crate::SERVER_ACCESSDENIED_WRONG_PASSWORD`] (no existe un
+/// "login rechazado" dedicado, espejando que upstream no define
+/// `TOCLIENT_AUTH_REJECT`).
+pub const TOCLIENT_LOGIN_OK: u16 = EXTENSION_BASE + 5;
+
+/// `TOCLIENT_TIME_OF_DAY` — hora del mundo, difundida por el servidor
+/// (servidor → cliente). Subset propio de la fase 6 (ola 2), gateado por el
+/// ajuste `daynight.enabled` (default `false`; el gate lo aplica `lserver`,
+/// que avanza su `llight::DayNightCycle` en el loop de tick).
+///
+/// Id de extensión: [`EXTENSION_BASE`] + 6. Upstream SÍ define un comando con
+/// este nombre: `TOCLIENT_TIME_OF_DAY = 0x29` (verificado el 2026-12-17 en
+/// `src/network/networkprotocol.h`, enum `ToClientCommand`, tag `master`). Su
+/// cable upstream viaja como `u16` (un día = 24000 unidades de tiempo, ver el
+/// análisis de `src/util/daynightratio.h` documentado en `llight::daynight`);
+/// este subset bincode lleva `f32` en `0..=1` (`1.0` = un día completo,
+/// `0.5` = mediodía, igual que `DayNightCycle::time`), de modo que reutilizar
+/// el id upstream sugeriría una compatibilidad de wire que no existe (mismo
+/// precedente y razón que el chat de la fase 5). La conversión a ids/cable
+/// upstream es fase 7. Payload: [`crate::ToClientTimeOfDay`].
+pub const TOCLIENT_TIME_OF_DAY: u16 = EXTENSION_BASE + 6;
+
 /// Devuelve un nombre legible de `cmd` para debugging y logs.
 ///
 /// Cubre los ids definidos en este módulo; un id desconocido devuelve
@@ -315,6 +391,9 @@ pub fn command_name(cmd: u16) -> &'static str {
         TOSERVER_EDIT_NODE => "TOSERVER_EDIT_NODE",
         TOSERVER_CHAT_MESSAGE => "TOSERVER_CHAT_MESSAGE",
         TOCLIENT_CHAT_MESSAGE => "TOCLIENT_CHAT_MESSAGE",
+        TOSERVER_LOGIN => "TOSERVER_LOGIN",
+        TOCLIENT_LOGIN_OK => "TOCLIENT_LOGIN_OK",
+        TOCLIENT_TIME_OF_DAY => "TOCLIENT_TIME_OF_DAY",
         _ => "UNKNOWN",
     }
 }
@@ -390,11 +469,18 @@ mod tests {
         // comandos con los mismos nombres en 0x32/0x2F, ver sección "Chat").
         assert_eq!(TOSERVER_CHAT_MESSAGE, 0x8002);
         assert_eq!(TOCLIENT_CHAT_MESSAGE, 0x8003);
+        // Fase 6 (ola 2): login y hora del día.
+        assert_eq!(TOSERVER_LOGIN, 0x8004);
+        assert_eq!(TOCLIENT_LOGIN_OK, 0x8005);
+        assert_eq!(TOCLIENT_TIME_OF_DAY, 0x8006);
         // El bit alto está activo en todos (marcan extensión propia).
         assert_eq!(EXTENSION_BASE & 0x8000, 0x8000);
         assert_eq!(TOSERVER_EDIT_NODE & 0x8000, 0x8000);
         assert_eq!(TOSERVER_CHAT_MESSAGE & 0x8000, 0x8000);
         assert_eq!(TOCLIENT_CHAT_MESSAGE & 0x8000, 0x8000);
+        assert_eq!(TOSERVER_LOGIN & 0x8000, 0x8000);
+        assert_eq!(TOCLIENT_LOGIN_OK & 0x8000, 0x8000);
+        assert_eq!(TOCLIENT_TIME_OF_DAY & 0x8000, 0x8000);
     }
 
     #[test]
@@ -425,10 +511,13 @@ mod tests {
             0x30, // TOSERVER_SIGNTEXT / TOCLIENT_CHAT_MESSAGE_OLD
         ];
         // Todos los ids de extensión definidos en este módulo.
-        const OWN_IDS: [u16; 3] = [
+        const OWN_IDS: [u16; 6] = [
             TOSERVER_EDIT_NODE,
             TOSERVER_CHAT_MESSAGE,
             TOCLIENT_CHAT_MESSAGE,
+            TOSERVER_LOGIN,
+            TOCLIENT_LOGIN_OK,
+            TOCLIENT_TIME_OF_DAY,
         ];
         for id in UPSTREAM_IDS {
             for &own in &OWN_IDS {
@@ -445,8 +534,9 @@ mod tests {
     fn command_name_covers_edit_node() {
         assert_eq!(command_name(TOSERVER_EDIT_NODE), "TOSERVER_EDIT_NODE");
         // Un id de extensión todavía no definido sigue siendo UNKNOWN.
-        // (0x8002/0x8003 ya NO son libres: son el chat de fase 5; se usa el
-        // extremo alto del rango, que permanece libre.)
+        // (0x8002..=0x8006 ya NO son libres: chat de fase 5 y login/hora del
+        // día de fase 6; se usa el extremo alto del rango, que permanece
+        // libre.)
         assert_eq!(command_name(EXTENSION_BASE), "UNKNOWN");
         assert_eq!(command_name(0xFFFE), "UNKNOWN");
     }
@@ -459,5 +549,15 @@ mod tests {
         // módulo.
         assert_eq!(command_name(TOSERVER_CHAT_MESSAGE), "TOSERVER_CHAT_MESSAGE");
         assert_eq!(command_name(TOCLIENT_CHAT_MESSAGE), "TOCLIENT_CHAT_MESSAGE");
+    }
+
+    #[test]
+    fn command_name_covers_login_and_time_of_day() {
+        // Fase 6 (ola 2): TOSERVER_LOGIN no existe upstream (la auth upstream
+        // es SRP-6a); TOCLIENT_TIME_OF_DAY sí existe upstream (0x29) pero con
+        // cable distinto — ver docs de cada constante.
+        assert_eq!(command_name(TOSERVER_LOGIN), "TOSERVER_LOGIN");
+        assert_eq!(command_name(TOCLIENT_LOGIN_OK), "TOCLIENT_LOGIN_OK");
+        assert_eq!(command_name(TOCLIENT_TIME_OF_DAY), "TOCLIENT_TIME_OF_DAY");
     }
 }
