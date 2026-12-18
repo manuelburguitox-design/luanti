@@ -1,0 +1,57 @@
+[package]
+name = "landroid"
+description = "Frontend Android jugable del motor Luanti en Rust: GameActivity (AGDK) + winit 0.30 + wgpu 31 (vía lrender), cliente de red (lclient), controles táctiles, día/noche y APK arm64"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Librería nativa que carga `MainActivity` vía `System.loadLibrary("main")`
+# (ver `android/app/src/main/AndroidManifest.xml`, meta-data `android.app.lib_name`).
+[lib]
+name = "main"
+crate-type = ["cdylib"]
+
+[dependencies]
+# Crates del motor que consume el frontend (AGENTS.md §5): malla de chunks,
+# mapa/contenidos, fundamentos, cliente de red y registro de contenidos del
+# generador de mundo (ids/names del servidor). Los cinco los usan los
+# módulos puros (compilan en cualquier target); `lrender` vive en la sección
+# de target Android (solo `app` lo consume).
+lmesh = { path = "../lmesh" }
+lmap = { path = "../lmap" }
+lcore = { path = "../lcore" }
+lclient = { path = "../lclient" }
+lworldgen = { path = "../lworldgen" }
+# Errores tipados de la app (AGENTS.md §3.7).
+thiserror = { workspace = true }
+# Logs estructurados → logcat en Android vía paranoid-android.
+tracing = { workspace = true }
+# Runtime async del hilo de red (connect/read/apply de lclient + select! para
+# las órdenes de edición desde el hilo del event loop). El arranque en modo
+# solo NO lo usa (queda para el switch futuro con servidor).
+tokio = { workspace = true }
+# Mallado/generación paralelos del mundo solo (rayon, el mismo pool que usa
+# lworldgen::generate_blocks_parallel).
+rayon = { workspace = true }
+
+# Stack Android (spike de investigación 2026-12-18, ver NOTES.md):
+# GameActivity vía winit 0.30 ESTABLE con la feature `android-game-activity`.
+[target.'cfg(target_os = "android")'.dependencies]
+# Render GPU (lrender::Renderer/Camera/RenderSettings): lo consume SOLO
+# `app` (módulo del event loop, cfg android). Gateado por target para que
+# el build host no lo reporte como dependencia sin usar (cargo clippy
+# --all-targets del host: sin warnings).
+lrender = { path = "../lrender" }
+winit = { workspace = true, features = ["android-game-activity"] }
+# Instance/InstanceDescriptor/Backends de la ruta GPU (app.rs); la MISMA
+# versión 31 que consume lrender (Cargo unifica).
+wgpu = { workspace = true }
+# block_on del bootstrap async de lrender en Event::Resumed.
+pollster = { workspace = true }
+# Handles de surface para wgpu (OwnedWindowHandle con acquire/release en Android).
+raw-window-handle = { workspace = true }
+# tracing → logcat (lo usa el ejemplo known-good rust-mobile).
+paranoid-android = { workspace = true }
+# Capa fmt del subscriber de logcat (el workspace trae solo env-filter).
+tracing-subscriber = { workspace = true, features = ["fmt"] }

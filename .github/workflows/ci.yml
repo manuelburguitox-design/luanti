@@ -39,3 +39,143 @@ jobs:
         run: cargo build --workspace
       - name: Test
         run: cargo test --workspace --no-fail-fast
+
+  # --- Fase 7: verificación del frontend Android (`landroid`) ---
+  # NO se usa android-actions/setup-android@v3: su sdkmanager (cmdline-tools
+  # 16.0) falla con exit 1 en ubuntu-latest (run 50294989607, 2026-12-18).
+  # Los runners YA traen el SDK preinstalado en /usr/local/lib/android/sdk;
+  # se detecta el NDK directamente y, si faltara, se instala r29 con el
+  # sdkmanager preinstalado. El build.rs de android-activity (vía winit) usa
+  # cc-rs y exige el toolchain clang del NDK incluso para `check` — por eso
+  # el env CC/CXX/AR del target (mismo patrón que ~/bin/android-check.sh del
+  # orquestador, verificado 2026-12-18 con landroid en el Codespace).
+  android-check:
+    name: android check (aarch64-linux-android)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Toolchain NDK (preinstalado o r29 por sdkmanager)
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK_BIN=$(ls -d "$SDK"/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin 2>/dev/null | sort -V | tail -1)
+          if [ -z "$NDK_BIN" ]; then
+            SDKMAN=$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)
+            echo "NDK preinstalado no encontrado; instalando r29 con $SDKMAN"
+            "$SDKMAN" --sdk_root="$SDK" "ndk;29.0.14206865" </dev/null
+            NDK_BIN=$(ls -d "$SDK"/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin 2>/dev/null | sort -V | tail -1)
+          fi
+          test -n "$NDK_BIN"
+          echo "$NDK_BIN" >> "$GITHUB_PATH"
+          {
+            echo "CC_aarch64_linux_android=$NDK_BIN/aarch64-linux-android26-clang"
+            echo "CXX_aarch64_linux_android=$NDK_BIN/aarch64-linux-android26-clang++"
+            echo "AR_aarch64_linux_android=$NDK_BIN/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK_BIN/aarch64-linux-android26-clang"
+          } >> "$GITHUB_ENV"
+      - name: Check del target Android
+        run: cargo check -p landroid --target aarch64-linux-android
+
+  android-apk:
+    name: android APK (arm64 debug, artefacto)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Caché de Gradle (distribución + caches)
+        uses: actions/cache@v4
+        with:
+          path: ~/.gradle
+          key: gradle-${{ runner.os }}-${{ hashFiles('crates/landroid/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-${{ runner.os }}-
+      - name: Toolchain NDK (preinstalado o r29 por sdkmanager)
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK_BIN=$(ls -d "$SDK"/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin 2>/dev/null | sort -V | tail -1)
+          if [ -z "$NDK_BIN" ]; then
+            SDKMAN=$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)
+            echo "NDK preinstalado no encontrado; instalando r29 con $SDKMAN"
+            "$SDKMAN" --sdk_root="$SDK" "ndk;29.0.14206865" </dev/null
+            NDK_BIN=$(ls -d "$SDK"/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin 2>/dev/null | sort -V | tail -1)
+          fi
+          test -n "$NDK_BIN"
+          echo "$NDK_BIN" >> "$GITHUB_PATH"
+          {
+            echo "CC_aarch64_linux_android=$NDK_BIN/aarch64-linux-android26-clang"
+            echo "CXX_aarch64_linux_android=$NDK_BIN/aarch64-linux-android26-clang++"
+            echo "AR_aarch64_linux_android=$NDK_BIN/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK_BIN/aarch64-linux-android26-clang"
+          } >> "$GITHUB_ENV"
+      - name: Instalar cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Librería nativa + APK (comandos del README de landroid)
+        working-directory: crates/landroid
+        run: |
+          cargo ndk -t arm64-v8a --platform 26 \
+              -o android/app/src/main/jniLibs/ \
+              build --release --manifest-path ../../Cargo.toml -p landroid
+          cd android && ./gradlew assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: luanti-android-debug
+          path: crates/landroid/android/app/build/outputs/apk/debug/*.apk
+          retention-days: 14
+
+  # Smoke de la app en emulador Android de CI (best-effort): los runners
+  # ubuntu-latest tienen KVM (virtualización Android soportada por GitHub);
+  # el emulador x86_64 con SwiftShader da GPU por software suficiente para
+  # verificar que la app ARRANCA, genera el mundo y dibuja (screenshot) +
+  # logcat. NO bloquea el merge (continue-on-error): la fricción conocida de
+  # módulos kernel del emulador en ubuntu-24.04 (actions/runner-images#14184)
+  # puede impedir el boot en algún run — la verificación definitiva es el
+  # dispositivo del propietario.
+  android-emulator-smoke:
+    name: android emulator smoke (best-effort)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    needs: android-apk
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Descargar el APK del job android-apk
+        uses: actions/download-artifact@v4
+        with:
+          name: luanti-android-debug
+          path: apk/
+      - name: Boot del emulador + instalar + lanzar + screenshot + logcat
+        uses: reactivecirculator/android-emulator-runner@v2
+        with:
+          api-level: 31
+          arch: x86_64
+          script: |
+            adb wait-for-device
+            adb install -r apk/*.apk
+            adb shell am start -n dev.luanti.landroid/.MainActivity
+            sleep 30
+            adb exec-out screencap -p > screenshot.png || true
+            adb logcat -d -s landroid > logcat-landroid.txt || true
+            adb logcat -d *:W > logcat-full.txt || true
+            ls -la screenshot.png logcat-landroid.txt logcat-full.txt || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: emulator-smoke
+          path: |
+            screenshot.png
+            logcat-landroid.txt
+            logcat-full.txt
+          retention-days: 14
+          if-no-files-found: warn

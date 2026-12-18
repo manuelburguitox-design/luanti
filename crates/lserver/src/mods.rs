@@ -360,6 +360,10 @@ impl ModHostAccess for ServerHost {
                         gameplay::add_items_at(&self.inner, &player, target, &item, count, slot)
                     }
                 };
+                // Se captura ANTES del match: el brazo `Err` mueve `err`
+                // (el `result` queda parcialmente movido y ya no se puede
+                // consultar después).
+                let applied = result.is_ok();
                 match result {
                     Ok(0) => debug!(
                         mod = mod_name,
@@ -388,6 +392,14 @@ impl ModHostAccess for ServerHost {
                         %err,
                         "inventory_add de mod rechazado"
                     ),
+                }
+                // Ola 3 (cable de inventario): el cambio fue aplicado (a
+                //unque sea parcial —leftover—): empujar el snapshot
+                // actualizado a las conexiones del jugador dueño (push
+                // proactivo; sin conexiones registradas, el cliente
+                // refrescará con TOSERVER_INVENTORY_REQUEST).
+                if applied {
+                    crate::server::push_inventory_update(&self.inner, &player);
                 }
             }
             ModCommand::InventoryRemove {
@@ -419,6 +431,9 @@ impl ModHostAccess for ServerHost {
                     );
                 } else {
                     debug!(mod = mod_name, %player, %item, count, %list, "inventory_remove aplicado");
+                    // Ola 3: push del snapshot actualizado al dueño (ver
+                    // InventoryAdd).
+                    crate::server::push_inventory_update(&self.inner, &player);
                 }
             }
             ModCommand::Craft { player } => {
@@ -427,13 +442,20 @@ impl ModHostAccess for ServerHost {
                 // ver crate::crafting). Las denegaciones se loguean (misma
                 // política de aislamiento que el resto de comandos).
                 match gameplay::craft(&self.inner, &player) {
-                    CraftStatus::Crafted(result) => info!(
-                        mod = mod_name,
-                        %player,
-                        item = %result.item,
-                        count = result.count,
-                        "crafteo de mod aplicado"
-                    ),
+                    CraftStatus::Crafted(result) => {
+                        info!(
+                            mod = mod_name,
+                            %player,
+                            item = %result.item,
+                            count = result.count,
+                            "crafteo de mod aplicado"
+                        );
+                        // Ola 3: el grid se consumió y el resultado quedó
+                        // en craftresult — push del snapshot actualizado al
+                        // dueño (las denegaciones NO cambian el estado: no
+                        // empujan).
+                        crate::server::push_inventory_update(&self.inner, &player);
+                    }
                     CraftStatus::NoRecipe => warn!(
                         mod = mod_name,
                         %player,

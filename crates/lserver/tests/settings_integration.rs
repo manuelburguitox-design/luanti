@@ -39,8 +39,8 @@ use lnet::{
     decode_frame, decode_message, encode_frame, ToClientAddNode, ToClientAuthAccept,
     ToClientBlockData, ToClientChatMessage, ToClientHello, ToServerChatMessage, ToServerEditNode,
     ToServerInit, ToServerInit2, TOCLIENT_ADDNODE, TOCLIENT_AUTH_ACCEPT, TOCLIENT_BLOCKDATA,
-    TOCLIENT_CHAT_MESSAGE, TOCLIENT_HELLO, TOSERVER_CHAT_MESSAGE, TOSERVER_EDIT_NODE,
-    TOSERVER_INIT, TOSERVER_INIT2,
+    TOCLIENT_CHAT_MESSAGE, TOCLIENT_HELLO, TOCLIENT_INVENTORY, TOSERVER_CHAT_MESSAGE,
+    TOSERVER_EDIT_NODE, TOSERVER_INIT, TOSERVER_INIT2,
 };
 use lserver::{Server, ServerConfig};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -283,8 +283,10 @@ where
 }
 
 /// Drena frames hasta `QUIET` de silencio; devuelve los bloques recibidos
-/// (pos → bloque decodificado con `deserialize_bulk(2, 1)`). Cualquier otro
-/// comando es fallo del test en estos casos (nadie más difunde).
+/// (pos → bloque decodificado con `deserialize_bulk(2, 1)`). El snapshot
+/// inicial de inventario de la ola 3 (`TOCLIENT_INVENTORY`, que el servidor
+/// envía tras el streaming) se tolera y se descarta; CUALQUIER otro comando
+/// no bloque es fallo del test en estos casos (nadie más difunde).
 async fn drain_blocks<R>(read: &mut R) -> HashMap<V3S, MapBlock>
 where
     R: AsyncRead + Unpin,
@@ -304,6 +306,12 @@ where
             .expect("timeout leyendo frame")
             .expect("lectura de frame");
         let (cmd, payload) = decode_frame(&frame).expect("frame malformado");
+        if cmd == TOCLIENT_INVENTORY {
+            // Ola 3: snapshot inicial del inventario de la conexión (llega
+            // detrás de los bloques del streaming). Estos tests no usan el
+            // inventario: se descarta.
+            continue;
+        }
         assert_eq!(cmd, TOCLIENT_BLOCKDATA, "comando inesperado drenando");
         let data: ToClientBlockData = decode_message(&payload).expect("BLOCKDATA no decodificable");
         let mut block = MapBlock::new();

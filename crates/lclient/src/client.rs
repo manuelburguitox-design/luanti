@@ -128,6 +128,20 @@
 //! identidad del emisor— la aplica el SERVIDOR; el cliente solo pre-chequea
 //! la longitud ([`CHAT_MAX_CONTENT_BYTES`]).
 //!
+//! # Inventario y crafteo (ola 3 + gameplay)
+//!
+//! El servidor envía el snapshot del inventario del jugador como
+//! [`ServerMessage::Inventory`] (`TOCLIENT_INVENTORY`, `0x8007`): el
+//! cliente lo registra al recibirlo ([`Client::inventory`] —solo slots
+//! ocupados, con `(list, slot, item, count)`; los no listados están
+//! vacíos—). Para operar se envía [`Client::send_inventory_move`]
+//! (`TOSERVER_INVENTORY_MOVE`, `0x8008`), [`Client::send_craft_request`]
+//! (`TOSERVER_CRAFT_REQUEST`, `0x8009`) o [`Client::send_inventory_request`]
+//! (`TOSERVER_INVENTORY_REQUEST`, `0x800A`). El jugador objetivo es SIEMPRE
+//! la identidad autenticada de la conexión (los mensajes no llevan
+//! jugador); la validación autoritativa —listas, rangos, límites de stack—
+//! la aplica el servidor (el cliente solo pre-chequea `count >= 1`).
+//!
 //! # Errores
 //!
 //! Ninguna operación paniquea (`AGENTS.md` §3): los frames malformados, los
@@ -143,9 +157,11 @@ use lcore::{MAP_BLOCK_SIZE, V3S};
 use lmap::{Map, MapBlock, MapNode};
 use lnet::{
     command_name, decode_frame, encode_frame, ToClientAccessDenied, ToClientAddNode,
-    ToClientAuthAccept, ToClientBlockData, ToClientHello, ToClientRemoveNode, ToServerChatMessage,
-    ToServerEditNode, ToServerInit, ToServerInit2, ToServerLogin, AUTH_MECHANISM_NONE,
-    TOSERVER_CHAT_MESSAGE, TOSERVER_EDIT_NODE, TOSERVER_INIT, TOSERVER_INIT2, TOSERVER_LOGIN,
+    ToClientAuthAccept, ToClientBlockData, ToClientHello, ToClientInventory, ToClientRemoveNode,
+    ToServerChatMessage, ToServerCraftRequest, ToServerEditNode, ToServerInit, ToServerInit2,
+    ToServerInventoryMove, ToServerInventoryRequest, ToServerLogin, AUTH_MECHANISM_NONE,
+    TOSERVER_CHAT_MESSAGE, TOSERVER_CRAFT_REQUEST, TOSERVER_EDIT_NODE, TOSERVER_INIT,
+    TOSERVER_INIT2, TOSERVER_INVENTORY_MOVE, TOSERVER_INVENTORY_REQUEST, TOSERVER_LOGIN,
 };
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
@@ -375,6 +391,14 @@ pub struct Client {
     /// primer mensaje. La registra [`Client::read_message_with`] al
     /// decodificar el frame.
     daynight_time: Option<f32>,
+    /// Último snapshot de inventario recibido (`TOCLIENT_INVENTORY`, ola 3 +
+    /// gameplay): solo los slots OCUPADOS del inventario del jugador dueño
+    /// de ESTA conexión (los no listados están vacíos). `None` hasta
+    /// recibir el primer snapshot. Lo registra
+    /// [`Client::read_message_with`] al decodificar el frame (método
+    /// privado `record_session_state`), como el username autenticado y la
+    /// hora del día.
+    inventory: Option<ToClientInventory>,
 }
 
 impl Client {
@@ -447,6 +471,7 @@ impl Client {
             auth_accept: None,
             authenticated_username: None,
             daynight_time: None,
+            inventory: None,
         };
 
         // Etapa 1: TOSERVER_INIT (compresión 0 = NETPROTO_COMPRESSION_NONE;
@@ -690,6 +715,13 @@ impl Client {
                     "TOCLIENT_LOGIN_OK recibido; username autenticado registrado"
                 );
             }
+            ServerMessage::Inventory(snapshot) => {
+                self.inventory = Some(snapshot.clone());
+                debug!(
+                    entries = snapshot.entries.len(),
+                    "TOCLIENT_INVENTORY recibido; snapshot de inventario registrado"
+                );
+            }
             _ => {}
         }
     }
@@ -716,6 +748,25 @@ impl Client {
     /// decodificar el frame (no depende de [`Client::apply_message`]).
     pub fn daynight_time(&self) -> Option<f32> {
         self.daynight_time
+    }
+
+    /// Último snapshot de inventario recibido (ola 3 + gameplay).
+    ///
+    /// `Some` desde el primer [`TOCLIENT_INVENTORY`](lnet::TOCLIENT_INVENTORY)
+    /// (`0x8007`) —el servidor lo envía al quedar la conexión lista, tras
+    /// cada movimiento/crafteo propio y en cada
+    /// [`Client::send_inventory_request`]—. **Contrato del snapshot** (ver
+    /// [`lnet::ToClientInventory`]): las `entries` cubren SOLO los slots
+    /// ocupados, cada una con `(list, slot, item, count)`; los slots NO
+    /// listados están VACÍOS. Las listas son `"main"` (32 slots), `"craft"`
+    /// (grid 3×3 = 9 slots, orden fila-mayor) y `"craftresult"` (1 slot);
+    /// quien reconstruye la grilla (p. ej. el frontend Android) indexa por
+    /// `(list, slot)` y trata el resto como vacío. El snapshot es SIEMPRE
+    /// del jugador dueño de ESTA conexión (el servidor nunca manda el
+    /// inventario de otro). Lo registra [`Client::read_message_with`] al
+    /// decodificar el frame (no depende de [`Client::apply_message`]).
+    pub fn inventory(&self) -> Option<&ToClientInventory> {
+        self.inventory.as_ref()
     }
 
     /// Aplica un mensaje del servidor al mundo local.
@@ -816,6 +867,17 @@ impl Client {
                 );
                 Ok(())
             }
+            ServerMessage::Inventory(snapshot) => {
+                // Ola 3: el snapshot NO toca el `Map` (no hay estado de
+                // mundo que aplicar —es inventario, no nodos—). Lo registró
+                // read_message_with al decodificar el frame
+                // (record_session_state); aquí solo se loguea.
+                debug!(
+                    entries = snapshot.entries.len(),
+                    "TOCLIENT_INVENTORY recibido; snapshot ya registrado al decodificarse (no afecta al Map)"
+                );
+                Ok(())
+            }
             ServerMessage::Denied(denied) => {
                 warn!(
                     code = denied.code,
@@ -907,6 +969,107 @@ impl Client {
         let frame = encode_frame(TOSERVER_CHAT_MESSAGE, &msg)?;
         self.send_frame(frame).await?;
         debug!(content, "mensaje de chat enviado al servidor");
+        Ok(())
+    }
+
+    /// Envía un movimiento de inventario al servidor
+    /// (`TOSERVER_INVENTORY_MOVE`, id de extensión `0x8008`).
+    ///
+    /// Mueve hasta `count` unidades del slot `from_slot` de la lista
+    /// `from_list` al slot `to_slot` de la lista `to_list` del inventario
+    /// del jugador AUTENTICADO de la conexión (el mensaje NO lleva jugador —
+    /// patrón chat de la ola 2—: un cliente nunca opera el inventario de
+    /// otro). Nombres de lista válidos (los fija el servidor): `"main"`,
+    /// `"craft"`, `"craftresult"`.
+    ///
+    /// El servidor valida (listas conocidas, slots en rango, `count >= 1`,
+    /// destino compatible), aplica el movimiento y responde con el snapshot
+    /// [`TOCLIENT_INVENTORY`](lnet::TOCLIENT_INVENTORY) actualizado (que
+    /// [`Client::read_message_with`] registra en [`Client::inventory`]).
+    /// Las denegaciones (lista desconocida, slot fuera de rango, origen
+    /// vacío, destino con otro item, `count` 0) son SILENCIOSAS para el
+    /// cliente y se loguean en el servidor (política de edición/chat).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Protocol`]: el cliente no está conectado, o `count` es 0
+    ///   (pre-chequeo barato; la validación autoritativa —listas, rangos,
+    ///   límites de stack— la aplica el servidor, no se duplica aquí).
+    /// - [`Error::Core`]: bincode no pudo serializar el mensaje.
+    /// - [`Error::Io`]: error de escritura (la conexión se cierra).
+    pub async fn send_inventory_move(
+        &mut self,
+        from_list: &str,
+        from_slot: u16,
+        to_list: &str,
+        to_slot: u16,
+        count: u16,
+    ) -> Result<()> {
+        // Pre-chequeo mínimo (no autoritativo): el servidor exige count >= 1
+        // y deniega en silencio; aquí se avisa al llamador sin tocar la red
+        // (mismo patrón que el pre-chequeo de longitud de send_chat).
+        if count == 0 {
+            return Err(Error::Protocol(
+                "inventory move count must be at least 1".to_owned(),
+            ));
+        }
+        let msg = ToServerInventoryMove {
+            from_list: from_list.to_owned(),
+            from_slot,
+            to_list: to_list.to_owned(),
+            to_slot,
+            count,
+        };
+        let frame = encode_frame(TOSERVER_INVENTORY_MOVE, &msg)?;
+        self.send_frame(frame).await?;
+        debug!(
+            from_list,
+            from_slot, to_list, to_slot, count, "movimiento de inventario enviado al servidor"
+        );
+        Ok(())
+    }
+
+    /// Solicita un crafteo al servidor (`TOSERVER_CRAFT_REQUEST`, id de
+    /// extensión `0x8009`).
+    ///
+    /// Payload vacío por diseño (el jugador es la identidad autenticada de
+    /// la conexión): el servidor craftea UNA vez desde el grid de SU
+    /// inventario y responde SIEMPRE con el snapshot
+    /// [`TOCLIENT_INVENTORY`](lnet::TOCLIENT_INVENTORY) actualizado —el
+    /// resultado cae en `craftresult` y el cliente lo ve ahí—. Las
+    /// denegaciones (grid sin receta / slot de resultado bloqueado) se
+    /// loguean en el servidor y son silenciosas para el cliente.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Protocol`]: el cliente no está conectado.
+    /// - [`Error::Core`]: bincode no pudo serializar el mensaje.
+    /// - [`Error::Io`]: error de escritura (la conexión se cierra).
+    pub async fn send_craft_request(&mut self) -> Result<()> {
+        let frame = encode_frame(TOSERVER_CRAFT_REQUEST, &ToServerCraftRequest)?;
+        self.send_frame(frame).await?;
+        debug!("solicitud de crafteo enviada al servidor");
+        Ok(())
+    }
+
+    /// Pide el snapshot del inventario al servidor
+    /// (`TOSERVER_INVENTORY_REQUEST`, id de extensión `0x800A`).
+    ///
+    /// Útil para refrescar el estado tras cambios causados por MODS entre
+    /// acciones del cliente (el servidor también los empuja por su canal
+    /// directo, pero una REQUEST es el camino determinista de reconciliar).
+    /// El servidor responde SIEMPRE con el snapshot (jugador sin inventario
+    /// → snapshot vacío estándar).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Protocol`]: el cliente no está conectado.
+    /// - [`Error::Core`]: bincode no pudo serializar el mensaje.
+    /// - [`Error::Io`]: error de escritura (la conexión se cierra).
+    pub async fn send_inventory_request(&mut self) -> Result<()> {
+        let frame = encode_frame(TOSERVER_INVENTORY_REQUEST, &ToServerInventoryRequest)?;
+        self.send_frame(frame).await?;
+        debug!("solicitud de snapshot de inventario enviada al servidor");
         Ok(())
     }
 
@@ -1011,6 +1174,7 @@ mod tests {
             auth_accept: None,
             authenticated_username: None,
             daynight_time: None,
+            inventory: None,
         }
     }
 
@@ -1510,5 +1674,109 @@ mod tests {
         // write_block debe recuperar el estado en vez de paniquear.
         let guard = write_block(&lock);
         assert_eq!(guard.get_node(V3S::ZERO).unwrap(), MapNode::new(NodeId(5)));
+    }
+
+    // -- ola 3: inventario/crafteo -----------------------------------------
+
+    /// Snapshot de ejemplo (mismo shape que produce el servidor).
+    fn inventory_sample() -> ToClientInventory {
+        use lnet::ToClientInventoryEntry;
+        ToClientInventory {
+            entries: vec![
+                ToClientInventoryEntry {
+                    list: "main".to_owned(),
+                    slot: 0,
+                    item: "default:wood".to_owned(),
+                    count: 6,
+                },
+                ToClientInventoryEntry {
+                    list: "craftresult".to_owned(),
+                    slot: 0,
+                    item: "default:planks".to_owned(),
+                    count: 4,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn detached_client_starts_without_inventory() {
+        // Sin conexión ni mensajes recibidos no hay snapshot (accessor None).
+        let client = detached();
+        assert_eq!(client.inventory(), None);
+    }
+
+    #[test]
+    fn record_session_state_updates_inventory_on_receipt() {
+        // record_session_state es el punto de registro del snapshot (lo
+        // llama read_message_with al decodificar cada frame): el accessor
+        // refleja el ÚLTIMO snapshot recibido.
+        let mut client = detached();
+        client.record_session_state(&ServerMessage::Inventory(inventory_sample()));
+        let snapshot = client.inventory().expect("snapshot registrado");
+        assert_eq!(snapshot.entries.len(), 2);
+        assert_eq!(snapshot.entries[0].item, "default:wood");
+        // Un segundo snapshot reemplaza al primero (el estado es "lo último").
+        client.record_session_state(&ServerMessage::Inventory(ToClientInventory {
+            entries: vec![],
+        }));
+        assert!(client.inventory().expect("snapshot").entries.is_empty());
+        // Otros mensajes no tocan el snapshot.
+        client.record_session_state(&ServerMessage::Unknown(0x7777));
+        assert!(client.inventory().expect("snapshot").entries.is_empty());
+    }
+
+    #[test]
+    fn apply_message_does_not_touch_the_world_for_inventory() {
+        // El snapshot NO toca el Map (no hay estado de mundo que aplicar:
+        // es inventario, no nodos). El registro lo hace read_message_with
+        // al decodificar (record_session_state), así que aplicar directamente
+        // deja el accessor en None.
+        let mut client = detached();
+        client
+            .apply_message(&ServerMessage::Inventory(inventory_sample()))
+            .expect("Inventory no afecta al mundo ni falla");
+        assert_eq!(client.world().block_count(), 0);
+        assert_eq!(client.inventory(), None);
+    }
+
+    #[tokio::test]
+    async fn send_inventory_without_connection_fails_cleanly() {
+        let mut client = detached();
+        let err = client
+            .send_inventory_move("main", 0, "craft", 0, 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        let err = client.send_craft_request().await.unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        let err = client.send_inventory_request().await.unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+    }
+
+    #[tokio::test]
+    async fn send_inventory_move_rejects_zero_count() {
+        // Pre-chequeo mínimo (no autoritativo): count 0 se rechaza ANTES de
+        // tocar la red (el servidor lo deniega en silencio).
+        let mut client = detached();
+        let err = client
+            .send_inventory_move("main", 0, "craft", 0, 0)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)));
+        assert!(
+            err.to_string().contains("count"),
+            "el error debe mencionar el count, got {err}"
+        );
+        // count 1 pasa el pre-chequeo (falla después por no estar
+        // conectado, con el error de "no conectado").
+        let err = client
+            .send_inventory_move("main", 0, "craft", 0, 1)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no conectado"),
+            "count 1 debe pasar el pre-chequeo, got {err}"
+        );
     }
 }

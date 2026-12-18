@@ -99,6 +99,19 @@
 //! `0.0..=1.0` (`0.5` = mediodía). El cliente la registra al recibirla
 //! ([`Client::daynight_time`]); no afecta al [`Map`] local.
 //!
+//! ## Inventario y crafteo (ola 3 + gameplay)
+//!
+//! El snapshot del inventario del jugador llega como
+//! [`ServerMessage::Inventory`] (`lnet::TOCLIENT_INVENTORY`, `0x8007`): el
+//! cliente lo registra al recibirlo ([`Client::inventory`] —solo slots
+//! ocupados, identificados por `(list, slot)`; los no listados están
+//! vacíos—). Para operar: [`Client::send_inventory_move`] (`0x8008`),
+//! [`Client::send_craft_request`] (`0x8009`) y
+//! [`Client::send_inventory_request`] (`0x800A`). El jugador objetivo es
+//! SIEMPRE la identidad autenticada de la conexión (los mensajes no llevan
+//! jugador —nunca se opera el inventario de otro—); la validación
+//! autoritativa (listas, rangos, límites de stack) la aplica el servidor.
+//!
 //! ## Errores
 //!
 //! Ninguna operación paniquea (`AGENTS.md` §3): frames malformados, payloads

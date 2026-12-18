@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- El cliente de red (lclient) habla TCP con lserver: permiso INTERNET.
+         En el dispositivo del propietario el servidor corre en el MISMO
+         teléfono (Termux, 127.0.0.1:30000); el permiso también permite
+         servidores en la LAN. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application
+        android:label="Luanti"
+        android:supportsRtl="true"
+        android:theme="@style/ActivityTheme">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!-- Nombre de la librería nativa que carga MainActivity:
+                 System.loadLibrary("main") ↔ [lib] name = "main" del crate. -->
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="main" />
+        </activity>
+    </application>
+
+</manifest>

@@ -24,6 +24,13 @@
 //!   credenciales el handshake sigue funcionando IGUAL (regresión) y
 //!   `daynight_time` es `None` hasta recibir un `TOCLIENT_TIME_OF_DAY`
 //!   (cabecera BE `0x80 0x06` verificada en el mock).
+//! * inventario/crafteo (ola 3): `TOCLIENT_INVENTORY` (`0x8007`) recibido y
+//!   registrado en `inventory()`; `send_inventory_move` /
+//!   `send_craft_request` / `send_inventory_request` emiten
+//!   `TOSERVER_INVENTORY_MOVE` (`0x8008`), `TOSERVER_CRAFT_REQUEST`
+//!   (`0x8009`) y `TOSERVER_INVENTORY_REQUEST` (`0x800A`) con sus payloads
+//!   (cabeceras BE verificadas en el mock; los requests de payload unitario
+//!   viajan con payload vacío).
 //! * timeouts: servidor mudo tras el handshake → `read_message` devuelve
 //!   `Err(Error::Timeout)` sin colgarse.
 //! * handshake fallido: `TOCLIENT_ACCESS_DENIED` → `Error::AccessDenied`
@@ -40,13 +47,15 @@ use lcore::{NodeId, V3S};
 use lmap::{MapBlock, MapNode};
 use lnet::{
     decode_frame, decode_message, encode_frame, ToClientAccessDenied, ToClientAddNode,
-    ToClientAuthAccept, ToClientBlockData, ToClientChatMessage, ToClientHello, ToClientLoginOk,
-    ToClientRemoveNode, ToClientTimeOfDay, ToServerChatMessage, ToServerEditNode, ToServerInit,
-    ToServerInit2, ToServerLogin, SERVER_ACCESSDENIED_WRONG_PASSWORD,
-    SERVER_ACCESSDENIED_WRONG_VERSION, TOCLIENT_ACCESS_DENIED, TOCLIENT_ADDNODE,
-    TOCLIENT_AUTH_ACCEPT, TOCLIENT_BLOCKDATA, TOCLIENT_CHAT_MESSAGE, TOCLIENT_HELLO,
-    TOCLIENT_LOGIN_OK, TOCLIENT_REMOVENODE, TOCLIENT_TIME_OF_DAY, TOSERVER_CHAT_MESSAGE,
-    TOSERVER_EDIT_NODE, TOSERVER_INIT, TOSERVER_INIT2, TOSERVER_LOGIN,
+    ToClientAuthAccept, ToClientBlockData, ToClientChatMessage, ToClientHello, ToClientInventory,
+    ToClientInventoryEntry, ToClientLoginOk, ToClientRemoveNode, ToClientTimeOfDay,
+    ToServerChatMessage, ToServerEditNode, ToServerInit, ToServerInit2, ToServerInventoryMove,
+    ToServerLogin, SERVER_ACCESSDENIED_WRONG_PASSWORD, SERVER_ACCESSDENIED_WRONG_VERSION,
+    TOCLIENT_ACCESS_DENIED, TOCLIENT_ADDNODE, TOCLIENT_AUTH_ACCEPT, TOCLIENT_BLOCKDATA,
+    TOCLIENT_CHAT_MESSAGE, TOCLIENT_HELLO, TOCLIENT_INVENTORY, TOCLIENT_LOGIN_OK,
+    TOCLIENT_REMOVENODE, TOCLIENT_TIME_OF_DAY, TOSERVER_CHAT_MESSAGE, TOSERVER_CRAFT_REQUEST,
+    TOSERVER_EDIT_NODE, TOSERVER_INIT, TOSERVER_INIT2, TOSERVER_INVENTORY_MOVE,
+    TOSERVER_INVENTORY_REQUEST, TOSERVER_LOGIN,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -954,6 +963,209 @@ async fn time_of_day_updates_daynight_time() {
         Some(0.0),
         "el segundo mensaje actualiza la hora registrada"
     );
+
+    server.await.expect("la tarea del mock terminó sin pánico");
+}
+
+// ---------------------------------------------------------------------------
+// Ola 3 + gameplay: cable de inventario/crafteo
+// ---------------------------------------------------------------------------
+
+/// `TOCLIENT_INVENTORY` (`0x8007`): el mock envía un snapshot (cabecera BE
+/// de extensión verificada) y el cliente lo recibe como
+/// `ServerMessage::Inventory`, lo registra en `inventory()` al leerlo y
+/// `apply_message` no toca el mundo (no hay estado de mundo que aplicar).
+#[tokio::test]
+async fn inventory_snapshot_from_server_is_received_and_recorded() {
+    let (listener, addr) = bind_mock().await;
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.expect("accept del mock");
+        mock_handshake(&mut stream, 7, 0, DEFAULT_PLAYER_NAME).await;
+
+        // Snapshot con dos entradas (main + craftresult), como lo codifica
+        // lserver tras el handshake.
+        let snapshot = ToClientInventory {
+            entries: vec![
+                ToClientInventoryEntry {
+                    list: "main".to_owned(),
+                    slot: 0,
+                    item: "default:wood".to_owned(),
+                    count: 6,
+                },
+                ToClientInventoryEntry {
+                    list: "craftresult".to_owned(),
+                    slot: 0,
+                    item: "default:planks".to_owned(),
+                    count: 4,
+                },
+            ],
+        };
+        let frame = encode_frame(TOCLIENT_INVENTORY, &snapshot).expect("codificar INVENTORY");
+        assert_eq!(
+            &frame[..2],
+            &[0x80, 0x07],
+            "la cabecera BE de TOCLIENT_INVENTORY (0x8007) debe ser 0x80 0x07"
+        );
+        write_frame(&mut stream, &frame)
+            .await
+            .expect("enviar INVENTORY");
+        // Al terminar la tarea el stream se suelta: el cliente ve EOF.
+    });
+
+    let config = ClientConfig::new(addr).with_read_timeout(Duration::from_secs(5));
+    let mut client = Client::connect(config)
+        .await
+        .expect("handshake con el mock");
+    assert_eq!(
+        client.inventory(),
+        None,
+        "aún no se recibió ningún TOCLIENT_INVENTORY"
+    );
+
+    let msg = client.read_message().await.expect("INVENTORY del mock");
+    match &msg {
+        ServerMessage::Inventory(snapshot) => {
+            assert_eq!(snapshot.entries.len(), 2);
+            assert_eq!(snapshot.entries[0].list, "main");
+            assert_eq!(snapshot.entries[0].slot, 0);
+            assert_eq!(snapshot.entries[0].item, "default:wood");
+            assert_eq!(snapshot.entries[0].count, 6);
+            assert_eq!(snapshot.entries[1].list, "craftresult");
+            assert_eq!(snapshot.entries[1].count, 4);
+        }
+        other => panic!("se esperaba ServerMessage::Inventory, got {other}"),
+    }
+    client
+        .apply_message(&msg)
+        .expect("apply_message con Inventory debe ser Ok (no toca el Map)");
+    assert_eq!(
+        client.inventory().map(|s| s.entries.len()),
+        Some(2),
+        "el snapshot queda registrado al recibir el mensaje"
+    );
+    assert_eq!(
+        client.world().block_count(),
+        0,
+        "Inventory no añade bloques al mundo local"
+    );
+
+    server.await.expect("la tarea del mock terminó sin pánico");
+}
+
+/// `send_inventory_move`: el mock recibe el frame `TOSERVER_INVENTORY_MOVE`
+/// (`0x8008`) después del handshake y asiért el comando y el payload
+/// decodificado (`ToServerInventoryMove`).
+#[tokio::test]
+async fn send_inventory_move_reaches_mock_server() {
+    let (listener, addr) = bind_mock().await;
+    let (tx, rx) = oneshot::channel::<ToServerInventoryMove>();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.expect("accept del mock");
+        mock_handshake(&mut stream, 7, 0, "tester").await;
+
+        // El siguiente frame debe ser el movimiento (0x8008).
+        let frame = read_frame(&mut stream).await.expect("mock: leer move");
+        assert_eq!(
+            &frame[..2],
+            &[0x80, 0x08],
+            "la cabecera BE de TOSERVER_INVENTORY_MOVE (0x8008) debe ser 0x80 0x08"
+        );
+        let (cmd, payload) = decode_frame(&frame).expect("mock: separar frame");
+        assert_eq!(cmd, TOSERVER_INVENTORY_MOVE);
+        let mv: ToServerInventoryMove = decode_message(&payload).expect("mock: decodificar move");
+        tx.send(mv).expect("mock: notificar al test");
+        // Al terminar la tarea el stream se suelta: el cliente ve EOF.
+    });
+
+    let config = ClientConfig::new(addr)
+        .with_player_name("tester")
+        .with_read_timeout(Duration::from_secs(5));
+    let mut client = Client::connect(config)
+        .await
+        .expect("handshake con el mock");
+
+    client
+        .send_inventory_move("main", 0, "craft", 4, 1)
+        .await
+        .expect("send_inventory_move debe enviar el frame");
+
+    let received = tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("el move debe llegar sin timeout")
+        .expect("el canal del mock debe estar abierto");
+    assert_eq!(received.from_list, "main");
+    assert_eq!(received.from_slot, 0);
+    assert_eq!(received.to_list, "craft");
+    assert_eq!(received.to_slot, 4);
+    assert_eq!(received.count, 1);
+
+    server.await.expect("la tarea del mock terminó sin pánico");
+}
+
+/// `send_craft_request` + `send_inventory_request`: el mock recibe
+/// `TOSERVER_CRAFT_REQUEST` (`0x8009`) y `TOSERVER_INVENTORY_REQUEST`
+/// (`0x800A`) —cabeceras BE de extensión verificadas— con payload bincode
+/// VACÍO (structs unitarios por diseño).
+#[tokio::test]
+async fn craft_and_inventory_requests_reach_mock_server() {
+    let (listener, addr) = bind_mock().await;
+    let (tx, rx) = oneshot::channel::<(u16, Vec<u8>)>();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.expect("accept del mock");
+        mock_handshake(&mut stream, 7, 0, DEFAULT_PLAYER_NAME).await;
+
+        // Frame 1: solicitud de crafteo (0x8009).
+        let frame = read_frame(&mut stream).await.expect("mock: leer craft");
+        assert_eq!(
+            &frame[..2],
+            &[0x80, 0x09],
+            "la cabecera BE de TOSERVER_CRAFT_REQUEST (0x8009) debe ser 0x80 0x09"
+        );
+        let (cmd1, payload1) = decode_frame(&frame).expect("mock: separar frame");
+        assert_eq!(cmd1, TOSERVER_CRAFT_REQUEST);
+        assert!(
+            payload1.is_empty(),
+            "el payload del craft request es vacío por diseño"
+        );
+
+        // Frame 2: solicitud de snapshot (0x800A).
+        let frame = read_frame(&mut stream).await.expect("mock: leer request");
+        assert_eq!(
+            &frame[..2],
+            &[0x80, 0x0A],
+            "la cabecera BE de TOSERVER_INVENTORY_REQUEST (0x800A) debe ser 0x80 0x0A"
+        );
+        let (cmd2, payload2) = decode_frame(&frame).expect("mock: separar frame");
+        assert_eq!(cmd2, TOSERVER_INVENTORY_REQUEST);
+        assert!(payload2.is_empty());
+
+        tx.send((cmd2, payload2)).expect("mock: notificar al test");
+        // Al terminar la tarea el stream se suelta: el cliente ve EOF.
+    });
+
+    let config = ClientConfig::new(addr).with_read_timeout(Duration::from_secs(5));
+    let mut client = Client::connect(config)
+        .await
+        .expect("handshake con el mock");
+
+    client
+        .send_craft_request()
+        .await
+        .expect("send_craft_request debe enviar el frame");
+    client
+        .send_inventory_request()
+        .await
+        .expect("send_inventory_request debe enviar el frame");
+
+    let (cmd, payload) = tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("las requests deben llegar sin timeout")
+        .expect("el canal del mock debe estar abierto");
+    assert_eq!(cmd, TOSERVER_INVENTORY_REQUEST);
+    assert!(payload.is_empty());
 
     server.await.expect("la tarea del mock terminó sin pánico");
 }

@@ -4,7 +4,11 @@
 //! [`ToServerChatMessage`]/[`ToClientChatMessage`]; subset propio
 //! Rust↔Rust gateado por el ajuste `chat.enabled`), login de jugadores y
 //! hora del día (fase 6, [`ToServerLogin`]/[`ToClientLoginOk`]/
-//! [`ToClientTimeOfDay`]; gateados por `auth.enabled`/`daynight.enabled`).
+//! [`ToClientTimeOfDay`]; gateados por `auth.enabled`/`daynight.enabled`),
+//! cable de inventario/crafteo (ola 3 + gameplay,
+//! [`ToClientInventory`]/[`ToServerInventoryMove`]/[`ToServerCraftRequest`]/
+//! [`ToServerInventoryRequest`]; sin gates de settings —mecanismo de cable,
+//! el acceso lo gatean el login y la identidad de la conexión).
 //!
 //! Las structs reflejan los campos que el Luanti upstream escribe/lee para
 //! cada mensaje, verificados en `src/network/networkprotocol.h` y en los
@@ -466,6 +470,130 @@ pub struct ToClientTimeOfDay {
     /// normalizarla con `% 1.0`; el servidor siempre emite dentro de rango.
     pub time: f32,
 }
+
+/// Una entrada de inventario del snapshot [`ToClientInventory`]: un stack
+/// NO vacío de una lista, identificado por `(list, slot)`.
+///
+/// Subset propio de la ola 3 + gameplay (cable de inventario): los nombres
+/// de lista son los de convención upstream verificados en
+/// `src/inventorymanager.cpp` (`"main"`/`"craft"`/`"craftresult"`), los
+/// mismos que viajan por el puente de mods de `lserver`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToClientInventoryEntry {
+    /// Nombre de la lista del item: `"main"` (32 slots), `"craft"` (grid de
+    /// crafteo 3×3 = 9 slots, orden fila-mayor) o `"craftresult"` (1 slot).
+    /// Los fija el servidor ([`lserver`]: `InventoryListId::as_str`); un
+    /// nombre desconocido en el receptor se ignora (forward-compatible con
+    /// listas futuras).
+    pub list: String,
+    /// Índice del slot DENTRO de la lista (0-based; el grid `"craft"` es
+    /// fila-mayor: slot 0..=8 = filas 0..=2 × columnas 0..=2).
+    pub slot: u16,
+    /// Nombre del item (p. ej. `"default:wood"`); nunca vacío en un
+    /// snapshot (los slots vacíos NO se listan).
+    pub item: String,
+    /// Unidades en el stack (≥ 1; los stacks vacíos no se listan).
+    pub count: u16,
+}
+
+/// Payload de [`crate::TOCLIENT_INVENTORY`] (servidor → cliente, id de
+/// extensión `0x8007`). Subset propio de la ola 3 + gameplay: snapshot
+/// COMPLETO del inventario del jugador (los diffs incrementales son una
+/// optimización futura documentada en `lserver`).
+///
+/// **Diseño elegido y documentado** (frente a la alternativa de un
+/// snapshot por lista con anchos explícitos): una lista PLANA de entradas,
+/// cada una `(list, slot, item, count)`, con SOLO los slots ocupados:
+///
+/// * Compacto: un inventario de 42 slots con 3 ítems viaja con 3 entradas
+///   (la alternativa mandarían 42 slots, ~39 de ellos vacíos).
+/// * El cliente reconstruye la grilla indexando por `(list, slot)`; los
+///   slots NO listados están VACÍOS (contrato del snapshot).
+/// * Forward-compatible: una lista futura (p. ej. `"hand"`) llega como un
+///   `list` nuevo sin cambiar el shape del mensaje.
+/// * Orden determinista: `main` → `craft` → `craftresult`, índices
+///   ascendentes dentro de cada lista (mismo orden que
+///   `PlayerInventory::listing` de `lserver`).
+///
+/// El cable upstream (`TOCLIENT_INVENTORY = 0x27`: `<long string>
+/// serialized inventory` + `bool skip_wield_anim`) es el inventario C++
+/// serializado; incompatible con este bincode (verificación completa en
+/// [`crate::commands`], sección "Inventario y crafteo por cable").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToClientInventory {
+    /// Stacks ocupados del inventario (ver el diseño del struct). Un
+    /// inventario vacío se manda con `entries` VACÍO (no es un mensaje
+    /// ausente: el cliente recibe la confirmación de "nada que mostrar").
+    pub entries: Vec<ToClientInventoryEntry>,
+}
+
+/// Payload de [`crate::TOSERVER_INVENTORY_MOVE`] (cliente → servidor, id
+/// de extensión `0x8008`). Subset propio de la ola 3 + gameplay.
+///
+/// Semántica: mover hasta `count` unidades del slot `from_slot` de la lista
+/// `from_list` al slot `to_slot` de la lista `to_list` del inventario del
+/// jugador AUTENTICADO de la conexión (el mensaje NO lleva jugador —patrón
+/// chat de la ola 2—: un cliente nunca opera el inventario de otro). Si
+/// `count` excede el stack del origen, se mueve el stack entero.
+///
+/// Homólogo conceptual upstream: `IMoveAction` de `TOSERVER_INVENTORY_ACTION`
+/// (`0x31`; `src/inventorymanager.h`, verificado el 2026-12-18), con dos
+/// diferencias deliberadas del subset (ver [`crate::TOSERVER_INVENTORY_MOVE`]):
+///
+/// * `count >= 1` SIEMPRE: el subset no admite el centinela upstream
+///   `count = 0` = "todo" (el cliente conoce el tamaño del stack en el
+///   snapshot y envía la cantidad explícita).
+/// * Sin `InventoryLocation` upstream (otros jugadores/nodos/detachados):
+///   siempre el inventario propio de la conexión.
+///
+/// Validación autoritativa (la aplica `lserver`, NO este crate): listas
+/// conocidas, slots en rango, `count >= 1` y compatibilidad origen/destino
+/// (destino vacío → mover; mismo item → fusionar hasta el stack máximo;
+/// item distinto → denegar). Las denegaciones son SILENCIOSAS para el
+/// cliente y se loguean en el servidor; un movimiento válido se responde
+/// con el snapshot [`crate::ToClientInventory`] actualizado.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToServerInventoryMove {
+    /// Lista de origen (`"main"`/`"craft"`/`"craftresult"`); un nombre
+    /// desconocido se deniega en el servidor.
+    pub from_list: String,
+    /// Slot de origen dentro de `from_list` (fuera de rango → denegado).
+    pub from_slot: u16,
+    /// Lista de destino (mismos nombres válidos que el origen).
+    pub to_list: String,
+    /// Slot de destino dentro de `to_list` (fuera de rango → denegado).
+    pub to_slot: u16,
+    /// Unidades a mover (≥ 1; el servidor mueve `min(count, stack del
+    /// origen)`).
+    pub count: u16,
+}
+
+/// Payload de [`crate::TOSERVER_CRAFT_REQUEST`] (cliente → servidor, id de
+/// extensión `0x8009`). Subset propio de la ola 3 + gameplay: struct
+/// UNITARIO (payload bincode VACÍO por diseño —verificado contra bincode
+/// 1.3: `deserialize_unit_struct` no lee bytes—): el jugador es la
+/// identidad autenticada de la conexión (patrón chat) y el servidor
+/// craftea UNA vez desde SU grid (`lserver::Server::craft`; el `count` del
+/// `ICraftAction` upstream no se modela —crafteo único por petición,
+/// decisión documentada en [`crate::TOSERVER_CRAFT_REQUEST`]).
+///
+/// El servidor responde SIEMPRE con el snapshot
+/// [`crate::ToClientInventory`] (el resultado cae en `craftresult`; las
+/// denegaciones —sin receta / resultado bloqueado— se loguean y son
+/// silenciosas para el cliente).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToServerCraftRequest;
+
+/// Payload de [`crate::TOSERVER_INVENTORY_REQUEST`] (cliente → servidor, id
+/// de extensión `0x800A`). Subset propio de la ola 3 + gameplay: struct
+/// UNITARIO (payload bincode VACÍO por diseño; mismo comentario de
+/// decodificación que [`ToServerCraftRequest`]). El jugador es la identidad
+/// autenticada de la conexión; el servidor responde SIEMPRE con el snapshot
+/// [`crate::ToClientInventory`] (cubre los cambios causados por mods entre
+/// acciones del cliente; upstream no tiene comando equivalente —el servidor
+/// empuja su `TOCLIENT_INVENTORY` cuando decide—).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToServerInventoryRequest;
 
 #[cfg(test)]
 mod tests {
@@ -1021,6 +1149,189 @@ mod tests {
         let frame = encode_frame(commands::TOCLIENT_TIME_OF_DAY, &msg).expect("encode");
         let (_, payload) = decode_frame(&frame).expect("decode frame");
         let err = decode_message::<ToClientTimeOfDay>(&payload[..3]).expect_err("truncated");
+        assert!(matches!(err, lcore::Error::Protocol(_)));
+    }
+
+    // ---------------------------------------------------------------------
+    // Ola 3 + gameplay: cable de inventario/crafteo
+    // ---------------------------------------------------------------------
+
+    fn sample_inventory() -> ToClientInventory {
+        ToClientInventory {
+            entries: vec![
+                ToClientInventoryEntry {
+                    list: "main".to_owned(),
+                    slot: 0,
+                    item: "default:wood".to_owned(),
+                    count: 6,
+                },
+                ToClientInventoryEntry {
+                    list: "craft".to_owned(),
+                    slot: 4,
+                    item: "default:wood".to_owned(),
+                    count: 1,
+                },
+                ToClientInventoryEntry {
+                    list: "craftresult".to_owned(),
+                    slot: 0,
+                    item: "default:planks".to_owned(),
+                    count: 4,
+                },
+            ],
+        }
+    }
+
+    fn sample_inventory_move() -> ToServerInventoryMove {
+        ToServerInventoryMove {
+            from_list: "main".to_owned(),
+            from_slot: 0,
+            to_list: "craft".to_owned(),
+            to_slot: 4,
+            count: 1,
+        }
+    }
+
+    #[test]
+    fn toclient_inventory_round_trip() {
+        let msg = sample_inventory();
+        let frame = encode_frame(commands::TOCLIENT_INVENTORY, &msg).expect("encode");
+        let (cmd, payload) = decode_frame(&frame).expect("decode frame");
+        assert_eq!(cmd, commands::TOCLIENT_INVENTORY);
+        let decoded: ToClientInventory = decode_message(&payload).expect("decode");
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn toclient_inventory_empty_entries_round_trip() {
+        // Caso borde: inventario vacío (el snapshot CONFIRMA "nada que
+        // mostrar"; no es un mensaje ausente).
+        let msg = ToClientInventory {
+            entries: Vec::new(),
+        };
+        let frame = encode_frame(commands::TOCLIENT_INVENTORY, &msg).expect("encode");
+        let (_, payload) = decode_frame(&frame).expect("decode frame");
+        let decoded: ToClientInventory = decode_message(&payload).expect("decode");
+        assert_eq!(decoded, msg);
+        assert!(decoded.entries.is_empty());
+    }
+
+    #[test]
+    fn toserver_inventory_move_round_trip() {
+        let msg = sample_inventory_move();
+        let frame = encode_frame(commands::TOSERVER_INVENTORY_MOVE, &msg).expect("encode");
+        let (cmd, payload) = decode_frame(&frame).expect("decode frame");
+        assert_eq!(cmd, commands::TOSERVER_INVENTORY_MOVE);
+        let decoded: ToServerInventoryMove = decode_message(&payload).expect("decode");
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn inventory_move_round_trip_at_bounds() {
+        // Caso borde: slots y counts en los extremos de u16 y nombres de
+        // lista/item con unicode (el cable los transporta íntegros; la
+        // validación de rangos/nombres es del servidor).
+        let msg = ToServerInventoryMove {
+            from_list: "maín".to_owned(),
+            from_slot: u16::MAX,
+            to_list: "craftresult".to_owned(),
+            to_slot: 0,
+            count: u16::MAX,
+        };
+        let frame = encode_frame(commands::TOSERVER_INVENTORY_MOVE, &msg).expect("encode");
+        let (_, payload) = decode_frame(&frame).expect("decode frame");
+        let decoded: ToServerInventoryMove = decode_message(&payload).expect("decode");
+        assert_eq!(decoded, msg);
+
+        // Caso borde: entries con item unicode y slot en el extremo.
+        let msg = ToClientInventory {
+            entries: vec![ToClientInventoryEntry {
+                list: "craft".to_owned(),
+                slot: u16::MAX,
+                item: "✨:madera🌍".to_owned(),
+                count: u16::MAX,
+            }],
+        };
+        let frame = encode_frame(commands::TOCLIENT_INVENTORY, &msg).expect("encode");
+        let (_, payload) = decode_frame(&frame).expect("decode frame");
+        let decoded: ToClientInventory = decode_message(&payload).expect("decode");
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn empty_payload_requests_round_trip() {
+        // Los dos comandos de payload unitario (crafteo y request de
+        // snapshot) serializan a payload BINCODE VACÍO y decodifican de
+        // payload vacío (structs unitarios: 0 bytes en ambos sentidos).
+        let craft = ToServerCraftRequest;
+        let frame = encode_frame(commands::TOSERVER_CRAFT_REQUEST, &craft).expect("encode");
+        let (cmd, payload) = decode_frame(&frame).expect("decode frame");
+        assert_eq!(cmd, commands::TOSERVER_CRAFT_REQUEST);
+        assert!(
+            payload.is_empty(),
+            "el payload bincode de un struct unitario debe estar vacío"
+        );
+        let decoded: ToServerCraftRequest = decode_message(&payload).expect("decode");
+        assert_eq!(decoded, craft);
+
+        let request = ToServerInventoryRequest;
+        let frame = encode_frame(commands::TOSERVER_INVENTORY_REQUEST, &request).expect("encode");
+        let (cmd, payload) = decode_frame(&frame).expect("decode frame");
+        assert_eq!(cmd, commands::TOSERVER_INVENTORY_REQUEST);
+        assert!(payload.is_empty());
+        let decoded: ToServerInventoryRequest = decode_message(&payload).expect("decode");
+        assert_eq!(decoded, request);
+    }
+
+    #[test]
+    fn inventory_frame_headers_are_extension_ids_big_endian() {
+        // 0x8007 → (0x80, 0x07), 0x8008 → (0x80, 0x08), 0x8009 →
+        // (0x80, 0x09) y 0x800A → (0x80, 0x0A): el bit alto marca extensión
+        // propia, igual que los comandos de las fases 4-6.
+        let frame =
+            encode_frame(commands::TOCLIENT_INVENTORY, &sample_inventory()).expect("encode");
+        assert_eq!(frame[0], 0x80);
+        assert_eq!(frame[1], 0x07);
+
+        let frame = encode_frame(commands::TOSERVER_INVENTORY_MOVE, &sample_inventory_move())
+            .expect("encode");
+        assert_eq!(frame[0], 0x80);
+        assert_eq!(frame[1], 0x08);
+
+        let frame =
+            encode_frame(commands::TOSERVER_CRAFT_REQUEST, &ToServerCraftRequest).expect("encode");
+        assert_eq!(frame[0], 0x80);
+        assert_eq!(frame[1], 0x09);
+
+        let frame = encode_frame(
+            commands::TOSERVER_INVENTORY_REQUEST,
+            &ToServerInventoryRequest,
+        )
+        .expect("encode");
+        assert_eq!(frame[0], 0x80);
+        assert_eq!(frame[1], 0x0A);
+    }
+
+    #[test]
+    fn corrupted_inventory_and_move_payloads_are_rejected() {
+        // Caso borde: payload truncado y vacío de los mensajes con campos
+        // (los de payload unitario NO aplican: el vacío es su forma válida,
+        // testeado arriba).
+        let frame =
+            encode_frame(commands::TOCLIENT_INVENTORY, &sample_inventory()).expect("encode");
+        let (_, payload) = decode_frame(&frame).expect("decode frame");
+        let err = decode_message::<ToClientInventory>(&payload[..payload.len() - 1])
+            .expect_err("truncated");
+        assert!(matches!(err, lcore::Error::Protocol(_)));
+        let err = decode_message::<ToClientInventory>(&[]).expect_err("empty");
+        assert!(matches!(err, lcore::Error::Protocol(_)));
+
+        let frame = encode_frame(commands::TOSERVER_INVENTORY_MOVE, &sample_inventory_move())
+            .expect("encode");
+        let (_, payload) = decode_frame(&frame).expect("decode frame");
+        let err = decode_message::<ToServerInventoryMove>(&payload[..payload.len() - 1])
+            .expect_err("truncated");
+        assert!(matches!(err, lcore::Error::Protocol(_)));
+        let err = decode_message::<ToServerInventoryMove>(&[]).expect_err("empty");
         assert!(matches!(err, lcore::Error::Protocol(_)));
     }
 }

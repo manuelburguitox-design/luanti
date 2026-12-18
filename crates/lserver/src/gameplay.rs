@@ -182,6 +182,153 @@ pub(crate) fn remove_items(
     inventory.remove_from(list, item, count)
 }
 
+/// Mueve hasta `count` unidades del slot `from_slot` de la lista `from` al
+/// slot `to_slot` de la lista `to` del inventario de `player` (ola 3, cable
+/// de inventario: lo maneja el handler de `TOSERVER_INVENTORY_MOVE`).
+///
+/// Semántica (espejo de [`PlayerInventory::move_slot`] con cantidad):
+///
+/// * `count >= 1` (el subset NO admite el centinela upstream `count = 0` =
+///   "todo" de `IMoveAction`; ver [`crate::inventory`] y la doc de
+///   `lnet::TOSERVER_INVENTORY_MOVE`). Si `count` excede el stack del
+///   origen, se mueve el stack entero.
+/// * Stack COMPLETO (o `count` >= stack): delega en
+///   [`PlayerInventory::move_slot`] —la primitiva ya testeada— con sus
+///   mismas reglas de destino (destino vacío → mover; mismo item → fusionar
+///   hasta `stack_max` atómicamente; item distinto →
+///   [`InventoryError::SlotOccupied`]).
+/// * Stack PARCIAL (`count` < stack): mismas reglas de destino, compostas
+///   con [`InventoryList::set`] (ya testeado): origen → resto, destino →
+///   movidas (o la fusión). TODAS las comprobaciones ocurren ANTES de
+///   mutar (atomicidad: un rechazo no deja el inventario a medias).
+/// * Mismo slot (`from == to` y mismo índice): no-op `Ok` (espejo de
+///   [`PlayerInventory::move_slot`], aunque el origen esté vacío).
+/// * Un jugador SIN inventario (o un slot de origen vacío) devuelve
+///   [`InventoryError::EmptySlot`]: las operaciones de movimiento NO crean
+///   inventarios (mismo ciclo de vida lazy que el resto del servicio).
+///
+/// # Errors
+///
+/// * [`InventoryError::EmptyPlayerName`] si `player` está vacío.
+/// * [`InventoryError::ZeroCount`] si `count == 0`.
+/// * [`InventoryError::IndexOutOfRange`] si algún índice queda fuera del
+///   ancho de su lista (comprobado ANTES de mutar).
+/// * [`InventoryError::EmptySlot`] si el origen está vacío (o el jugador no
+///   tiene inventario).
+/// * [`InventoryError::SlotOccupied`] si el destino tiene otro item.
+/// * [`InventoryError::StackLimitExceeded`] si la fusión excede `stack_max`
+///   (el límite se resuelve por el item del ORIGEN, como en
+///   [`PlayerInventory::move_slot`]).
+pub(crate) fn move_items(
+    inner: &Inner,
+    player: &str,
+    from: InventoryListId,
+    from_slot: u16,
+    to: InventoryListId,
+    to_slot: u16,
+    count: u16,
+) -> Result<(), InventoryError> {
+    if player.is_empty() {
+        return Err(InventoryError::EmptyPlayerName);
+    }
+    if count == 0 {
+        return Err(InventoryError::ZeroCount);
+    }
+    let mut inventories = lock_inventories(&inner.inventories);
+    // Sin inventario el origen está vacío siempre: no se crea (las
+    // operaciones fallidas no crean estado; ver la doc del módulo).
+    let Some(inventory) = inventories.get_mut(player) else {
+        return Err(InventoryError::EmptySlot {
+            list: from.as_str().to_owned(),
+            index: usize::from(from_slot),
+        });
+    };
+    // Rangos de AMBOS slots ANTES de tocar nada (atómico; mismo orden
+    // conceptual que PlayerInventory::move_slot).
+    if usize::from(from_slot) >= from.width() {
+        return Err(InventoryError::IndexOutOfRange {
+            index: usize::from(from_slot),
+            width: from.width(),
+        });
+    }
+    if usize::from(to_slot) >= to.width() {
+        return Err(InventoryError::IndexOutOfRange {
+            index: usize::from(to_slot),
+            width: to.width(),
+        });
+    }
+    // Mismo slot: no-op (espejo de move_slot/upstream, aunque esté vacío).
+    if from == to && from_slot == to_slot {
+        return Ok(());
+    }
+    let Some(source) = inventory.list(from).get(usize::from(from_slot)).cloned() else {
+        return Err(InventoryError::EmptySlot {
+            list: from.as_str().to_owned(),
+            index: usize::from(from_slot),
+        });
+    };
+    // Límite de stack del item del origen (lock anidado inventarios →
+    // límites, el mismo orden que `craft`; nunca al revés).
+    let stack_max = lock_limits(&inner.stack_limits).max_for(&source.item);
+    let moving = count.min(source.count);
+    if moving == source.count {
+        // Stack completo: la primitiva ya testeada resuelve destino,
+        // fusión y atomicidad.
+        return inventory.move_slot(
+            from,
+            usize::from(from_slot),
+            to,
+            usize::from(to_slot),
+            stack_max,
+        );
+    }
+    // Stack parcial: mismas reglas de destino que move_slot, decididas
+    // ANTES de mutar (atomicidad) y aplicadas con `set` (testeado).
+    let remainder = source.count - moving;
+    let destination = inventory.list(to).get(usize::from(to_slot)).cloned();
+    match destination {
+        // Destino vacío: mover las `moving` unidades; el resto queda.
+        None => {
+            inventory.list_mut(from).set(
+                usize::from(from_slot),
+                Some(ItemStack::new(&source.item, remainder)),
+            )?;
+            inventory.list_mut(to).set(
+                usize::from(to_slot),
+                Some(ItemStack::new(&source.item, moving)),
+            )?;
+            Ok(())
+        }
+        // Mismo item: fusión atómica (si no cabe entera, nada se mueve).
+        Some(target) if target.item == source.item => {
+            if u32::from(target.count) + u32::from(moving) > u32::from(stack_max) {
+                return Err(InventoryError::StackLimitExceeded {
+                    item: source.item,
+                    to_list: to.as_str().to_owned(),
+                    to_index: usize::from(to_slot),
+                    stack_max,
+                });
+            }
+            let merged = target.count + moving;
+            inventory.list_mut(from).set(
+                usize::from(from_slot),
+                Some(ItemStack::new(&source.item, remainder)),
+            )?;
+            inventory.list_mut(to).set(
+                usize::from(to_slot),
+                Some(ItemStack::new(&target.item, merged)),
+            )?;
+            Ok(())
+        }
+        // Item distinto: denegado sin mutar (espejo de move_slot).
+        Some(target) => Err(InventoryError::SlotOccupied {
+            to_list: to.as_str().to_owned(),
+            to_index: usize::from(to_slot),
+            held: target.item,
+        }),
+    }
+}
+
 /// Snapshot (clon) del inventario de `player`. Un jugador desconocido
 /// devuelve el inventario vacío ESTÁNDAR (no lo crea: las lecturas no
 /// mutan).
@@ -791,5 +938,307 @@ mod tests {
             .set_item_stack_max("default:wood", 10)
             .expect("límite");
         assert_eq!(server.item_stack_max("default:wood"), 10);
+    }
+
+    // ---------------------------------------------------------------------
+    // move_items (ola 3, cable de inventario: TOSERVER_INVENTORY_MOVE)
+    // ---------------------------------------------------------------------
+
+    /// Stack completo (o count >= stack): delega en `move_slot` —mover al
+    /// grid de crafteo como haría el jugador arrastrando.
+    #[test]
+    fn move_items_full_stack_delegates_to_move_slot() {
+        let inner = test_inner();
+        add_items(&inner, "alice", InventoryListId::Main, "default:wood", 6).expect("add");
+        // count >= stack (6 >= 6): camino COMPLETO → delega en move_slot.
+        // (Bug de la primera versión: count=1 caía en el camino PARCIAL —
+        // 5 unidades quedaban en Main y la aserción de stack completo
+        // fallaba; el parcial tiene sus propios tests abajo.)
+        move_items(
+            &inner,
+            "alice",
+            InventoryListId::Main,
+            0,
+            InventoryListId::Craft,
+            4,
+            6,
+        )
+        .expect("move");
+        let inv = inventory_snapshot(&inner, "alice");
+        assert_eq!(inv.count_in(InventoryListId::Main, "default:wood"), 0);
+        assert_eq!(inv.count_in(InventoryListId::Craft, "default:wood"), 6);
+        // count mayor que el stack: se mueve el stack entero. El slot 0 de
+        // Main quedó vacío tras el primer move, así que la piedra se apila
+        // ahí (primer slot libre) → from_slot = 0.
+        add_items(&inner, "alice", InventoryListId::Main, "default:stone", 3).expect("add");
+        move_items(
+            &inner,
+            "alice",
+            InventoryListId::Main,
+            0,
+            InventoryListId::Craft,
+            0,
+            99,
+        )
+        .expect("move");
+        assert_eq!(
+            inv_count(&inner, "alice", InventoryListId::Main, "default:stone"),
+            0
+        );
+        assert_eq!(
+            inv_count(&inner, "alice", InventoryListId::Craft, "default:stone"),
+            3
+        );
+    }
+
+    /// helper de conteo (evita clonar el snapshot entero en cada aserción).
+    fn inv_count(inner: &Inner, player: &str, list: InventoryListId, item: &str) -> u32 {
+        inventory_snapshot(inner, player).count_in(list, item)
+    }
+
+    /// Stack parcial: quedan las unidades no movidas en el origen y las
+    /// movidas llegan al destino.
+    #[test]
+    fn move_items_partial_split() {
+        let inner = test_inner();
+        add_items(&inner, "alice", InventoryListId::Main, "default:wood", 6).expect("add");
+        move_items(
+            &inner,
+            "alice",
+            InventoryListId::Main,
+            0,
+            InventoryListId::Craft,
+            1,
+            2,
+        )
+        .expect("parcial");
+        assert_eq!(
+            inv_count(&inner, "alice", InventoryListId::Main, "default:wood"),
+            4
+        );
+        assert_eq!(
+            inv_count(&inner, "alice", InventoryListId::Craft, "default:wood"),
+            2
+        );
+        // Otro parcial desde el mismo origen (quedan 2).
+        move_items(
+            &inner,
+            "alice",
+            InventoryListId::Main,
+            0,
+            InventoryListId::Craft,
+            2,
+            2,
+        )
+        .expect("parcial 2");
+        assert_eq!(
+            inv_count(&inner, "alice", InventoryListId::Main, "default:wood"),
+            2
+        );
+        assert_eq!(
+            inv_count(&inner, "alice", InventoryListId::Craft, "default:wood"),
+            4
+        );
+    }
+
+    /// Parcial sobre destino del MISMO item: fusión atómica hasta el
+    /// stack_max; si no cabe, error y nada se mueve.
+    #[test]
+    fn move_items_partial_merge_atomic() {
+        let inner = test_inner();
+        add_items(&inner, "alice", InventoryListId::Main, "default:wood", 10).expect("add");
+        add_items_at(
+            &inner,
+            "alice",
+            InventoryListId::Craft,
+            "default:wood",
+            5,
+            0,
+        )
+        .expect("grid");
+        // 10 en origen + 5 en destino, mover 3: fusión 8 ≤ 99.
+        move_items(
+            &inner,
+            "alice",
+            InventoryListId::Main,
+            0,
+            InventoryListId::Craft,
+            0,
+            3,
+        )
+        .expect("fusión");
+        assert_eq!(
+            inv_count(&inner, "alice", InventoryListId::Main, "default:wood"),
+            7
+        );
+        assert_eq!(
+            inv_count(&inner, "alice", InventoryListId::Craft, "default:wood"),
+            8
+        );
+
+        // Límite 8 con destino en 8: cualquier parcial ya no cabe →
+        // StackLimitExceeded y el origen NO se toca (atómico).
+        lock_limits(&inner.stack_limits)
+            .set_max("default:wood", 8)
+            .expect("límite");
+        let err = move_items(
+            &inner,
+            "alice",
+            InventoryListId::Main,
+            0,
+            InventoryListId::Craft,
+            0,
+            1,
+        )
+        .expect_err("8 + 1 > 8");
+        assert!(
+            matches!(err, InventoryError::StackLimitExceeded { .. }),
+            "{err}"
+        );
+        assert_eq!(
+            inv_count(&inner, "alice", InventoryListId::Main, "default:wood"),
+            7
+        );
+        assert_eq!(
+            inv_count(&inner, "alice", InventoryListId::Craft, "default:wood"),
+            8
+        );
+    }
+
+    /// Parcial sobre destino con OTRO item: SlotOccupied atómico.
+    #[test]
+    fn move_items_partial_different_item_is_atomic_error() {
+        let inner = test_inner();
+        add_items(&inner, "alice", InventoryListId::Main, "default:wood", 4).expect("add");
+        add_items_at(
+            &inner,
+            "alice",
+            InventoryListId::Craft,
+            "default:stone",
+            1,
+            3,
+        )
+        .expect("grid");
+        let err = move_items(
+            &inner,
+            "alice",
+            InventoryListId::Main,
+            0,
+            InventoryListId::Craft,
+            3,
+            1,
+        )
+        .expect_err("item distinto");
+        assert!(matches!(err, InventoryError::SlotOccupied { .. }), "{err}");
+        assert_eq!(
+            inv_count(&inner, "alice", InventoryListId::Main, "default:wood"),
+            4
+        );
+        assert_eq!(
+            inv_count(&inner, "alice", InventoryListId::Craft, "default:stone"),
+            1
+        );
+    }
+
+    /// Validaciones wire-level: jugador vacío, count 0, slots fuera de
+    /// rango (ambos extremos), origen vacío y jugador desconocido (que NO
+    /// crea inventario).
+    #[test]
+    fn move_items_validations() {
+        let inner = test_inner();
+        add_items(&inner, "alice", InventoryListId::Main, "default:wood", 1).expect("add");
+
+        assert!(matches!(
+            move_items(
+                &inner,
+                "",
+                InventoryListId::Main,
+                0,
+                InventoryListId::Craft,
+                0,
+                1
+            ),
+            Err(InventoryError::EmptyPlayerName)
+        ));
+        assert!(matches!(
+            move_items(
+                &inner,
+                "alice",
+                InventoryListId::Main,
+                0,
+                InventoryListId::Craft,
+                0,
+                0
+            ),
+            Err(InventoryError::ZeroCount)
+        ));
+        // Origen fuera de rango (main tiene 32).
+        assert!(matches!(
+            move_items(
+                &inner,
+                "alice",
+                InventoryListId::Main,
+                32,
+                InventoryListId::Craft,
+                0,
+                1
+            ),
+            Err(InventoryError::IndexOutOfRange { width: 32, .. })
+        ));
+        // Destino fuera de rango (craft tiene 9).
+        assert!(matches!(
+            move_items(
+                &inner,
+                "alice",
+                InventoryListId::Main,
+                0,
+                InventoryListId::Craft,
+                9,
+                1
+            ),
+            Err(InventoryError::IndexOutOfRange { width: 9, .. })
+        ));
+        // Origen vacío (slot 5 del main).
+        assert!(matches!(
+            move_items(
+                &inner,
+                "alice",
+                InventoryListId::Main,
+                5,
+                InventoryListId::Craft,
+                0,
+                1
+            ),
+            Err(InventoryError::EmptySlot { .. })
+        ));
+        // Jugador desconocido: EmptySlot y NO se crea su inventario.
+        assert!(matches!(
+            move_items(
+                &inner,
+                "fantasma",
+                InventoryListId::Main,
+                0,
+                InventoryListId::Craft,
+                0,
+                1
+            ),
+            Err(InventoryError::EmptySlot { .. })
+        ));
+        assert_eq!(player_names(&inner), vec!["alice".to_owned()]);
+        // Mismo slot: no-op Ok (aunque el origen esté vacío).
+        move_items(
+            &inner,
+            "alice",
+            InventoryListId::Main,
+            5,
+            InventoryListId::Main,
+            5,
+            3,
+        )
+        .expect("no-op");
+        assert_eq!(
+            inv_count(&inner, "alice", InventoryListId::Main, "default:wood"),
+            1
+        );
     }
 }

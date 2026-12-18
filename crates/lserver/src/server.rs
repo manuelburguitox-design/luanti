@@ -70,7 +70,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
@@ -79,18 +79,19 @@ use llight::{DayNightCycle, SunlightMask};
 use lmap::{ContentDefinitions, Map, MapBlock, MapNode, NodeTimers};
 use lnet::{
     command_name, decode_frame, decode_message, encode_frame, ToClientAccessDenied,
-    ToClientAddNode, ToClientAuthAccept, ToClientChatMessage, ToClientHello, ToClientLoginOk,
-    ToClientTimeOfDay, ToServerChatMessage, ToServerEditNode, ToServerInit, ToServerInit2,
-    ToServerLogin, AUTH_MECHANISM_NONE, SERVER_ACCESSDENIED_WRONG_PASSWORD,
-    SERVER_ACCESSDENIED_WRONG_VERSION, TOCLIENT_ACCESS_DENIED, TOCLIENT_ADDNODE,
-    TOCLIENT_AUTH_ACCEPT, TOCLIENT_CHAT_MESSAGE, TOCLIENT_HELLO, TOCLIENT_LOGIN_OK,
-    TOCLIENT_TIME_OF_DAY, TOSERVER_CHAT_MESSAGE, TOSERVER_EDIT_NODE, TOSERVER_INIT, TOSERVER_INIT2,
-    TOSERVER_LOGIN,
+    ToClientAddNode, ToClientAuthAccept, ToClientChatMessage, ToClientHello, ToClientInventory,
+    ToClientInventoryEntry, ToClientLoginOk, ToClientTimeOfDay, ToServerChatMessage,
+    ToServerEditNode, ToServerInit, ToServerInit2, ToServerInventoryMove, ToServerLogin,
+    AUTH_MECHANISM_NONE, SERVER_ACCESSDENIED_WRONG_PASSWORD, SERVER_ACCESSDENIED_WRONG_VERSION,
+    TOCLIENT_ACCESS_DENIED, TOCLIENT_ADDNODE, TOCLIENT_AUTH_ACCEPT, TOCLIENT_CHAT_MESSAGE,
+    TOCLIENT_HELLO, TOCLIENT_INVENTORY, TOCLIENT_LOGIN_OK, TOCLIENT_TIME_OF_DAY,
+    TOSERVER_CHAT_MESSAGE, TOSERVER_CRAFT_REQUEST, TOSERVER_EDIT_NODE, TOSERVER_INIT,
+    TOSERVER_INIT2, TOSERVER_INVENTORY_MOVE, TOSERVER_INVENTORY_REQUEST, TOSERVER_LOGIN,
 };
 use lworldgen::{TerrainGenerator, WorldGenSettings};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, oneshot, Notify};
+use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 use tracing::{debug, error, info, warn};
 
 use crate::config::{ServerConfig, DEFAULT_RECOMMENDED_SEND_INTERVAL};
@@ -256,7 +257,32 @@ pub(crate) struct Inner {
     /// (verificado en `src/itemdef.cpp` upstream), sobrescribible por item
     /// (ver [`ItemStackLimits`]).
     pub(crate) stack_limits: Mutex<ItemStackLimits>,
+    /// Registro conexión↔jugador para el push de inventario (ola 3):
+    /// identidad de la conexión → canales DIRECTOS de sus conexiones
+    /// activas. Lo llena [`serve_client`] tras conocer la identidad (login
+    /// con `auth.enabled` o `player_name` del `INIT` sin él) y lo limpia el
+    /// [`PlayerChannelGuard`] al terminar la conexión; lo consume
+    /// [`push_inventory_update`] (puente de mods tras `inventory_add`/
+    /// `inventory_remove`/`craft`). Los frames del canal los escribe la
+    /// bomba de salida de cada conexión (`outbound_pump`), junto con los de
+    /// difusión —nunca al revés: un snapshot de inventario es POR
+    /// CONEXIÓN y jamás pasa por el broadcast (filtraría inventarios ajenos).
+    pub(crate) player_channels: Mutex<HashMap<String, Vec<(ConnectionId, DirectSender)>>>,
+    /// Contador de identificadores de conexión del registro
+    /// [`Self::player_channels`] (cada conexión activa recibe uno al
+    /// registrarse; los clones del mismo canal comparten el id).
+    pub(crate) next_connection_id: AtomicU64,
 }
+
+/// Sender del canal DIRECTO de una conexión (ola 3): frames `lnet` ya
+/// codificados (salida de [`lnet::encode_frame`], sin el prefijo de
+/// longitud del [`crate::framing`], que añade la bomba de salida). Los
+/// snapshots de inventario (respuesta a move/craft/request y push de mods)
+/// viajan por aquí —nunca por el broadcast (filtraría inventarios ajenos)—.
+///
+/// Alias legible del tipo profundamente anidado del registro
+/// [`Inner::player_channels`].
+pub(crate) type DirectSender = mpsc::UnboundedSender<Vec<u8>>;
 
 /// Capacidad del canal de difusión de frames (fase 4), en frames por
 /// suscriptor.
@@ -337,6 +363,11 @@ impl Inner {
             inventories: Mutex::new(HashMap::new()),
             crafts: Mutex::new(CraftRegistry::new()),
             stack_limits: Mutex::new(ItemStackLimits::new()),
+            // Ola 3 (cable de inventario): registro conexión↔jugador vacío
+            // (las conexiones se registran en serve_client tras el login /
+            // INIT) y contador de identificadores de conexión en cero.
+            player_channels: Mutex::new(HashMap::new()),
+            next_connection_id: AtomicU64::new(0),
         }
     }
 }
@@ -578,6 +609,317 @@ pub(crate) fn broadcast_time_of_day(inner: &Inner) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Ola 3 + gameplay: cable de inventario/crafteo (TOCLIENT_INVENTORY y
+// TOSERVER_INVENTORY_MOVE / TOSERVER_CRAFT_REQUEST / TOSERVER_INVENTORY_REQUEST)
+// ---------------------------------------------------------------------------
+//
+// Decisiones documentadas de la ola:
+//
+// * **Identidad**: el jugador objetivo de TODA operación de inventario es
+//   SIEMPRE la identidad autenticada de la conexión (nombre del login con
+//   `auth.enabled`; `player_name` del `INIT` sin él —mismo patrón que el
+//   chat de la ola 2). Los mensajes de cable NO llevan nombre de jugador:
+//   un cliente NUNCA puede operar el inventario de otro.
+// * **Snapshots, no diffs**: tras cada acción del cliente (y en el snapshot
+//   inicial + las REQUEST) se reenvía el inventario COMPLETO
+//   (`TOCLIENT_INVENTORY`). Simple y correcto; los diffs incrementales son
+//   una optimización futura.
+// * **Canal directo por conexión**: los snapshots NUNCA pasan por el canal
+//   de difusión (`Inner::broadcast` es a TODOS y filtraría inventarios
+//   ajenos); viajan por el canal `mpsc` directo de cada conexión, que la
+//   bomba de salida (`outbound_pump`) escribe en el socket junto con los
+//   frames difundidos.
+// * **Push por mods**: los cambios de mod (`inventory_add`/
+//   `inventory_remove`/`craft` vía `ServerHost`) empujan el snapshot del
+//   jugador afectado por sus canales registrados
+//   ([`push_inventory_update`]); además el cliente puede pedir el snapshot
+//   en cualquier momento con `TOSERVER_INVENTORY_REQUEST` (cubre cualquier
+//   cambio no empujado).
+// * **Denegaciones**: silenciosas para el cliente + log (política de
+//   edición/chat), EXCEPCIÓN hecha con el crafteo: su respuesta SIEMPRE es
+//   el snapshot (el estado real queda visible aunque la petición no crape;
+//   ver [`handle_craft_request`]).
+// * **Sin gates de settings nuevos**: estos comandos son mecanismo de
+//   cable; el acceso lo gatean el login y la identidad (decisión del
+//   contrato de la ola, documentada también en `lnet::commands`).
+
+/// Identificador único de conexión del registro canal↔jugador
+/// ([`Inner::player_channels`]).
+///
+/// Cada conexión que completa el handshake recibe uno
+/// ([`register_player_channel`], con el contador atómico del `Inner`); los
+/// clones del mismo canal directo comparten el id, y el
+/// [`PlayerChannelGuard`] desregitra por id al soltarse (fin de conexión o
+/// camino de error). tokio 1.54 no expone un id propio en sus
+/// `UnboundedSender`, de ahí el contador propio (determinista y testeable).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ConnectionId(u64);
+
+/// Registra el canal directo de una conexión bajo la identidad del jugador
+/// (ola 3) y devuelve el guard que la desregitra al soltarse.
+///
+/// La identidad es la del patrón chat: nombre AUTENTICADO del login con
+/// `auth.enabled`, `player_name` del `INIT` sin él. Varias conexiones con
+/// la misma identidad (permitido: el subset no limita reconexiones por
+/// nombre) comparten la entrada; cada una recibe sus propios frames.
+fn register_player_channel(
+    inner: &Arc<Inner>,
+    player: &str,
+    tx: DirectSender,
+) -> PlayerChannelGuard {
+    let id = ConnectionId(inner.next_connection_id.fetch_add(1, Ordering::Relaxed));
+    lock_shared("canales de jugador", &inner.player_channels)
+        .entry(player.to_owned())
+        .or_default()
+        .push((id, tx));
+    PlayerChannelGuard {
+        inner: Arc::clone(inner),
+        player: player.to_owned(),
+        id,
+    }
+}
+
+/// Desregitra el canal de una conexión al soltarla (ola 3): fin de
+/// conexión o camino de error. Evita que los push de mods apunten a
+/// canales muertos entre pushes; la poda por `send` Err de
+/// [`push_inventory_update`] es la segunda barrera (el receptor muere con
+/// la bomba de salida).
+struct PlayerChannelGuard {
+    inner: Arc<Inner>,
+    player: String,
+    id: ConnectionId,
+}
+
+impl Drop for PlayerChannelGuard {
+    fn drop(&mut self) {
+        let mut channels = lock_shared("canales de jugador", &self.inner.player_channels);
+        if let Some(list) = channels.get_mut(&self.player) {
+            list.retain(|(cid, _)| *cid != self.id);
+            if list.is_empty() {
+                channels.remove(&self.player);
+            }
+        }
+    }
+}
+
+/// Codifica el frame `TOCLIENT_INVENTORY` con el snapshot del inventario de
+/// `player` (ola 3): una entrada por slot OCUPADO (listas `main` → `craft`
+/// → `craftresult`, índices ascendentes —orden determinista, el mismo de
+/// [`crate::inventory::PlayerInventory::listing`]); los slots no listados
+/// están vacíos (contrato del mensaje). Un jugador sin inventario produce
+/// el snapshot vacío estándar (las lecturas NO lo crean).
+///
+/// `None` solo si bincode fallara (imposible para este tipo plano; se
+/// loguea y no se envía nada, mismo tratamiento que [`add_node_frame`]).
+pub(crate) fn inventory_frame(inner: &Inner, player: &str) -> Option<Vec<u8>> {
+    let inventory = gameplay::inventory_snapshot(inner, player);
+    let mut entries = Vec::new();
+    for id in InventoryListId::ALL {
+        for (index, slot) in inventory.list(id).slots().iter().enumerate() {
+            if let Some(stack) = slot.as_ref().filter(|stack| !stack.is_empty()) {
+                entries.push(ToClientInventoryEntry {
+                    list: id.as_str().to_owned(),
+                    // El ancho máximo de una lista es MAIN_SLOTS (32): el
+                    // índice siempre cabe en u16.
+                    slot: index as u16,
+                    item: stack.item.clone(),
+                    count: stack.count,
+                });
+            }
+        }
+    }
+    let message = ToClientInventory { entries };
+    match encode_frame(TOCLIENT_INVENTORY, &message) {
+        Ok(frame) => Some(frame),
+        Err(err) => {
+            error!(player, %err, "no se pudo codificar el frame INVENTORY");
+            None
+        }
+    }
+}
+
+/// Empuja el snapshot de inventario de `player` a TODAS sus conexiones
+/// registradas (ola 3). Lo usa el puente de mods
+/// ([`crate::mods::ServerHost`]) tras `inventory_add`/`inventory_remove`/
+/// `craft`: cambios que el cliente NO disparó y debe poder ver sin esperar
+/// una REQUEST.
+///
+/// Sin conexiones registradas es un no-op logueado a `debug` (el cliente
+/// refrescará con [`TOSERVER_INVENTORY_REQUEST`]). Los canales muertos
+/// (bomba de salida ya terminada) se podan de inmediato. El frame se
+/// codifica UNA vez y se clona por suscriptor (típicamente 0-1).
+pub(crate) fn push_inventory_update(inner: &Inner, player: &str) {
+    let Some(frame) = inventory_frame(inner, player) else {
+        return;
+    };
+    let mut channels = lock_shared("canales de jugador", &inner.player_channels);
+    let Some(list) = channels.get_mut(player) else {
+        debug!(
+            player,
+            "push de inventario sin conexiones registradas (el cliente pedirá snapshot con TOSERVER_INVENTORY_REQUEST)"
+        );
+        return;
+    };
+    list.retain(|(_, tx)| tx.send(frame.clone()).is_ok());
+    if list.is_empty() {
+        channels.remove(player);
+    }
+}
+
+/// Envía el snapshot de inventario de `player` por el canal directo de una
+/// conexión (lo escribe su bomba de salida). Errores logueados, nunca
+/// pánico: un canal muerto significa que la conexión se está cerrando.
+fn send_inventory_snapshot(inner: &Inner, direct_tx: &DirectSender, player: &str) {
+    let Some(frame) = inventory_frame(inner, player) else {
+        return;
+    };
+    if let Err(err) = direct_tx.send(frame) {
+        debug!(%err, player, "canal de inventario cerrado (la conexión se está terminando)");
+    }
+}
+
+/// Escribe el snapshot INICIAL de inventario (`TOCLIENT_INVENTORY`) de la
+/// conexión directamente en el socket (ola 3).
+///
+/// Punto de integración en [`serve_client`]: tras el login (o el `INIT2`
+/// sin auth) y tras el streaming del spawn, ANTES de arrancar la bomba de
+/// salida —orden determinista en el cable: bloques → snapshot inicial →
+/// (hora del día / push encolados). Un fallo de codificación se loguea y
+/// se omite (mismo tratamiento que [`add_node_frame`]); un error de E/S se
+/// propaga (la conexión muere, como en el streaming).
+async fn send_initial_inventory(
+    writer: &mut OwnedWriteHalf,
+    inner: &Inner,
+    identity: &str,
+) -> Result<()> {
+    let Some(frame) = inventory_frame(inner, identity) else {
+        return Ok(());
+    };
+    framing::write_frame(writer, &frame).await?;
+    debug!(player = %identity, "snapshot inicial de inventario enviado (TOCLIENT_INVENTORY)");
+    Ok(())
+}
+
+/// Procesa un `TOSERVER_INVENTORY_MOVE` de un cliente (ola 3).
+///
+/// El jugador objetivo es SIEMPRE `identity` (la identidad autenticada de
+/// la conexión; el mensaje no lleva jugador). Validación, en orden (todos
+/// los rechazos son SILENCIOSOS para el cliente + log, política de
+/// edición/chat):
+///
+/// 1. Listas conocidas (`"main"`/`"craft"`/`"craftresult"`;
+///    [`InventoryListId::parse`]).
+/// 2. `count >= 1` (el subset no admite el centinela upstream "todo").
+/// 3. [`gameplay::move_items`]: slots en rango, origen no vacío y destino
+///    compatible (vacío → mover; mismo item → fusionar hasta el stack
+///    máximo; item distinto → denegar), atómicos.
+///
+/// Un movimiento aplicado se responde con el snapshot
+/// [`TOCLIENT_INVENTORY`] actualizado por el canal directo de la conexión.
+fn handle_inventory_move(
+    inner: &Inner,
+    identity: &str,
+    msg: &ToServerInventoryMove,
+    direct_tx: &DirectSender,
+) {
+    let (Some(from), Some(to)) = (
+        InventoryListId::parse(&msg.from_list),
+        InventoryListId::parse(&msg.to_list),
+    ) else {
+        warn!(
+            player = %identity,
+            from_list = %msg.from_list,
+            to_list = %msg.to_list,
+            "movimiento de inventario denegado: lista desconocida (solo 'main'/'craft'/'craftresult'; silencioso para el cliente)"
+        );
+        return;
+    };
+    if msg.count == 0 {
+        warn!(
+            player = %identity,
+            "movimiento de inventario denegado: count 0 (el subset exige count >= 1; silencioso para el cliente)"
+        );
+        return;
+    }
+    match gameplay::move_items(
+        inner,
+        identity,
+        from,
+        msg.from_slot,
+        to,
+        msg.to_slot,
+        msg.count,
+    ) {
+        Ok(()) => {
+            info!(
+                player = %identity,
+                from = %from,
+                from_slot = msg.from_slot,
+                to = %to,
+                to_slot = msg.to_slot,
+                count = msg.count,
+                "movimiento de inventario de cliente aplicado"
+            );
+            send_inventory_snapshot(inner, direct_tx, identity);
+        }
+        Err(err) => {
+            warn!(
+                player = %identity,
+                from = %from,
+                from_slot = msg.from_slot,
+                to = %to,
+                to_slot = msg.to_slot,
+                count = msg.count,
+                %err,
+                "movimiento de inventario denegado (silencioso para el cliente)"
+            );
+        }
+    }
+}
+
+/// Procesa un `TOSERVER_CRAFT_REQUEST` de un cliente (ola 3).
+///
+/// El jugador es SIEMPRE `identity` (patrón chat: el mensaje no lleva
+/// jugador). Se intenta el crafteo desde el grid del servidor
+/// ([`gameplay::craft`] → [`CraftStatus`]); las denegaciones
+/// ([`CraftStatus::NoRecipe`] / [`CraftStatus::ResultBlocked`]) se loguean
+/// y son silenciosas para el cliente.
+///
+/// **La respuesta SIEMPRE es el snapshot** (decisión documentada, a
+/// diferencia de los moves): el crafteo exitoso deja el resultado en
+/// `craftresult` (el cliente lo ve en el snapshot) y las denegaciones
+/// dejan el estado tal cual —en ambos casos el snapshot responde la
+/// petición y mantiene al cliente convergido.
+fn handle_craft_request(inner: &Inner, identity: &str, direct_tx: &DirectSender) {
+    match gameplay::craft(inner, identity) {
+        CraftStatus::Crafted(result) => info!(
+            player = %identity,
+            item = %result.item,
+            count = result.count,
+            "crafteo de cliente aplicado"
+        ),
+        CraftStatus::NoRecipe => debug!(
+            player = %identity,
+            "crafteo denegado: el grid no casa con ninguna receta (silencioso para el cliente)"
+        ),
+        CraftStatus::ResultBlocked => warn!(
+            player = %identity,
+            "crafteo denegado: slot de resultado ocupado por otro item o sin espacio (silencioso para el cliente)"
+        ),
+    }
+    send_inventory_snapshot(inner, direct_tx, identity);
+}
+
+/// Procesa un `TOSERVER_INVENTORY_REQUEST` de un cliente (ola 3): responde
+/// SIEMPRE con el snapshot actual (jugador sin inventario → snapshot vacío
+/// estándar; la lectura no lo crea). Cubre los cambios causados por mods
+/// entre acciones del cliente (y cualquier refresco que el cliente quiera).
+fn handle_inventory_request(inner: &Inner, identity: &str, direct_tx: &DirectSender) {
+    debug!(player = %identity, "snapshot de inventario solicitado por el cliente");
+    send_inventory_snapshot(inner, direct_tx, identity);
+}
+
 /// Procesa un `TOSERVER_CHAT_MESSAGE` de un cliente (fase 5).
 ///
 /// Gates y validación, en orden (todos con denegación SILENCIOSA para el
@@ -805,9 +1147,11 @@ impl Drop for SessionGuard {
 ///   (razón genérica, `reconnect: false`) y cierra.
 /// * Credenciales correctas: envía [`TOCLIENT_LOGIN_OK`] con el nombre
 ///   autenticado y devuelve el par (nombre, guard).
-/// * [`TOSERVER_EDIT_NODE`] / [`TOSERVER_CHAT_MESSAGE`] ANTES del login
-///   exitoso: se DESCARTAN con log (denegación silenciosa para el cliente —
-///   política de la fase 4, ver [`handle_client_edit`]); la espera
+/// * [`TOSERVER_EDIT_NODE`] / [`TOSERVER_CHAT_MESSAGE`] / los comandos de
+///   inventario de la ola 3 ([`TOSERVER_INVENTORY_MOVE`] /
+///   [`TOSERVER_CRAFT_REQUEST`] / [`TOSERVER_INVENTORY_REQUEST`]) ANTES del
+///   login exitoso: se DESCARTAN con log (denegación silenciosa para el
+///   cliente —política de la fase 4, ver [`handle_client_edit`]); la espera
 ///   continúa. Este es el gate de acciones previas al login.
 /// * Cualquier otro comando en esta etapa: fuera del subset → cierre
 ///   (logueado).
@@ -880,8 +1224,10 @@ async fn wait_for_login(
                             }
                         }
                     }
-                    TOSERVER_EDIT_NODE | TOSERVER_CHAT_MESSAGE => {
-                        // Gate de acciones previas al login (fase 6):
+                    TOSERVER_EDIT_NODE | TOSERVER_CHAT_MESSAGE | TOSERVER_INVENTORY_MOVE
+                    | TOSERVER_CRAFT_REQUEST | TOSERVER_INVENTORY_REQUEST => {
+                        // Gate de acciones previas al login (fase 6; ola 3
+                        // añade los comandos de inventario/crafteo):
                         // denegación silenciosa con log (política de la
                         // fase 4; el cliente NO recibe respuesta).
                         warn!(
@@ -934,9 +1280,14 @@ async fn wait_for_login(
 /// antes del streaming paralelo del área de spawn con `TOCLIENT_BLOCKDATA`
 /// cuando `config.gen_radius > 0`. Tras el handshake,
 /// `TOSERVER_EDIT_NODE` (fase 4) edita nodos y se difunde
-/// `TOCLIENT_ADDNODE` a todos, y `TOSERVER_CHAT_MESSAGE` (fase 5, gate
+/// `TOCLIENT_ADDNODE` a todos, `TOSERVER_CHAT_MESSAGE` (fase 5, gate
 /// [`ServerConfig::chat_enabled`]) se valida y difunde
-/// `TOCLIENT_CHAT_MESSAGE`; cualquier otro comando cierra la conexión.
+/// `TOCLIENT_CHAT_MESSAGE`, y los comandos de inventario/crafteo de la ola
+/// 3 (`TOSERVER_INVENTORY_MOVE`/`TOSERVER_CRAFT_REQUEST`/
+/// `TOSERVER_INVENTORY_REQUEST`) operan SIEMPRE el inventario de la
+/// identidad autenticada de la conexión (cada conexión recibe además su
+/// snapshot inicial `TOCLIENT_INVENTORY`); cualquier otro comando cierra la
+/// conexión.
 /// Gate [`ServerConfig::daynight_enabled`] (fase 6): cada conexión recibe
 /// la hora del mundo (`TOCLIENT_TIME_OF_DAY`) al terminar el streaming y el
 /// loop de tick la difunde periódicamente (ver [`broadcast_time_of_day`]).
@@ -1483,13 +1834,20 @@ fn check_version(server: &ServerConfig, client: &ToServerInit) -> VersionCheck {
 ///    `gen_radius > 0`. Antes del streaming la conexión ya está SUSCRITA al
 ///    canal de difusión (fase 4): las ediciones aplicadas mientras se
 ///    envían los bloques se encolan para este cliente en vez de perderse.
-///    Gate [`ServerConfig::daynight_enabled`]: al terminar el streaming se
+///    Ola 3 (cable de inventario): tras el streaming y ANTES de la bomba de
+///    salida, la conexión se REGISTRA en el mapa conexión↔jugador
+///    ([`register_player_channel`]) y recibe su snapshot inicial de
+///    inventario ([`TOCLIENT_INVENTORY`], escrito directo en el socket:
+///    orden determinista bloques → snapshot). Gate
+///    [`ServerConfig::daynight_enabled`]: al terminar el streaming se
 ///    difunde la hora del mundo (`TOCLIENT_TIME_OF_DAY`, ver
 ///    [`broadcast_time_of_day`]).
-/// 5. **Edición de nodos (fase 4) y chat (fase 5)**: tras el streaming
-///    arranca la bomba de salida ([`outbound_pump`]: escribe los frames
-///    difundidos en el socket, así el cliente recibe primero los bloques y
-///    después los `ADDNODE`/chat encolados) y el bucle de lectura acepta:
+/// 5. **Edición de nodos (fase 4), chat (fase 5) e inventario (ola 3)**:
+///    tras el streaming arranca la bomba de salida ([`outbound_pump`]:
+///    escribe en el socket los frames difundidos Y los del canal directo de
+///    la conexión —snapshots de inventario y push de mods—, así el cliente
+///    recibe primero los bloques y después los frames encolados) y el bucle
+///    de lectura acepta:
 ///    * [`TOSERVER_EDIT_NODE`]: resuelve el contenido, aplica el nodo al
 ///      `Map` y difunde `TOCLIENT_ADDNODE` a TODOS los clientes (el editor
 ///      incluido). Las denegaciones (contenido desconocido) son silenciosas
@@ -1501,6 +1859,12 @@ fn check_version(server: &ServerConfig, client: &ToServerInit) -> VersionCheck {
 ///      autenticado del login con `auth.enabled`, `player_name` del INIT
 ///      sin él) y difunde `TOCLIENT_CHAT_MESSAGE` a todos. Con el flag
 ///      apagado se loguea e ignora (la conexión NO se cierra).
+///    * [`TOSERVER_INVENTORY_MOVE`] / [`TOSERVER_CRAFT_REQUEST`] /
+///      [`TOSERVER_INVENTORY_REQUEST`] (ola 3): el jugador objetivo es
+///      SIEMPRE la identidad de la conexión (el mensaje no lleva jugador);
+///      ver [`handle_inventory_move`] / [`handle_craft_request`] /
+///      [`handle_inventory_request`]. Las denegaciones son silenciosas +
+///      log (el crafteo responde siempre con snapshot).
 ///
 /// Comando desconocido, frame malformado, payload inválido o EOF en esta
 /// etapa: se loguea y la conexión se cierra — nunca pánico. Devuelve `Ok(())`
@@ -1574,10 +1938,13 @@ async fn serve_client(stream: TcpStream, inner: Arc<Inner>) -> Result<()> {
     } else {
         None
     };
-    // Identidad para el chat (fase 6): el nombre AUTENTICADO del login
-    // tiene prioridad; sin auth (default) es el player_name del INIT
-    // (comportamiento de la fase 5). Ver handle_chat_message.
-    let chat_identity = authenticated.clone().unwrap_or_else(|| player_name.clone());
+    // Identidad de la conexión (ola 3; mismo patrón del chat de la ola 2):
+    // el nombre AUTENTICADO del login tiene prioridad; sin auth (default)
+    // es el player_name del INIT. La usan el chat (fase 5,
+    // handle_chat_message) y el cable de inventario/crafteo (ola 3): el
+    // jugador objetivo de las operaciones de inventario es SIEMPRE esta
+    // identidad —un cliente nunca opera el inventario de otro.
+    let identity = authenticated.clone().unwrap_or_else(|| player_name.clone());
 
     // Fase 4: suscripción a la difusión ANTES del streaming: cualquier
     // edición aplicada mientras se envían los bloques queda encolada para
@@ -1593,6 +1960,21 @@ async fn serve_client(stream: TcpStream, inner: Arc<Inner>) -> Result<()> {
         streaming::stream_spawn_area(&mut writer, &inner).await?;
     }
 
+    // Ola 3 (cable de inventario): registro conexión↔jugador + snapshot
+    // inicial. El registro va ANTES del snapshot: un push de mods en esta
+    // ventana se encola en el canal directo y la bomba lo entrega después
+    // del snapshot (orden en el cable: bloques → snapshot inicial → push /
+    // hora). El guard desregitra al soltarse (cualquier camino de salida,
+    // incluido un `?` intermedio).
+    let (direct_tx, direct_rx) = mpsc::unbounded_channel();
+    let channel_guard = register_player_channel(&inner, &identity, direct_tx.clone());
+
+    // Ola 3: snapshot inicial de inventario, escrito DIRECTO en el socket
+    // (la bomba aún no arranca): orden determinista bloques → snapshot →
+    // (hora del día difundida / push encolados). Un jugador sin inventario
+    // recibe el snapshot vacío estándar (la lectura no lo crea).
+    send_initial_inventory(&mut writer, &inner, &identity).await?;
+
     // Fase 6 (gate daynight_enabled): la hora del mundo viaja al cliente al
     // terminar el streaming. Estrategia documentada (ver
     // broadcast_time_of_day): frame por el canal de difusión existente; la
@@ -1605,10 +1987,12 @@ async fn serve_client(stream: TcpStream, inner: Arc<Inner>) -> Result<()> {
     }
 
     // Etapa 4 (fase 4): bomba de salida + bucle de edición de nodos. La
-    // bomba escribe en el socket los frames que otros (u otra conexión, o
-    // los mods) difundan; arranca DESPUÉS del streaming para que el cliente
-    // reciba primero los bloques y después los ADDNODE encolados.
-    let pump = tokio::spawn(outbound_pump(writer, broadcast_rx, cancel_rx));
+    // bomba escribe en el socket los frames difundidos (ADDNODE/chat/hora)
+    // Y los del canal directo de esta conexión (ola 3: snapshots de
+    // inventario como respuesta a move/craft/request y push de mods);
+    // arranca DESPUÉS del streaming para que el cliente reciba primero los
+    // bloques y después los frames encolados.
+    let pump = tokio::spawn(outbound_pump(writer, broadcast_rx, direct_rx, cancel_rx));
 
     loop {
         let frame = match framing::read_frame(&mut reader).await {
@@ -1653,8 +2037,36 @@ async fn serve_client(stream: TcpStream, inner: Arc<Inner>) -> Result<()> {
                 };
                 // Fase 6: la identidad es el nombre AUTENTICADO del login
                 // cuando auth.enabled; sin ese gate, el player_name del
-                // INIT (fase 5). Ver chat_identity / handle_chat_message.
-                handle_chat_message(&inner, &chat_identity, &chat);
+                // INIT (fase 5). Ver identity / handle_chat_message.
+                handle_chat_message(&inner, &identity, &chat);
+            }
+            TOSERVER_INVENTORY_MOVE => {
+                // Ola 3: el jugador objetivo es SIEMPRE la identidad de la
+                // conexión (el mensaje no lleva jugador: un cliente nunca
+                // opera el inventario de otro). Un payload indescifrable es
+                // violación de protocolo: cierra la conexión (misma
+                // política que EDIT_NODE/CHAT).
+                let mv: ToServerInventoryMove = match decode_message(&payload) {
+                    Ok(mv) => mv,
+                    Err(err) => {
+                        warn!(%err, "payload inválido de TOSERVER_INVENTORY_MOVE; cerrando la conexión");
+                        break;
+                    }
+                };
+                handle_inventory_move(&inner, &identity, &mv, &direct_tx);
+            }
+            TOSERVER_CRAFT_REQUEST => {
+                // Ola 3: payload de struct unitario (vacío por diseño; el
+                // jugador es la identidad de la conexión). No se decodifica
+                // porque no hay campos que validar: bincode aceptaría
+                // cualquier payload en un struct unitario (ver
+                // lnet::TOSERVER_CRAFT_REQUEST).
+                handle_craft_request(&inner, &identity, &direct_tx);
+            }
+            TOSERVER_INVENTORY_REQUEST => {
+                // Ola 3: ídem —payload unitario vacío, sin campos que
+                // validar (ver lnet::TOSERVER_INVENTORY_REQUEST).
+                handle_inventory_request(&inner, &identity, &direct_tx);
             }
             other => {
                 warn!(
@@ -1671,6 +2083,11 @@ async fn serve_client(stream: TcpStream, inner: Arc<Inner>) -> Result<()> {
     // ve el canal cerrado, sale, suelta el write half (cierra el socket
     // de escritura). Se espera a que termine para no dejar la tarea colgando.
     drop(cancel_tx);
+    // Ola 3: desregistrar el canal de inventario YA (antes de esperar la
+    // bomba): los push de mods dejan de apuntar a esta conexión de
+    // inmediato. El guard también cae sola en los caminos de error
+    // intermedios (drop al salir del scope).
+    drop(channel_guard);
     if let Err(err) = pump.await {
         warn!(%err, "la bomba de salida terminó anormalmente");
     }
@@ -1711,15 +2128,26 @@ fn handle_client_edit(inner: &Inner, edit: &ToServerEditNode) {
     broadcast_node(inner, edit.pos, id);
 }
 
-/// Bomba de salida de una conexión (fase 4).
+/// Bomba de salida de una conexión (fase 4; ola 3: + canal directo).
 ///
-/// Escribe en el socket de la conexión los frames que llegan por el canal de
-/// difusión ([`Inner::broadcast`]), precedidos de su longitud `u16` BE
-/// ([`framing`]). Termina cuando:
+/// Escribe en el socket de la conexión, precedidos de su longitud `u16` BE
+/// ([`framing`]):
+///
+/// * los frames que llegan por el canal de difusión ([`Inner::broadcast`]:
+///   `ADDNODE`/`REMOVENODE`/chat/hora del día);
+/// * los frames del canal DIRECTO de la conexión (ola 3: snapshots de
+///   inventario —respuesta a move/craft/request y push de mods—). El canal
+///   directo es POR CONEXIÓN a propósito: un snapshot de inventario jamás
+///   debe pasar por el broadcast (filtraría inventarios ajenos).
+///
+/// Termina cuando:
 ///
 /// * la conexión principal suelta `cancel` (EOF, error o cierre): la bomba
 ///   sale y el write half se suelta (cierra la escritura del socket);
 /// * el canal de difusión se cierra (el servidor se apaga);
+/// * el canal directo se desconecta (todas las senders soltadas = la tarea
+///   de la conexión está terminando; los frames ya encolados se drenan
+///   antes del `Disconnected`);
 /// * un frame no se puede escribir (cliente muerto): se loguea y se sale.
 ///
 /// Un suscriptor atrasado recibe [`broadcast::error::RecvError::Lagged`]: se
@@ -1728,6 +2156,7 @@ fn handle_client_edit(inner: &Inner, edit: &ToServerEditNode) {
 async fn outbound_pump(
     mut writer: OwnedWriteHalf,
     mut rx: broadcast::Receiver<Vec<u8>>,
+    mut direct_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     mut cancel: oneshot::Receiver<()>,
 ) {
     loop {
@@ -1748,6 +2177,22 @@ async fn outbound_pump(
                 }
                 Err(broadcast::error::RecvError::Closed) => {
                     debug!("canal de difusión cerrado; bomba de salida detenida");
+                    break;
+                }
+            },
+            received = direct_rx.recv() => match received {
+                // `UnboundedReceiver::recv` devuelve `Option`: `None` =
+                // todas las senders soltadas (la tarea de la conexión está
+                // terminando; suelta `cancel` al instante). Los frames ya
+                // encolados se drenan antes del `None`.
+                Some(frame) => {
+                    if let Err(err) = framing::write_frame(&mut writer, &frame).await {
+                        debug!(%err, "no se pudo enviar un frame directo (inventario); cerrando la conexión");
+                        break;
+                    }
+                }
+                None => {
+                    debug!("canal directo de inventario cerrado; bomba de salida detenida");
                     break;
                 }
             },
@@ -2676,5 +3121,408 @@ mod tests {
         // Sin suscriptores: no panifica (el sender devuelve Err y se loguea).
         drop(rx);
         broadcast_time_of_day(&server.inner);
+    }
+
+    // ---------------------------------------------------------------------
+    // Ola 3: cable de inventario/crafteo (handlers + registro de canales)
+    // ---------------------------------------------------------------------
+
+    use crate::inventory::ItemStack;
+    use crate::mods::ServerHost;
+    use lmods::api::ModCommand;
+    use lmods::manifest::Capability;
+    use lmods::runtime::ModHostAccess;
+
+    /// Decodifica un frame de canal directo/difusión en su comando +
+    /// snapshot de inventario (helper de los tests de la ola 3).
+    fn decode_inventory(frame: Vec<u8>) -> (u16, ToClientInventory) {
+        let (cmd, payload) = lnet::decode_frame(&frame).expect("frame válido");
+        let snapshot = lnet::decode_message(&payload).expect("payload INVENTORY");
+        (cmd, snapshot)
+    }
+
+    /// `inventory_frame` codifica el snapshot en entradas planas
+    /// (listas main → craft → craftresult, índices ascendentes; solo slots
+    /// ocupados). Jugador desconocido → snapshot vacío estándar SIN crear
+    /// inventario.
+    #[test]
+    fn inventory_frame_encodes_snapshot_entries() {
+        let inner = Inner::new(ServerConfig::with_port(0));
+        gameplay::add_items(&inner, "alice", InventoryListId::Main, "default:wood", 6)
+            .expect("add");
+        gameplay::add_items_at(
+            &inner,
+            "alice",
+            InventoryListId::Craft,
+            "default:wood",
+            1,
+            4,
+        )
+        .expect("grid");
+
+        let frame = inventory_frame(&inner, "alice").expect("codificable");
+        let (cmd, snapshot) = decode_inventory(frame);
+        assert_eq!(cmd, TOCLIENT_INVENTORY);
+        assert_eq!(snapshot.entries.len(), 2);
+        assert_eq!(snapshot.entries[0].list, "main");
+        assert_eq!(snapshot.entries[0].slot, 0);
+        assert_eq!(snapshot.entries[0].item, "default:wood");
+        assert_eq!(snapshot.entries[0].count, 6);
+        assert_eq!(snapshot.entries[1].list, "craft");
+        assert_eq!(snapshot.entries[1].slot, 4);
+        assert_eq!(snapshot.entries[1].count, 1);
+
+        // Jugador desconocido: snapshot vacío y el mapa de inventarios NO
+        // gana entradas (las lecturas no crean).
+        let frame = inventory_frame(&inner, "fantasma").expect("codificable");
+        let (_, snapshot) = decode_inventory(frame);
+        assert!(snapshot.entries.is_empty());
+        assert_eq!(
+            gameplay::player_names(&inner),
+            vec!["alice".to_owned()],
+            "la lectura no creó el inventario de 'fantasma'"
+        );
+    }
+
+    /// `push_inventory_update` entrega el snapshot a los canales
+    /// registrados; sin conexiones es un no-op silencioso y los canales
+    /// muertos se podan.
+    #[test]
+    fn push_inventory_update_delivers_to_registered_channels() {
+        let inner = Arc::new(Inner::new(ServerConfig::with_port(0)));
+        gameplay::add_items(&inner, "alice", InventoryListId::Main, "default:stone", 2)
+            .expect("add");
+
+        // Sin conexiones registradas: no-op (no panifica).
+        push_inventory_update(&inner, "alice");
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let guard = register_player_channel(&inner, "alice", tx);
+        push_inventory_update(&inner, "alice");
+        let frame = rx.try_recv().expect("el push llega al canal registrado");
+        let (cmd, snapshot) = decode_inventory(frame);
+        assert_eq!(cmd, TOCLIENT_INVENTORY);
+        assert_eq!(snapshot.entries.len(), 1);
+        assert_eq!(snapshot.entries[0].item, "default:stone");
+        assert_eq!(snapshot.entries[0].count, 2);
+
+        // Canal muerto (receiver soltado): el push lo poda y no panifica.
+        drop(rx);
+        push_inventory_update(&inner, "alice");
+        drop(guard);
+        // El guard desregitró el canal: el push ya no encuentra nada.
+        push_inventory_update(&inner, "alice");
+    }
+
+    /// El `PlayerChannelGuard` desregitra su canal al soltarlo; dos
+    /// conexiones con la MISMA identidad reciben ambas el push y el guard
+    /// de una no desregitra la otra.
+    #[test]
+    fn player_channel_guard_unregisters_on_drop() {
+        let inner = Arc::new(Inner::new(ServerConfig::with_port(0)));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        {
+            let guard = register_player_channel(&inner, "bob", tx);
+            push_inventory_update(&inner, "bob");
+            assert!(
+                rx.try_recv().is_ok(),
+                "mientras el guard vive, el push llega"
+            );
+            drop(guard);
+        }
+        // Desregistrado: el push no encuentra canal (no panifica).
+        push_inventory_update(&inner, "bob");
+        assert!(
+            lock_shared("canales de jugador", &inner.player_channels).is_empty(),
+            "el registro quedó vacío"
+        );
+
+        // Dos conexiones de la misma identidad ("carol"): ambas reciben.
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let g1 = register_player_channel(&inner, "carol", tx1);
+        let g2 = register_player_channel(&inner, "carol", tx2);
+        push_inventory_update(&inner, "carol");
+        assert!(rx1.try_recv().is_ok(), "conexión 1 recibe el push");
+        assert!(rx2.try_recv().is_ok(), "conexión 2 recibe el push");
+        drop(g1);
+        push_inventory_update(&inner, "carol");
+        assert!(rx1.try_recv().is_err(), "la conexión 1 ya no recibe");
+        assert!(
+            rx2.try_recv().is_ok(),
+            "la conexión 2 sigue registrada (su guard vive)"
+        );
+        drop(g2);
+    }
+
+    /// `handle_inventory_move` aplicado: el inventario del `Inner` cambia y
+    /// la conexión recibe el snapshot actualizado por su canal directo.
+    #[test]
+    fn handle_inventory_move_applies_and_resnapshots() {
+        let inner = Inner::new(ServerConfig::with_port(0));
+        gameplay::add_items(&inner, "alice", InventoryListId::Main, "default:wood", 6)
+            .expect("add");
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        handle_inventory_move(
+            &inner,
+            "alice",
+            &ToServerInventoryMove {
+                from_list: "main".to_owned(),
+                from_slot: 0,
+                to_list: "craft".to_owned(),
+                to_slot: 4,
+                count: 1,
+            },
+            &tx,
+        );
+        let frame = rx
+            .try_recv()
+            .expect("el move aplicado responde con snapshot");
+        let (cmd, snapshot) = decode_inventory(frame);
+        assert_eq!(cmd, TOCLIENT_INVENTORY);
+        // main: 5 wood; craft: 1 wood (orden main → craft).
+        assert_eq!(snapshot.entries.len(), 2);
+        assert_eq!(
+            (
+                snapshot.entries[0].list.as_str(),
+                snapshot.entries[0].slot,
+                snapshot.entries[0].count
+            ),
+            ("main", 0, 5)
+        );
+        assert_eq!(
+            (
+                snapshot.entries[1].list.as_str(),
+                snapshot.entries[1].slot,
+                snapshot.entries[1].count
+            ),
+            ("craft", 4, 1)
+        );
+        // El estado compartido también cambió (la respuesta refleja el Inner).
+        let inv = gameplay::inventory_snapshot(&inner, "alice");
+        assert_eq!(inv.count_in(InventoryListId::Main, "default:wood"), 5);
+        assert_eq!(inv.count_in(InventoryListId::Craft, "default:wood"), 1);
+    }
+
+    /// Denegaciones de move: SILENCIOSAS (nada por el canal) y sin tocar el
+    /// inventario — lista desconocida, slots fuera de rango (origen y
+    /// destino), count 0, origen vacío, jugador sin inventario (que NO se
+    /// crea) y destino con otro item.
+    #[test]
+    fn handle_inventory_move_denials_are_silent() {
+        let inner = Inner::new(ServerConfig::with_port(0));
+        gameplay::add_items(&inner, "alice", InventoryListId::Main, "default:wood", 3)
+            .expect("add");
+        gameplay::add_items_at(
+            &inner,
+            "alice",
+            InventoryListId::Craft,
+            "default:stone",
+            1,
+            0,
+        )
+        .expect("grid");
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mv = |from_list: &str, from_slot: u16, to_list: &str, to_slot: u16, count: u16| {
+            ToServerInventoryMove {
+                from_list: from_list.to_owned(),
+                from_slot,
+                to_list: to_list.to_owned(),
+                to_slot,
+                count,
+            }
+        };
+        // Lista desconocida (origen y destino).
+        handle_inventory_move(&inner, "alice", &mv("hand", 0, "craft", 0, 1), &tx);
+        handle_inventory_move(&inner, "alice", &mv("main", 0, "hand", 0, 1), &tx);
+        // Slots fuera de rango (main 32, craft 9).
+        handle_inventory_move(&inner, "alice", &mv("main", 32, "craft", 0, 1), &tx);
+        handle_inventory_move(&inner, "alice", &mv("main", 0, "craft", 9, 1), &tx);
+        // count 0 (el subset no admite el centinela upstream "todo").
+        handle_inventory_move(&inner, "alice", &mv("main", 0, "craft", 0, 0), &tx);
+        // Origen vacío.
+        handle_inventory_move(&inner, "alice", &mv("main", 5, "craft", 0, 1), &tx);
+        // Destino con otro item (wood → stone).
+        handle_inventory_move(&inner, "alice", &mv("main", 0, "craft", 0, 1), &tx);
+        // Jugador sin inventario (no se crea).
+        handle_inventory_move(&inner, "bob", &mv("main", 0, "craft", 0, 1), &tx);
+
+        assert!(
+            rx.try_recv().is_err(),
+            "las denegaciones no responden nada (silenciosas + log)"
+        );
+        // El inventario no cambió y 'bob' no apareció.
+        let inv = gameplay::inventory_snapshot(&inner, "alice");
+        assert_eq!(inv.count_in(InventoryListId::Main, "default:wood"), 3);
+        assert_eq!(inv.count_in(InventoryListId::Craft, "default:stone"), 1);
+        assert_eq!(gameplay::player_names(&inner), vec!["alice".to_owned()]);
+    }
+
+    /// `handle_craft_request`: el crafteo coloca el resultado en
+    /// `craftresult` y consume el grid; la respuesta es SIEMPRE el snapshot
+    /// (también cuando la petición no crape —sin receta—).
+    #[test]
+    fn handle_craft_request_produces_result_in_snapshot() {
+        let inner = Inner::new(ServerConfig::with_port(0));
+        let recipe = ShapedRecipe::new(
+            "planks",
+            &["W", "W"],
+            [('W', "default:wood")],
+            ItemStack::new("default:planks", 4),
+        );
+        gameplay::register_shaped(&inner, recipe).expect("receta válida");
+        gameplay::add_items(&inner, "alice", InventoryListId::Main, "default:wood", 6)
+            .expect("add");
+        for slot in [1, 4] {
+            gameplay::add_items_at(
+                &inner,
+                "alice",
+                InventoryListId::Craft,
+                "default:wood",
+                1,
+                slot,
+            )
+            .expect("grid");
+        }
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        handle_craft_request(&inner, "alice", &tx);
+        let frame = rx.try_recv().expect("el crafteo responde con snapshot");
+        let (cmd, snapshot) = decode_inventory(frame);
+        assert_eq!(cmd, TOCLIENT_INVENTORY);
+        // main: 6 wood (el grid se llenó con add_items_at; el main no se
+        // tocó); craft: vacío (consumido); craftresult: 4 planks.
+        assert_eq!(snapshot.entries.len(), 2);
+        assert_eq!(snapshot.entries[0].list, "main");
+        assert_eq!(snapshot.entries[0].count, 6);
+        assert_eq!(snapshot.entries[1].list, "craftresult");
+        assert_eq!(snapshot.entries[1].item, "default:planks");
+        assert_eq!(snapshot.entries[1].count, 4);
+
+        // Segunda petición sin grid: NoRecipe → SIEMPRE responde snapshot
+        // (decisión documentada: el estado real queda visible).
+        handle_craft_request(&inner, "alice", &tx);
+        let frame = rx
+            .try_recv()
+            .expect("la denegación también responde snapshot");
+        let (_, snapshot) = decode_inventory(frame);
+        assert_eq!(
+            snapshot.entries.len(),
+            2,
+            "el estado no cambió (sin receta)"
+        );
+    }
+
+    /// `handle_inventory_request`: responde SIEMPRE el snapshot actual
+    /// (jugador desconocido → snapshot vacío estándar; no crea inventario).
+    #[test]
+    fn handle_inventory_request_responds_snapshot() {
+        let inner = Inner::new(ServerConfig::with_port(0));
+        gameplay::add_items(&inner, "alice", InventoryListId::Main, "default:wood", 2)
+            .expect("add");
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        handle_inventory_request(&inner, "alice", &tx);
+        let frame = rx.try_recv().expect("la request responde snapshot");
+        let (cmd, snapshot) = decode_inventory(frame);
+        assert_eq!(cmd, TOCLIENT_INVENTORY);
+        assert_eq!(snapshot.entries.len(), 1);
+        assert_eq!(snapshot.entries[0].count, 2);
+
+        // Jugador desconocido: snapshot vacío y sin crear inventario.
+        handle_inventory_request(&inner, "fantasma", &tx);
+        let frame = rx.try_recv().expect("responde también para desconocido");
+        let (_, snapshot) = decode_inventory(frame);
+        assert!(snapshot.entries.is_empty());
+        assert_eq!(
+            gameplay::player_names(&inner),
+            vec!["alice".to_owned()],
+            "la request no creó el inventario de 'fantasma'"
+        );
+    }
+
+    /// Identidad (ola 3): cada conexión opera SIEMPRE su propio inventario
+    /// —la identidad se la pasa el handler desde la conexión; un cliente no
+    /// puede nombrar a otro—. "bob" nunca ve ni toca el inventario de
+    /// "alice".
+    #[test]
+    fn inventory_identity_isolation_between_players() {
+        let inner = Inner::new(ServerConfig::with_port(0));
+        gameplay::add_items(&inner, "alice", InventoryListId::Main, "default:wood", 6)
+            .expect("add");
+
+        let (tx_a, mut rx_a) = mpsc::unbounded_channel();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+        handle_inventory_request(&inner, "alice", &tx_a);
+        handle_inventory_request(&inner, "bob", &tx_b);
+        let (_, snap_a) = decode_inventory(rx_a.try_recv().expect("alice recibe el suyo"));
+        let (_, snap_b) = decode_inventory(rx_b.try_recv().expect("bob recibe el suyo"));
+        assert_eq!(snap_a.entries.len(), 1);
+        assert!(
+            snap_b.entries.is_empty(),
+            "bob no ve el inventario de alice"
+        );
+
+        // Un move de bob (sin inventario) es denegado en silencio y no
+        // toca a alice.
+        handle_inventory_move(
+            &inner,
+            "bob",
+            &ToServerInventoryMove {
+                from_list: "main".to_owned(),
+                from_slot: 0,
+                to_list: "craft".to_owned(),
+                to_slot: 0,
+                count: 1,
+            },
+            &tx_b,
+        );
+        assert!(rx_b.try_recv().is_err(), "denegación silenciosa");
+        assert_eq!(
+            gameplay::inventory_snapshot(&inner, "alice")
+                .count_in(InventoryListId::Main, "default:wood"),
+            6,
+            "el inventario de alice intacto"
+        );
+    }
+
+    /// Puente de mods (ola 3): un comando de mod con capacidad `inventory`
+    /// que modifica el inventario empuja el snapshot actualizado por el
+    /// canal directo del jugador (push proactivo).
+    #[test]
+    fn mod_inventory_command_pushes_snapshot_to_player_channel() {
+        let inner = Arc::new(Inner::new(ServerConfig::with_port(0)));
+        let host = ServerHost::new(Arc::clone(&inner));
+        host.remember_capabilities("dador", vec![Capability::Inventory]);
+
+        // Canal directo registrado para "alice" (como haría serve_client).
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let guard = register_player_channel(&inner, "alice", tx);
+
+        host.execute_command(
+            "dador",
+            ModCommand::InventoryAdd {
+                player: "alice".to_owned(),
+                item: "default:wood".to_owned(),
+                count: 3,
+                list: "main".to_owned(),
+                slot: None,
+            },
+        )
+        .expect("el host no devuelve error por denegaciones");
+
+        let frame = rx
+            .try_recv()
+            .expect("el push del mod llega al canal registrado");
+        let (cmd, snapshot) = decode_inventory(frame);
+        assert_eq!(cmd, TOCLIENT_INVENTORY);
+        assert_eq!(snapshot.entries.len(), 1);
+        assert_eq!(snapshot.entries[0].list, "main");
+        assert_eq!(snapshot.entries[0].item, "default:wood");
+        assert_eq!(snapshot.entries[0].count, 3);
+        drop(guard);
     }
 }

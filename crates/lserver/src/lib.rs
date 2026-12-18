@@ -64,6 +64,17 @@
 //!    nombre autenticado del login con `auth.enabled`, `player_name` del
 //!    INIT sin él—) y se difunde `TOCLIENT_CHAT_MESSAGE` (`0x8003`) a todos
 //!    los clientes; con el flag apagado se loguea e ignora.
+//! 7. Ola 3 + gameplay (cable de inventario/crafteo): tras el login (o el
+//!    `INIT2` sin auth) y el streaming, cada conexión recibe su snapshot
+//!    inicial de inventario (`TOCLIENT_INVENTORY`, `0x8007`) y puede
+//!    operar SIEMPRE su propio inventario —la identidad autenticada de la
+//!    conexión; los mensajes no llevan jugador—: `TOSERVER_INVENTORY_MOVE`
+//!    (`0x8008`) mueve stacks (cada movimiento aplicado se responde con el
+//!    snapshot actualizado; las denegaciones son silenciosas + log),
+//!    `TOSERVER_CRAFT_REQUEST` (`0x8009`) craftea desde su grid (respuesta
+//!    siempre: el snapshot) y `TOSERVER_INVENTORY_REQUEST` (`0x800A`) pide
+//!    el snapshot bajo demanda. Los cambios de mods empujan el snapshot del
+//!    jugador afectado por su canal directo (`server::push_inventory_update`).
 //!    Cualquier otro frame posterior cierra la conexión.
 //!
 //! Ante un frame malformado, un payload inválido, un id de comando
@@ -221,6 +232,15 @@
 //!   `host.command("inventory_add"/"inventory_remove"/"craft", ...)` y
 //!   `host.query("get_inventory", ...)` con las capacidades nuevas
 //!   `inventory`/`craft` de `lmods` (snippet de uso en [`mods`]).
+//! * **Cable cliente↔servidor (ola 3)**: el inventario es visible y
+//!   operable por los clientes — snapshot `TOCLIENT_INVENTORY`
+//!   (`0x8007`, entradas planas por slot ocupado) al conectar, bajo
+//!   demanda (`TOSERVER_INVENTORY_REQUEST`, `0x800A`) y tras cada acción
+//!   (`TOSERVER_INVENTORY_MOVE`, `0x8008`; `TOSERVER_CRAFT_REQUEST`,
+//!   `0x8009`); el jugador objetivo es SIEMPRE la identidad autenticada de
+//!   la conexión (nunca el inventario de otro) y los cambios de mods se
+//!   empujan por el canal directo de cada conexión (detalles y
+//!   decisiones en [`server`]).
 //!
 //! ## Ejemplo
 //!

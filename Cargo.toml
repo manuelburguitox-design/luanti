@@ -37,3 +37,9 @@ sha2 = "0.11"   # hashing de contraseñas de jugadores (lauth, fase 6)
 rand = "0.10"   # salts y tokens de sesión (lauth, fase 6)
 wat = "1"       # WAT→wasm en tests del backend WASM (fase 6; uso dev/test)
 wgpu = "31"     # abstracción GPU (Vulkan/Metal/D3D12/GL backend) del renderizador lrender (fase 6 ola 3)
+# --- Frontend Android (fase 7; spike `landroid`) — stack recomendado por el
+# spike de investigación 2026-12-18 (GameActivity+AGDK, ver NOTES.md):
+winit = "0.30"          # windowing/event loop con feature `android-game-activity` (línea ESTABLE; no la beta 0.31)
+pollster = "0.3"        # block_on del bootstrap async de lrender en Event::Resumed
+raw-window-handle = "0.6"  # handles de surface para wgpu (OwnedWindowHandle con acquire/release en Android)
+paranoid-android = "0.2"   # tracing → logcat (lo usa el ejemplo known-good rust-mobile)

@@ -1,0 +1,603 @@
+//! Estado de la app en el hilo del event loop de winit: ventana, surface
+//! wgpu, renderer de [`lrender`], cámara, controles táctiles, réplica de
+//! mundo y reloj del día/noche local. **Exclusivo de Android**.
+//!
+//! # Modo solo (arranque por defecto)
+//!
+//! En el primer [`ApplicationHandler::resumed`] la app genera el mundo
+//! local ([`crate::solo`]: terreno [`lworldgen`] alrededor del spawn, SIN
+//! servidor) con todos sus chunks mallados, antes del primer render. Los
+//! taps de cavar/colocar se aplican como ediciones LOCALES
+//! ([`WorldState::apply_local_edit`]: cavar = aire, colocar = piedra en la
+//! cara adyacente) y re-mallan solo los chunks afectados. El día/noche lo
+//! alimenta [`LocalClock`] (tiempo real transcurrido →
+//! [`crate::sky::sun_ratio`]). El mundo es efímero: sin guardado (al cerrar
+//! la app se pierden los edits).
+//!
+//! El hilo de red ([`crate::net`] + [`spawn_net`]) NO se lanza en el
+//! arranque: el código queda en el crate, testeado, para el switch futuro
+//! cuando exista infra de servidor (pantalla de conexión con dirección y
+//! credenciales). El manejo de [`AppEvent`] en
+//! [`ApplicationHandler::user_event`] ya está cableado.
+//!
+//! # Ciclo de vida (workarounds del ejemplo known-good, obligatorios)
+//!
+//! * `android_main` puede llamarse varias veces (Activity destruida y
+//!   recreada): el estado global (tracing) se inicializa con `OnceLock` (ver
+//!   [`crate`]).
+//! * [`ApplicationHandler::resumed`]: crea la ventana si falta, el
+//!   [`OwnedWindowHandle`] + la surface y hace
+//!   `pollster::block_on(Renderer::bootstrap)`; después RE-SUBE todas las
+//!   mallas del registro CPU del mundo (los buffers GPU murieron con el
+//!   device anterior).
+//! * [`ApplicationHandler::suspended`]: DROPA ventana + renderer (el
+//!   `ANativeWindow` muere; winit exige soltar las surfaces antes de que el
+//!   callback termine). El registro CPU sobrevive.
+//! * `RedrawRequested`: update (cámara desde controles + dt) →
+//!   `renderer.render(&camera)`; `Err(SurfaceOutdated)` → `resize` +
+//!   reintentar; `Err(SurfaceLost/SurfaceValidation)` → recrear surface +
+//!   renderer; frame exitoso → `window.request_redraw()` (bucle
+//!   auto-sostenido vía Choreographer/vsync).
+//!
+//! # Errores
+//!
+//! [`Error`] (thiserror) tipifica los fallos de la ruta de render; la policy
+//! de la app es **loguear y degradar, nunca paniquear** (`AGENTS.md` §3): un
+//! fallo de surface deja la app en negro con logs en logcat, no un crash.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lcore::{V3F, V3S};
+use lmesh::BlockMesh;
+use lrender::{Camera, RenderSettings, Renderer};
+use tokio::sync::mpsc;
+use tracing::{error, info, warn};
+use winit::application::ApplicationHandler;
+use winit::event::{TouchPhase, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+use winit::window::{Window, WindowAttributes, WindowId};
+
+use crate::controls::{TapAction, TouchControls};
+use crate::net::{self, AppEvent, EventSink, NetCommand};
+use crate::ray::MAX_REACH;
+use crate::solo::{self, LocalClock};
+use crate::window_handle::OwnedWindowHandle;
+use crate::world::{ChunkUpdate, WorldState};
+
+/// Velocidad de vuelo del joystick (bloques/segundo a deflexión completa).
+pub const MOVE_SPEED: f32 = 8.0;
+
+/// Posición inicial de la cámara: sobre el terreno del spawn del mundo
+/// local (`lworldgen`: alturas 24..=56, mar 30) mirando levemente hacia
+/// abajo. v1 sin gravedad: el jugador vuela desde aquí (diferido
+/// documentado).
+const SPAWN_POSITION: V3F = V3F::new(8.0, 48.0, 8.0);
+const SPAWN_YAW_DEG: f32 = 0.0;
+const SPAWN_PITCH_DEG: f32 = -20.0;
+
+/// Frames entre reintentos de bootstrap fallido (throttle: un dispositivo sin
+/// GPU no debe reintentar a 60 Hz).
+const BOOT_RETRY_FRAMES: u32 = 60;
+
+/// Errores tipados de la ruta de la app (ver el módulo: se loguean, no
+/// paniquean).
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// winit no pudo crear la ventana.
+    #[error("window creation failed")]
+    Window(#[source] winit::error::OsError),
+    /// wgpu no pudo crear la surface desde el handle de ventana.
+    #[error("surface creation failed")]
+    Surface(#[source] wgpu::CreateSurfaceError),
+    /// El bootstrap de [`Renderer`] falló (adapter/device/formatos).
+    #[error("renderer bootstrap failed")]
+    Bootstrap(#[source] lrender::Error),
+    /// El handle de ventana no era un `ANativeWindow` de Android.
+    #[error("window handle unavailable")]
+    WindowHandle(#[source] raw_window_handle::HandleError),
+}
+
+/// Puente [`EventSink`] → `EventLoopProxy`: el proxy de winit 0.30 es `Send`
+/// (el hilo de red lo emite desde otro hilo; [`EventLoopProxy::send_event`]
+/// encola + despierta el loop).
+pub struct ProxySink {
+    proxy: EventLoopProxy<AppEvent>,
+}
+
+impl ProxySink {
+    /// Sink nuevo sobre el proxy del event loop.
+    #[must_use]
+    pub fn new(proxy: EventLoopProxy<AppEvent>) -> Self {
+        Self { proxy }
+    }
+}
+
+impl EventSink for ProxySink {
+    fn emit(&self, event: AppEvent) {
+        // Con el event loop muerto (shutdown) el envío falla: loguear y
+        // seguir (el hilo de red morirá con el proceso).
+        if let Err(err) = self.proxy.send_event(event) {
+            warn!(%err, "landroid: event loop cerrado; evento descartado");
+        }
+    }
+}
+
+/// Lanza el hilo de red con el sink sobre `proxy` y el receptor de órdenes
+/// `cmd_rx`. **El arranque en modo solo NO lo usa** (no hay servidor):
+/// queda como atajo del switch futuro cuando exista infra de red
+/// (pantalla de conexión + [`crate::android_main`] volviendo a lanzarlo).
+/// Devuelve el `JoinHandle` o `None` si el OS negó el hilo (loguear: sin
+/// hilo no hay red, la app sigue viva).
+#[must_use]
+pub fn spawn_net(
+    proxy: EventLoopProxy<AppEvent>,
+    cmd_rx: mpsc::Receiver<NetCommand>,
+) -> Option<std::thread::JoinHandle<()>> {
+    net::spawn(ProxySink::new(proxy), cmd_rx)
+}
+
+/// App completa del event loop (ver el módulo).
+pub struct App {
+    instance: wgpu::Instance,
+    /// Ventana actual (sobrevive a fallos de bootstrap para poder pedir
+    /// reintentos throttled; se descarta al suspender).
+    window: Option<Arc<Window>>,
+    renderer: Option<Renderer<'static>>,
+    camera: Camera,
+    controls: TouchControls,
+    world: WorldState,
+    settings: RenderSettings,
+    /// Hora del mundo normalizada `0.0..=1.0` aplicada al render: en modo
+    /// solo la alimenta [`LocalClock`] cada frame; en un futuro modo red la
+    /// actualizaría [`AppEvent::TimeOfDay`]. `None` = cielo por defecto.
+    daynight: Option<f32>,
+    /// Reloj del día/noche local (modo solo: avanza con el tiempo real).
+    clock: LocalClock,
+    /// Reloj del último frame (dt del movimiento).
+    last_frame: Instant,
+    /// Frames desde el último reintento de bootstrap (throttle).
+    frames_since_boot_retry: u32,
+    /// Sesión de red activa (siempre `false` en modo solo; la pone el
+    /// [`AppEvent::Connected`]/[`AppEvent::Disconnected`] del futuro modo
+    /// red).
+    connected: bool,
+}
+
+impl Default for App {
+    /// [`App::new`].
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl App {
+    /// App nueva: instance wgpu (Vulkan + GLES, el subset móvil), cámara en
+    /// el spawn, controles, mundo vacío (el mundo solo se genera en el
+    /// primer `Resumed`, ver [`App::resume`]) y reloj del día/noche local
+    /// arrancando en [`crate::solo::SOLO_START_TIME`].
+    #[must_use]
+    pub fn new() -> Self {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            // Vulkan primero (GPU real en Android 8+); GLES el fallback.
+            // Decisión documentada del spike: sin `from_env` (determinismo).
+            // wgpu 31: InstanceDescriptor no implementa Default; el
+            // constructor sin display handle es el baseline.
+            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        Self {
+            instance,
+            window: None,
+            renderer: None,
+            camera: Camera::new(SPAWN_POSITION, SPAWN_YAW_DEG, SPAWN_PITCH_DEG),
+            controls: TouchControls::default(),
+            world: WorldState::new(),
+            settings: RenderSettings::default(),
+            daynight: None,
+            clock: LocalClock::new(now_ms()),
+            last_frame: Instant::now(),
+            frames_since_boot_retry: 0,
+            connected: false,
+        }
+    }
+
+    /// ¿Hay sesión de red activa? (último [`AppEvent::Connected`] sin
+    /// [`AppEvent::Disconnected`] intermedio). En modo solo siempre `false`
+    /// (no hay hilo de red); existe para el switch futuro.
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    /// Genera el mundo solo (terreno local + mallado inicial en el registro
+    /// CPU; la subida GPU ocurre más abajo en [`App::resume`]). Se loguea
+    /// con su duración: es el costo de "mundo instantáneo" del arranque.
+    fn generate_solo_world(&mut self) {
+        let started = Instant::now();
+        solo::generate_into(&mut self.world);
+        info!(
+            chunk_count = self.world.chunk_count(),
+            mesh_count = self.world.mesh_count(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "landroid: solo world generated"
+        );
+    }
+
+    /// La réplica del mundo (solo lectura; tests y diagnóstico).
+    #[must_use]
+    pub fn world(&self) -> &WorldState {
+        &self.world
+    }
+
+    /// Crea la ventana (si falta) + surface + renderer y re-sube el registro
+    /// CPU. Idempotente por `renderer` (Resumed puede llegar dos veces
+    /// seguidas: winit lo documenta como posible).
+    ///
+    /// Modo solo: en el PRIMER resume genera el mundo local (terreno +
+    /// mallado CPU) antes del bootstrap del renderer — el registro CPU
+    /// queda listo para la subida. La generación es idempotente por
+    /// `chunk_count == 0`: el mundo sobrevive a los ciclos
+    /// Suspended/Resumed y a los reintentos de bootstrap.
+    fn resume(&mut self, event_loop: &ActiveEventLoop) -> Result<(), Error> {
+        if self.world.chunk_count() == 0 {
+            self.generate_solo_world();
+        }
+        if self.renderer.is_some() {
+            // Ya reanudados: solo pedir un frame (Resumed redundante).
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+            return Ok(());
+        }
+        // take() + reasignación: sin conflicto de borrow con `self.window`.
+        let window = match self.window.take() {
+            Some(window) => {
+                self.window = Some(Arc::clone(&window));
+                window
+            }
+            None => {
+                let attributes = WindowAttributes::default().with_title("Luanti");
+                let created = event_loop
+                    .create_window(attributes)
+                    .map_err(Error::Window)?;
+                let window = Arc::new(created);
+                self.window = Some(Arc::clone(&window));
+                window
+            }
+        };
+        let size = window.inner_size();
+        let (width, height) = (size.width.max(1), size.height.max(1));
+        self.controls
+            .set_screen_size(f64::from(size.width), f64::from(size.height));
+
+        let handle = OwnedWindowHandle::new(&window).map_err(Error::WindowHandle)?;
+        let surface = self
+            .instance
+            .create_surface(handle)
+            .map_err(Error::Surface)?;
+        // block_on del bootstrap async: en Android el event loop NO está
+        // corriendo otro futuro que compita (pollster es seguro aquí; es el
+        // patrón del ejemplo known-good).
+        let mut renderer =
+            pollster::block_on(Renderer::bootstrap(&self.instance, surface, width, height))
+                .map_err(Error::Bootstrap)?;
+        info!(width, height, "landroid: renderer bootstrap complete");
+
+        // Re-subida del registro CPU (post-Suspended los buffers GPU
+        // murieron con el device anterior).
+        let registry: Vec<(V3S, BlockMesh)> = self
+            .world
+            .meshes()
+            .map(|(pos, mesh)| (pos, mesh.clone()))
+            .collect();
+        let chunk_count = registry.len();
+        for (pos, mesh) in &registry {
+            renderer.upload_chunk(*pos, mesh);
+        }
+        info!(
+            chunk_count,
+            "landroid: CPU mesh registry re-uploaded to GPU"
+        );
+
+        self.renderer = Some(renderer);
+        self.apply_daynight_settings();
+        window.request_redraw();
+        Ok(())
+    }
+
+    /// Recrea surface + renderer tras `SurfaceLost`/`SurfaceValidation`
+    /// (reusa la ventana existente).
+    fn recreate_surface(&mut self, event_loop: &ActiveEventLoop) {
+        self.renderer = None;
+        if let Err(err) = self.resume(event_loop) {
+            error!(%err, "landroid: surface recreation failed");
+        }
+    }
+
+    /// Aplica `daynight` (si se recibió) a los settings de render: sol +
+    /// cielo interpolado (ver [`crate::sky`]).
+    fn apply_daynight_settings(&mut self) {
+        if let Some(time) = self.daynight {
+            let sun = crate::sky::sun_ratio(time);
+            self.settings = self
+                .settings
+                .with_sun_ratio(sun)
+                .with_fog_color(crate::sky::sky_color(sun));
+        }
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_settings(self.settings);
+        }
+    }
+
+    /// Update del frame: dt + día/noche local + cámara desde los controles
+    /// (mirada + vuelo).
+    fn update(&mut self) {
+        let now = Instant::now();
+        // dt acotado: tras un suspend o un stall, un dt gigante no tele-
+        // porta al jugador a través del mapa.
+        let dt = now
+            .duration_since(self.last_frame)
+            .min(Duration::from_millis(100));
+        self.last_frame = now;
+
+        // Día/noche local (modo solo): el reloj avanza con el tiempo real
+        // transcurrido (no se pausa al suspender — ver [`LocalClock`]).
+        // Aplicar sun_ratio + cielo cada frame es barato (settings = un
+        // struct copia; el renderer los consume en el próximo render).
+        self.daynight = Some(self.clock.time_at(now_ms()));
+        self.apply_daynight_settings();
+
+        // Mirada: delta acumulado → yaw/pitch (Camera sanitiza el pitch a
+        // ±90°).
+        let [d_yaw, d_pitch] = self.controls.take_look_delta();
+        let yaw = self.camera.yaw_deg() + d_yaw;
+        let pitch = self.camera.pitch_deg() + d_pitch;
+        self.camera.set_yaw_pitch(yaw, pitch);
+
+        // Vuelo libre (v1, sin gravedad/colisiones — documentado): el eje del
+        // joystick se aplica a `forward` (con su componente vertical: empujar
+        // el joystick hacia arriba vuela hacia donde se mira) y `right`.
+        let [forward_axis, strafe_axis] = self.controls.move_axis();
+        if forward_axis != 0.0 || strafe_axis != 0.0 {
+            let forward = self.camera.forward();
+            let right = self.camera.right();
+            let speed = MOVE_SPEED * dt.as_secs_f32();
+            let position = self.camera.position();
+            let move_vec = [
+                (forward[0] * forward_axis + right[0] * strafe_axis) * speed,
+                (forward[1] * forward_axis + right[1] * strafe_axis) * speed,
+                (forward[2] * forward_axis + right[2] * strafe_axis) * speed,
+            ];
+            self.camera.set_position(V3F::new(
+                position.x + move_vec[0],
+                position.y + move_vec[1],
+                position.z + move_vec[2],
+            ));
+        }
+    }
+
+    /// Resuelve las acciones de tap (cavar/colocar) con raycast DDA contra
+    /// la réplica y las aplica como ediciones LOCALES (modo solo): cavar →
+    /// aire en el objetivo; colocar → piedra en la cara adyacente. Los
+    /// chunks afectados (y sus vecinos cargados) se re-mallan en el acto
+    /// ([`App::flush_dirty_meshes`]).
+    ///
+    /// Las denegaciones (bedrock no cavable, celda sólida, chunk sin
+    /// cargar —ver [`WorldState::apply_local_edit`]—) son silenciosas: sin
+    /// HUD no hay dónde reportarlas.
+    fn handle_tap_actions(&mut self) {
+        let mut edited = false;
+        for action in self.controls.take_actions() {
+            let hit = self
+                .world
+                .raycast(self.camera.position(), self.camera.forward(), MAX_REACH);
+            let edit = match action {
+                TapAction::Dig => {
+                    // Cavado: el bloque objetivo directamente.
+                    hit.map(|hit| (hit.pos, solo::DIG_CONTENT))
+                }
+                TapAction::Place => {
+                    // Colocación: la celda adyacente a la cara golpeada (con
+                    // normal nula —celda de origen— no hay cara: se ignora).
+                    hit.filter(|hit| hit.normal != [0, 0, 0])
+                        .map(|hit| (hit.adjacent(), solo::PLACE_CONTENT))
+                }
+            };
+            let Some((pos, content)) = edit else {
+                continue; // Nada a distancia: el tap se ignora (sin HUD).
+            };
+            edited |= self.world.apply_local_edit(pos, content);
+        }
+        if edited {
+            self.flush_dirty_meshes();
+        }
+    }
+
+    /// Aplica los chunks recibidos (futuro modo red) y re-malla los sucios.
+    fn apply_world_changes(&mut self, chunks: Vec<ChunkUpdate>) {
+        for update in &chunks {
+            self.world.apply_chunk(update);
+        }
+        self.flush_dirty_meshes();
+    }
+
+    /// Re-malla los chunks sucios (deduplicados) y sube/borra sus mallas
+    /// GPU. El registro CPU siempre se actualiza: es la fuente de la
+    /// re-subida post-Resumed.
+    fn flush_dirty_meshes(&mut self) {
+        let dirty = self.world.drain_dirty();
+        for pos in dirty {
+            match self.world.mesh_chunk(pos) {
+                Some(mesh) => {
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.upload_chunk(pos, &mesh);
+                    }
+                    self.world.set_mesh(pos, mesh);
+                }
+                None => {
+                    // El chunk desapareció de la réplica: fuera de GPU y CPU.
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.remove_chunk(pos);
+                    }
+                    self.world.remove_mesh(pos);
+                }
+            }
+        }
+    }
+
+    /// Un frame completo: update → render → request_redraw (bucle
+    /// auto-sostenido). Los errores de surface se recuperan según el tipo
+    /// (ver el módulo).
+    fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
+        self.update();
+        self.handle_tap_actions();
+
+        let Some(window) = self.window.clone() else {
+            // Sin ventana (suspend o fallo fatal de creación): el loop muere
+            // hasta el próximo Resumed. No hay nada que redibujar.
+            return;
+        };
+
+        let Some(renderer) = self.renderer.as_mut() else {
+            // Bootstrap fallido antes: reintento throttled (la ventana
+            // sigue viva para pedir frames).
+            self.frames_since_boot_retry += 1;
+            if self.frames_since_boot_retry >= BOOT_RETRY_FRAMES {
+                self.frames_since_boot_retry = 0;
+                if let Err(err) = self.resume(event_loop) {
+                    error!(%err, "landroid: boot retry failed");
+                }
+            }
+            window.request_redraw();
+            return;
+        };
+
+        match renderer.render(&self.camera) {
+            Ok(()) => {
+                // Frame exitoso: el bucle se sostiene solo (vsync del
+                // Choreographer en Android).
+                window.request_redraw();
+            }
+            Err(lrender::Error::SurfaceOutdated) => {
+                // La configuración quedó obsoleta: resize + reintentar.
+                let size = window.inner_size();
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.resize(size.width.max(1), size.height.max(1));
+                }
+                window.request_redraw();
+            }
+            Err(lrender::Error::SurfaceLost) | Err(lrender::Error::SurfaceValidation) => {
+                warn!("landroid: surface lost/invalidated; recreating");
+                self.recreate_surface(event_loop);
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            Err(err) => {
+                // NoAdapter/NoDevice/ZeroSurfaceSize/NoSurfaceFormats: el
+                // device no existe; loguear, soltar y reintentar throttled.
+                error!(%err, "landroid: render failed");
+                self.renderer = None;
+                window.request_redraw();
+            }
+        }
+    }
+}
+
+impl ApplicationHandler<AppEvent> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        info!("landroid: resumed");
+        if let Err(err) = self.resume(event_loop) {
+            error!(%err, "landroid: resume failed");
+        }
+    }
+
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        // El ANativeWindow muere: DROPAR ventana + renderer antes de que el
+        // callback termine (exigencia de winit en Android). El registro CPU
+        // (world.meshes) sobrevive para la re-subida del próximo Resumed.
+        info!("landroid: suspended; dropping window and renderer");
+        self.renderer = None;
+        self.window = None;
+        self.controls.cancel_all();
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
+        match event {
+            AppEvent::Connected => {
+                info!("landroid: session established");
+                self.connected = true;
+            }
+            AppEvent::WorldChanged(chunks) => {
+                self.apply_world_changes(chunks);
+            }
+            AppEvent::Disconnected => {
+                warn!("landroid: session lost (reconnecting in background)");
+                self.connected = false;
+            }
+            AppEvent::TimeOfDay(time) => {
+                self.daynight = Some(time);
+                self.apply_daynight_settings();
+            }
+        }
+        // Cualquier evento pide un frame (el bucle ya se auto-sostiene, pero
+        // tras un suspend el primer frame debe llegar sí o sí).
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::RedrawRequested => self.render_frame(event_loop),
+            WindowEvent::Resized(size) => {
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.resize(size.width.max(1), size.height.max(1));
+                }
+                self.controls
+                    .set_screen_size(f64::from(size.width), f64::from(size.height));
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::Touch(touch) => {
+                let now_ms = now_ms();
+                let (x, y) = (touch.location.x, touch.location.y);
+                match touch.phase {
+                    TouchPhase::Started => self.controls.on_start(touch.id, x, y, now_ms),
+                    TouchPhase::Moved => self.controls.on_move(touch.id, x, y),
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        self.controls.on_end(touch.id, now_ms)
+                    }
+                }
+                // Las acciones de tap se resuelven en el siguiente frame
+                // (render_frame → handle_tap_actions), con la cámara ya
+                // actualizada.
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::CloseRequested => {
+                // Modo solo: no hay hilo de red que apagar; solo salir (en
+                // Android el proceso suele morir aquí de todos modos).
+                event_loop.exit();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Milisegundos desde el primer toque de reloj de la app (monotónico: los
+/// controles solo necesitan DURACIÓN, no valores absolutos).
+fn now_ms() -> u128 {
+    use std::sync::OnceLock;
+    static BOOT: OnceLock<Instant> = OnceLock::new();
+    let boot = *BOOT.get_or_init(Instant::now);
+    Instant::now().duration_since(boot).as_millis()
+}

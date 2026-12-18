@@ -21,6 +21,12 @@
 //!   `TOCLIENT_TIME_OF_DAY` (hora normalizada `0.0..=1.0`) al terminar el
 //!   streaming del spawn.
 //!
+//! Ola 3 (cable de inventario): tras el login (o el `INIT2` sin auth) el
+//! servidor envía el snapshot inicial `TOCLIENT_INVENTORY` de la conexión;
+//! los tests que leen una secuencia exacta de frames lo consumen en su
+//! hueco (el resto de helpers —buzcles hasta el comando esperado— lo
+//! ignoran solos).
+//!
 //! Los `unwrap`/`expect` son aceptables aquí (tests): si fallan, el test
 //! debe fallar ruidosamente, no colgarse ni pasar desapercibido. Todos los
 //! esperas de red llevan `tokio::time::timeout` para que el test nunca se
@@ -36,8 +42,8 @@ use lnet::{
     ToClientChatMessage, ToClientLoginOk, ToClientTimeOfDay, ToServerChatMessage, ToServerEditNode,
     ToServerInit, ToServerInit2, ToServerLogin, SERVER_ACCESSDENIED_WRONG_PASSWORD,
     TOCLIENT_ACCESS_DENIED, TOCLIENT_ADDNODE, TOCLIENT_AUTH_ACCEPT, TOCLIENT_CHAT_MESSAGE,
-    TOCLIENT_HELLO, TOCLIENT_LOGIN_OK, TOCLIENT_TIME_OF_DAY, TOSERVER_CHAT_MESSAGE,
-    TOSERVER_EDIT_NODE, TOSERVER_INIT, TOSERVER_INIT2, TOSERVER_LOGIN,
+    TOCLIENT_HELLO, TOCLIENT_INVENTORY, TOCLIENT_LOGIN_OK, TOCLIENT_TIME_OF_DAY,
+    TOSERVER_CHAT_MESSAGE, TOSERVER_EDIT_NODE, TOSERVER_INIT, TOSERVER_INIT2, TOSERVER_LOGIN,
 };
 use lserver::{Server, ServerConfig};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -247,6 +253,14 @@ async fn login_ok_then_edit_is_broadcast() {
         "el servidor fija el nombre autenticado"
     );
 
+    // Ola 3: tras el login, el servidor envía el snapshot inicial del
+    // inventario de la conexión (antes de cualquier difusión encolada).
+    let (cmd, _) = decode_frame(&recv_frame(&mut read).await).expect("malformada");
+    assert_eq!(
+        cmd, TOCLIENT_INVENTORY,
+        "el snapshot inicial de inventario sigue al LOGIN_OK"
+    );
+
     // Tras el login, la edición funciona: el ADDNODE se difunde y llega al
     // editor (el broadcast lo escribe la bomba de salida).
     let pos = V3S::new(1, 60, 1);
@@ -372,6 +386,10 @@ async fn edit_before_login_is_discarded_silently() {
     send_login(&mut write_a, "observer", "pw").await;
     let (cmd, _) = decode_frame(&recv_frame(&mut read_a).await).expect("malformada");
     assert_eq!(cmd, TOCLIENT_LOGIN_OK);
+    // Ola 3: el snapshot inicial de A se consume aquí (llega tras el
+    // LOGIN_OK); si no, el ADDNODE del final se leería fuera de slot.
+    let (cmd, _) = decode_frame(&recv_frame(&mut read_a).await).expect("malformada");
+    assert_eq!(cmd, TOCLIENT_INVENTORY);
 
     // Cliente B: handshake SIN login: manda una edición (debe descartarse,
     // sin respuesta) y luego loguea (la conexión siguió viva).
@@ -457,6 +475,10 @@ async fn chat_sender_is_the_authenticated_name() {
     assert_eq!(cmd, TOCLIENT_LOGIN_OK);
     let ok: ToClientLoginOk = decode_message(&payload).expect("payload LOGIN_OK");
     assert_eq!(ok.username, "bob");
+    // Ola 3: el snapshot inicial de la conexión (del usuario AUTENTICADO
+    // "bob") se consume antes del chat.
+    let (cmd, _) = decode_frame(&recv_frame(&mut read).await).expect("malformada");
+    assert_eq!(cmd, TOCLIENT_INVENTORY);
 
     // Chat declarando el nombre del INIT ("alice"): el servidor lo corrige
     // al nombre autenticado ("bob").
@@ -488,6 +510,11 @@ async fn auth_off_keeps_phase15_behavior_without_login() {
     .await; // auth OFF (default)
 
     let (mut read, mut write) = handshake(server.addr, "alice").await;
+
+    // Ola 3: con auth OFF el snapshot inicial de inventario es la primera
+    // señal tras el INIT2 (se consume antes de la edición).
+    let (cmd, _) = decode_frame(&recv_frame(&mut read).await).expect("malformada");
+    assert_eq!(cmd, TOCLIENT_INVENTORY);
 
     // Edición SIN login: funciona (no hay gate).
     let pos = V3S::new(2, 60, 2);

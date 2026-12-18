@@ -1,0 +1,50 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    compileSdk = 35
+
+    defaultConfig {
+        // Paquete documentado en el README del crate (elección: dev.luanti.*).
+        applicationId = "dev.luanti.landroid"
+        // minSdk 26: Android 8.0 — el piso del stack (Vulkan disponible,
+        // GameActivity/AGDK soportado; decisión del spike 2026-12-18).
+        minSdk = 26
+        targetSdk = 35
+        versionCode = 1
+        versionName = "0.1.0"
+        // Solo arm64-v8a (decisión del spike: el dispositivo del propietario
+        // es arm64; cargo-ndk -t arm64-v8a produce UNA abi).
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled = false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+        debug {
+            minifyEnabled = false
+        }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    namespace = 'dev.luanti.landroid'
+}
+
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+
+    // GameActivity (AGDK): la Activity shell que carga libmain.so y entrega
+    // los eventos de ciclo de vida/entrada a android_main vía winit
+    // (feature android-game-activity). game-text-input NO va separado: viene
+    // integrado en games-activity (decisión del spike; el IME futuro lo
+    // usará desde nativo).
+    implementation 'androidx.games:games-activity:4.4.0'
+    // SIN prefab: el crate Rust no consume código C++ nativo de Android.
+}

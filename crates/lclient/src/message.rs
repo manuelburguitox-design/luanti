@@ -2,24 +2,25 @@
 //!
 //! [`Client::read_message_with`](crate::Client::read_message_with) lee un
 //! frame de `lnet` del stream y lo convierte en un [`ServerMessage`] con
-//! [`ServerMessage::decode`]: los comandos del subset de las fases 1-6 (el
-//! chat [`ServerMessage::Chat`] es la extensión de la fase 5; el login
+//! [`ServerMessage::decode`]: los comandos del subset (el chat
+//! [`ServerMessage::Chat`] es la extensión de la fase 5; el login
 //! [`ServerMessage::LoginOk`] y la hora del mundo
-//! [`ServerMessage::TimeOfDay`] son las extensiones de la ola 2, fase 6) se
-//! decodifican a su struct tipada de `lnet`; cualquier otro id se expone
-//! como [`ServerMessage::Unknown`] sin decodificar el payload (un id
-//! desconocido no es un error de protocolo: puede ser un comando de una fase
-//! futura o de una extensión propia, como el rango `0x8000..=0xFFFF` de
-//! [`lnet::EXTENSION_BASE`]).
+//! [`ServerMessage::TimeOfDay`] son las extensiones de la ola 2, fase 6; el
+//! snapshot de inventario [`ServerMessage::Inventory`] es la extensión de
+//! la ola 3 + gameplay) se decodifican a su struct tipada de `lnet`;
+//! cualquier otro id se expone como [`ServerMessage::Unknown`] sin
+//! decodificar el payload (un id desconocido no es un error de protocolo:
+//! puede ser un comando de una fase futura o de una extensión propia, como
+//! el rango `0x8000..=0xFFFF` de [`lnet::EXTENSION_BASE`]).
 
 use std::fmt;
 
 use lnet::{
     command_name, decode_message, ToClientAccessDenied, ToClientAddNode, ToClientAuthAccept,
-    ToClientBlockData, ToClientChatMessage, ToClientHello, ToClientLoginOk, ToClientRemoveNode,
-    ToClientTimeOfDay, TOCLIENT_ACCESS_DENIED, TOCLIENT_ADDNODE, TOCLIENT_AUTH_ACCEPT,
-    TOCLIENT_BLOCKDATA, TOCLIENT_CHAT_MESSAGE, TOCLIENT_HELLO, TOCLIENT_LOGIN_OK,
-    TOCLIENT_REMOVENODE, TOCLIENT_TIME_OF_DAY,
+    ToClientBlockData, ToClientChatMessage, ToClientHello, ToClientInventory, ToClientLoginOk,
+    ToClientRemoveNode, ToClientTimeOfDay, TOCLIENT_ACCESS_DENIED, TOCLIENT_ADDNODE,
+    TOCLIENT_AUTH_ACCEPT, TOCLIENT_BLOCKDATA, TOCLIENT_CHAT_MESSAGE, TOCLIENT_HELLO,
+    TOCLIENT_INVENTORY, TOCLIENT_LOGIN_OK, TOCLIENT_REMOVENODE, TOCLIENT_TIME_OF_DAY,
 };
 
 use crate::error::{Error, Result};
@@ -71,6 +72,14 @@ pub enum ServerMessage {
     /// `lserver`; este cliente la registra en
     /// [`Client::daynight_time`](crate::Client::daynight_time) al recibirla.
     TimeOfDay(ToClientTimeOfDay),
+    /// `TOCLIENT_INVENTORY` (`0x8007`, extensión propia de la ola 3 +
+    /// gameplay): snapshot del inventario del jugador —solo slots
+    /// ocupados, con `(list, slot, item, count)`; los slots NO listados
+    /// están vacíos (ver [`lnet::ToClientInventory`]). El jugador es el
+    /// dueño de ESTA conexión (el servidor nunca manda el inventario de
+    /// otro). Este cliente lo registra en
+    /// [`Client::inventory`](crate::Client::inventory) al recibirlo.
+    Inventory(ToClientInventory),
     /// Id de comando fuera del subset de las fases 1-6. El payload NO se
     /// decodifica: [`ServerMessage::decode`] devuelve la variante con el id
     /// crudo y quien llama decide (loguear y seguir, o cerrar).
@@ -120,6 +129,9 @@ impl ServerMessage {
             TOCLIENT_TIME_OF_DAY => ServerMessage::TimeOfDay(
                 decode_message(payload).map_err(|e| invalid_payload(cmd, e))?,
             ),
+            TOCLIENT_INVENTORY => ServerMessage::Inventory(
+                decode_message(payload).map_err(|e| invalid_payload(cmd, e))?,
+            ),
             other => return Ok(ServerMessage::Unknown(other)),
         };
         Ok(msg)
@@ -152,6 +164,7 @@ impl fmt::Display for ServerMessage {
             Self::Chat(_) => f.write_str("TOCLIENT_CHAT_MESSAGE"),
             Self::LoginOk(_) => f.write_str("TOCLIENT_LOGIN_OK"),
             Self::TimeOfDay(_) => f.write_str("TOCLIENT_TIME_OF_DAY"),
+            Self::Inventory(_) => f.write_str("TOCLIENT_INVENTORY"),
             Self::Unknown(cmd) => write!(f, "UNKNOWN({cmd:#06x})"),
         }
     }
@@ -361,5 +374,56 @@ mod tests {
         let (cmd, payload) = wire!(TOSERVER_INIT2, &init2);
         let msg = ServerMessage::decode(cmd, &payload).expect("decode");
         assert!(matches!(msg, ServerMessage::Unknown(0x11)));
+    }
+
+    #[test]
+    fn decode_inventory() {
+        // Ola 3: TOCLIENT_INVENTORY (0x8007) se decodifica a la variante
+        // Inventory con sus entradas planas (list/slot/item/count).
+        use lnet::{ToClientInventory, ToClientInventoryEntry};
+        let snapshot = ToClientInventory {
+            entries: vec![
+                ToClientInventoryEntry {
+                    list: "main".to_owned(),
+                    slot: 0,
+                    item: "default:wood".to_owned(),
+                    count: 6,
+                },
+                ToClientInventoryEntry {
+                    list: "craftresult".to_owned(),
+                    slot: 0,
+                    item: "default:planks".to_owned(),
+                    count: 4,
+                },
+            ],
+        };
+        let (cmd, payload) = wire!(TOCLIENT_INVENTORY, &snapshot);
+        assert_eq!(cmd, 0x8007);
+        let msg = ServerMessage::decode(cmd, &payload).expect("decode");
+        assert!(matches!(&msg, ServerMessage::Inventory(s) if *s == snapshot));
+        assert_eq!(msg.to_string(), "TOCLIENT_INVENTORY");
+    }
+
+    #[test]
+    fn decode_inventory_empty_entries() {
+        // Caso borde: snapshot vacío (inventario sin items) — también es
+        // un mensaje válido (confirma "nada que mostrar").
+        use lnet::ToClientInventory;
+        let (cmd, payload) = wire!(TOCLIENT_INVENTORY, &ToClientInventory { entries: vec![] });
+        let msg = ServerMessage::decode(cmd, &payload).expect("decode");
+        assert!(matches!(&msg, ServerMessage::Inventory(s) if s.entries.is_empty()));
+    }
+
+    #[test]
+    fn decode_inventory_corrupted_payload_is_protocol_error() {
+        // Mismo camino que los demás comandos conocidos: payload inválido →
+        // Error::Protocol con el nombre del comando en el mensaje.
+        let err = ServerMessage::decode(TOCLIENT_INVENTORY, &[0xDE, 0xAD]).expect_err("corrupt");
+        assert!(matches!(err, Error::Protocol(_)));
+        assert!(err.to_string().contains("TOCLIENT_INVENTORY"));
+
+        // Payload vacío: tampoco forma el Vec de entradas.
+        let err = ServerMessage::decode(TOCLIENT_INVENTORY, &[]).expect_err("empty");
+        assert!(matches!(err, Error::Protocol(_)));
     }
 }

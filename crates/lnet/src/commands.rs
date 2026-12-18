@@ -106,6 +106,32 @@
 //! con los comandos upstream pero los ids NO: no hay colisión de ids
 //! (testeado en `extension_ids_do_not_collide_with_upstream`, cuya lista
 //! incluye `0x2F`, `0x30` y `0x32` de upstream).
+//!
+//! # Inventario y crafteo por cable (ola 3 + gameplay)
+//!
+//! Verificado el 2026-12-18 en `src/network/networkprotocol.h` upstream
+//! (tag `master`) y en `src/inventorymanager.h` (tag `master`):
+//!
+//! * `TOCLIENT_INVENTORY = 0x27` (servidor → cliente) SÍ existe upstream,
+//!   pero su cable es `<long string> serialized inventory` + `bool
+//!   skip_wield_anim`: el inventario C++ serializado (formato propio de
+//!   `src/inventory.cpp`), ilegible para un cliente que no implemente ese
+//!   serializador.
+//! * `TOSERVER_INVENTORY_ACTION = 0x31` (cliente → servidor) existe y lleva
+//!   un `InventoryAction` serializado (ver `src/inventorymanager.h`:
+//!   `IMoveAction`/`IDropAction`/`ICraftAction` con `from_inv`/`from_list`/
+//!   `from_i`/`to_inv`/`to_list`/`to_i` + `u16 count`, donde "count=0 means
+//!   everything"); el crafteo upstream viaja TAMBIÉN por ahí
+//!   (`ICraftAction`), no hay un comando dedicado. La serialización es la de
+//!   `InventoryAction::deSerialize` (texto C++), incompatible con bincode.
+//!
+//! Mismo precedente que el chat (y la edición de nodos): ids del rango de
+//! extensión propio con los nombres conceptuales de upstream, cable
+//! bincode Rust↔Rust. Este subset define [`TOCLIENT_INVENTORY`] (`0x8007`,
+//! snapshot en entradas planas), [`TOSERVER_INVENTORY_MOVE`] (`0x8008`),
+//! [`TOSERVER_CRAFT_REQUEST`] (`0x8009`, dedicado —upstream lo funde en
+//! `INVENTORY_ACTION`—) y [`TOSERVER_INVENTORY_REQUEST`] (`0x800A`,
+//! bajo demanda —upstream no tiene comando de "manda mi inventario"—).
 
 /// `TOSERVER_INIT` — primer paquete que envía el cliente tras conectar
 /// (cliente → servidor).
@@ -373,6 +399,106 @@ pub const TOCLIENT_LOGIN_OK: u16 = EXTENSION_BASE + 5;
 /// upstream es fase 7. Payload: [`crate::ToClientTimeOfDay`].
 pub const TOCLIENT_TIME_OF_DAY: u16 = EXTENSION_BASE + 6;
 
+// ---------------------------------------------------------------------------
+// Ola 3 + gameplay: cable de inventario/crafteo — rango de extensión
+// ---------------------------------------------------------------------------
+//
+// Verificación upstream completa en la sección "Inventario y crafteo por
+// cable" de la documentación del módulo: `TOCLIENT_INVENTORY = 0x27` y
+// `TOSERVER_INVENTORY_ACTION = 0x31` existen upstream pero con cable C++
+// serializado incompatible; este subset usa el rango de extensión con
+// nombres conceptuales homólogos. Sin gates de settings nuevos (decisión
+// documentada): estos comandos son MECANISMO DE CABLE; el acceso lo gatean
+// el login y la identidad de la conexión (un cliente solo opera su propio
+// inventario —el patrón del chat de la ola 2).
+
+/// `TOCLIENT_INVENTORY` — snapshot del inventario del jugador
+/// (servidor → cliente). Subset propio de la ola 3 + gameplay.
+///
+/// Id de extensión: [`EXTENSION_BASE`] + 7. Upstream SÍ define un comando
+/// con este nombre (`TOCLIENT_INVENTORY = 0x27`, verificado el 2026-12-18
+/// en `src/network/networkprotocol.h`, tag `master`), pero su cable es
+/// `<long string> serialized inventory` + `bool skip_wield_anim` (el
+/// inventario C++ serializado, formato de `src/inventory.cpp`), incompatible
+/// con el bincode de este framing; reutilizar el id sugeriría una
+/// compatibilidad de wire que no existe (mismo precedente y razón que el
+/// chat de la fase 5). La conversión a ids/cable upstream es fase 7.
+/// Payload: [`crate::ToClientInventory`].
+///
+/// Semántica: snapshot COMPLETO del inventario del jugador (no diffs
+/// incrementales —optimización futura documentada en `lserver`). El
+/// servidor lo envía (a) al quedar la conexión lista (tras el login o el
+/// `INIT2`, junto al primer streaming), (b) bajo demanda con
+/// [`TOSERVER_INVENTORY_REQUEST`] y (c) tras las acciones del propio
+/// cliente (`move`/`craft`). Los cambios causados por mods se reflejan en
+/// la próxima REQUEST/acción del cliente (y `lserver` además los empuja por
+/// el canal directo de la conexión).
+pub const TOCLIENT_INVENTORY: u16 = EXTENSION_BASE + 7;
+
+/// `TOSERVER_INVENTORY_MOVE` — mover ítems entre listas del inventario
+/// (cliente → servidor). Subset propio de la ola 3 + gameplay.
+///
+/// Id de extensión: [`EXTENSION_BASE`] + 8. Upstream define
+/// `TOSERVER_INVENTORY_ACTION = 0x31` (verificado el 2026-12-18 en
+/// `src/network/networkprotocol.h`, tag `master`) que lleva un
+/// `InventoryAction` serializado; para mover, `IMoveAction`
+/// (`src/inventorymanager.h`) tiene `from_list`/`from_i`/`to_list`/`to_i` +
+/// `u16 count` ("count=0 means everything"). Este subset espeja ESA
+/// semántica de campos (listas por nombre + slots + cantidad) pero con
+/// cable bincode y dos diferencias deliberadas:
+///
+/// * `count >= 1` SIEMPRE (el subset NO admite el centinela upstream
+///   `count = 0` = "todo"; el cliente conoce el tamaño del stack en el
+///   snapshot y envía la cantidad explícita).
+/// * Sin `InventoryLocation` upstream (que permite apuntar a otros
+///   jugadores/nodos/detachados con privilegios): el jugador objetivo es
+///   SIEMPRE la identidad autenticada de la conexión —un cliente NUNCA
+///   opera el inventario de otro (decisión de la ola 3, patrón del chat).
+///
+/// Payload: [`crate::ToServerInventoryMove`]. El servidor valida (listas
+/// conocidas, slots en rango, `count >= 1`, origen/destino compatibles con
+/// `lserver::inventory`), aplica el movimiento y responde con el snapshot
+/// [`TOCLIENT_INVENTORY`] actualizado. Las denegaciones son SILENCIOSAS
+/// para el cliente y se loguean en el servidor (política de
+/// [`TOSERVER_EDIT_NODE`]/chat).
+pub const TOSERVER_INVENTORY_MOVE: u16 = EXTENSION_BASE + 8;
+
+/// `TOSERVER_CRAFT_REQUEST` — solicitar un crafteo (cliente → servidor).
+/// Subset propio de la ola 3 + gameplay.
+///
+/// Id de extensión: [`EXTENSION_BASE`] + 9. Upstream NO define un comando
+/// dedicado de crafteo: el crafteo viaja como `ICraftAction` dentro de
+/// `TOSERVER_INVENTORY_ACTION` (`0x31`; verificado el 2026-12-18 en
+/// `src/network/networkprotocol.h` y `src/inventorymanager.h`, tag
+/// `master`). Este subset lo separa en un comando propio con payload
+/// unitario (VACÍO): el jugador es la identidad autenticada de la conexión
+/// (patrón chat —el mensaje no lleva jugador—) y el servidor craftea UNA
+/// vez desde SU grid (`lserver::Server::craft`; el `count` de upstream no
+/// se modela —crafteo único por petición, decisión documentada).
+/// Payload: [`crate::ToServerCraftRequest`].
+///
+/// El servidor aplica el crafteo (resultado en `craftresult`, grid
+/// consumido) y responde SIEMPRE con el snapshot [`TOCLIENT_INVENTORY`]
+/// (las denegaciones —sin receta / resultado bloqueado— se loguean y son
+/// silenciosas para el cliente; el snapshot deja ver el estado real en
+/// cualquier caso).
+pub const TOSERVER_CRAFT_REQUEST: u16 = EXTENSION_BASE + 9;
+
+/// `TOSERVER_INVENTORY_REQUEST` — pedir el snapshot del inventario bajo
+/// demanda (cliente → servidor). Subset propio de la ola 3 + gameplay.
+///
+/// Id de extensión: [`EXTENSION_BASE`] + 10. Upstream NO tiene comando de
+/// "manda mi inventario": el servidor empuja `TOCLIENT_INVENTORY` (`0x27`)
+/// cuando lo decide (verificado el 2026-12-18 en
+/// `src/network/networkprotocol.h`, tag `master`). Este subset añade el
+/// camino bajo demanda para que el cliente pueda refrescar su estado tras
+/// cambios causados por MODS entre acciones del cliente. Payload unitario
+/// (VACÍO): [`crate::ToServerInventoryRequest`]; el jugador es la identidad
+/// autenticada de la conexión. El servidor responde SIEMPRE con el snapshot
+/// [`TOCLIENT_INVENTORY`] (jugador sin inventario → snapshot vacío
+/// estándar; la lectura no crea inventarios).
+pub const TOSERVER_INVENTORY_REQUEST: u16 = EXTENSION_BASE + 10;
+
 /// Devuelve un nombre legible de `cmd` para debugging y logs.
 ///
 /// Cubre los ids definidos en este módulo; un id desconocido devuelve
@@ -394,6 +520,10 @@ pub fn command_name(cmd: u16) -> &'static str {
         TOSERVER_LOGIN => "TOSERVER_LOGIN",
         TOCLIENT_LOGIN_OK => "TOCLIENT_LOGIN_OK",
         TOCLIENT_TIME_OF_DAY => "TOCLIENT_TIME_OF_DAY",
+        TOCLIENT_INVENTORY => "TOCLIENT_INVENTORY",
+        TOSERVER_INVENTORY_MOVE => "TOSERVER_INVENTORY_MOVE",
+        TOSERVER_CRAFT_REQUEST => "TOSERVER_CRAFT_REQUEST",
+        TOSERVER_INVENTORY_REQUEST => "TOSERVER_INVENTORY_REQUEST",
         _ => "UNKNOWN",
     }
 }
@@ -473,6 +603,13 @@ mod tests {
         assert_eq!(TOSERVER_LOGIN, 0x8004);
         assert_eq!(TOCLIENT_LOGIN_OK, 0x8005);
         assert_eq!(TOCLIENT_TIME_OF_DAY, 0x8006);
+        // Ola 3 + gameplay: cable de inventario/crafteo (ids consecutivos;
+        // upstream tiene 0x27/0x31 con cable incompatible — ver sección
+        // "Inventario y crafteo por cable").
+        assert_eq!(TOCLIENT_INVENTORY, 0x8007);
+        assert_eq!(TOSERVER_INVENTORY_MOVE, 0x8008);
+        assert_eq!(TOSERVER_CRAFT_REQUEST, 0x8009);
+        assert_eq!(TOSERVER_INVENTORY_REQUEST, 0x800A);
         // El bit alto está activo en todos (marcan extensión propia).
         assert_eq!(EXTENSION_BASE & 0x8000, 0x8000);
         assert_eq!(TOSERVER_EDIT_NODE & 0x8000, 0x8000);
@@ -481,6 +618,10 @@ mod tests {
         assert_eq!(TOSERVER_LOGIN & 0x8000, 0x8000);
         assert_eq!(TOCLIENT_LOGIN_OK & 0x8000, 0x8000);
         assert_eq!(TOCLIENT_TIME_OF_DAY & 0x8000, 0x8000);
+        assert_eq!(TOCLIENT_INVENTORY & 0x8000, 0x8000);
+        assert_eq!(TOSERVER_INVENTORY_MOVE & 0x8000, 0x8000);
+        assert_eq!(TOSERVER_CRAFT_REQUEST & 0x8000, 0x8000);
+        assert_eq!(TOSERVER_INVENTORY_REQUEST & 0x8000, 0x8000);
     }
 
     #[test]
@@ -493,7 +634,12 @@ mod tests {
         // además los ids de chat upstream: 0x2F (TOCLIENT_CHAT_MESSAGE),
         // 0x30 (TOCLIENT_CHAT_MESSAGE_OLD en 5.7.0) y 0x32
         // (TOSERVER_CHAT_MESSAGE en 5.7.0 / TOCLIENT_ACTIVE_OBJECT_MESSAGES
-        // en master).
+        // en master). Ojo: 0x27 (TOCLIENT_INVENTORY) y 0x31
+        // (TOSERVER_INVENTORY_ACTION) de master están en la lista y son los
+        // homólogos upstream del cable de inventario de la ola 3, con cable
+        // C++ serializado incompatible (ver la sección "Inventario y
+        // crafteo por cable" del módulo): este subset los redefine en el
+        // rango de extensión.
         const UPSTREAM_IDS: [u16; 75] = [
             // ToClientCommand (master):
             0x02, 0x03, 0x04, 0x05, 0x0A, 0x20, 0x21, 0x22, 0x27, 0x29, 0x2A, 0x2B, 0x2C, 0x2F,
@@ -511,13 +657,17 @@ mod tests {
             0x30, // TOSERVER_SIGNTEXT / TOCLIENT_CHAT_MESSAGE_OLD
         ];
         // Todos los ids de extensión definidos en este módulo.
-        const OWN_IDS: [u16; 6] = [
+        const OWN_IDS: [u16; 10] = [
             TOSERVER_EDIT_NODE,
             TOSERVER_CHAT_MESSAGE,
             TOCLIENT_CHAT_MESSAGE,
             TOSERVER_LOGIN,
             TOCLIENT_LOGIN_OK,
             TOCLIENT_TIME_OF_DAY,
+            TOCLIENT_INVENTORY,
+            TOSERVER_INVENTORY_MOVE,
+            TOSERVER_CRAFT_REQUEST,
+            TOSERVER_INVENTORY_REQUEST,
         ];
         for id in UPSTREAM_IDS {
             for &own in &OWN_IDS {
@@ -534,9 +684,9 @@ mod tests {
     fn command_name_covers_edit_node() {
         assert_eq!(command_name(TOSERVER_EDIT_NODE), "TOSERVER_EDIT_NODE");
         // Un id de extensión todavía no definido sigue siendo UNKNOWN.
-        // (0x8002..=0x8006 ya NO son libres: chat de fase 5 y login/hora del
-        // día de fase 6; se usa el extremo alto del rango, que permanece
-        // libre.)
+        // (0x8002..=0x800A ya NO son libres: chat de fase 5, login/hora del
+        // día de fase 6 e inventario/crafteo de la ola 3; se usa el extremo
+        // alto del rango, que permanece libre.)
         assert_eq!(command_name(EXTENSION_BASE), "UNKNOWN");
         assert_eq!(command_name(0xFFFE), "UNKNOWN");
     }
@@ -559,5 +709,26 @@ mod tests {
         assert_eq!(command_name(TOSERVER_LOGIN), "TOSERVER_LOGIN");
         assert_eq!(command_name(TOCLIENT_LOGIN_OK), "TOCLIENT_LOGIN_OK");
         assert_eq!(command_name(TOCLIENT_TIME_OF_DAY), "TOCLIENT_TIME_OF_DAY");
+    }
+
+    #[test]
+    fn command_name_covers_inventory_and_craft_ids() {
+        // Ola 3 + gameplay: cable de inventario/crafteo. Los nombres son
+        // homólogos de upstream (TOCLIENT_INVENTORY=0x27,
+        // TOSERVER_INVENTORY_ACTION=0x31) pero los ids son de extensión —
+        // ver docs de cada constante.
+        assert_eq!(command_name(TOCLIENT_INVENTORY), "TOCLIENT_INVENTORY");
+        assert_eq!(
+            command_name(TOSERVER_INVENTORY_MOVE),
+            "TOSERVER_INVENTORY_MOVE"
+        );
+        assert_eq!(
+            command_name(TOSERVER_CRAFT_REQUEST),
+            "TOSERVER_CRAFT_REQUEST"
+        );
+        assert_eq!(
+            command_name(TOSERVER_INVENTORY_REQUEST),
+            "TOSERVER_INVENTORY_REQUEST"
+        );
     }
 }
