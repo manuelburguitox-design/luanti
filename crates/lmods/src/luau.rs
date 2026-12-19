@@ -598,6 +598,7 @@ enum HandlerArgs {
 
 impl ModInstance for LuauInstance {
     fn dispatch_event(&mut self, event: &ModEvent) -> Result<()> {
+        eprintln!("DBG luau dispatch {} mod={}", event.name(), self.mod_name);
         match event {
             ModEvent::Timer { pos } | ModEvent::Generate { pos } => self.call_handler(
                 event,

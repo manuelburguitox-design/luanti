@@ -251,6 +251,11 @@ pub(crate) struct Inner {
     /// [`Server::daynight_time`]. Detrás de `Mutex` (ver [`lock_daynight`]:
     /// elección de sincronización documentada).
     pub(crate) daynight: Mutex<DayNightCycle>,
+    /// Canal de tareas del hilo de mods (ola A2b): `None` antes de `run()`.
+    /// Detrás de `Mutex` porque `Inner` vive en un `Arc` compartido y el
+    /// sender se instala al lanzar el hilo (similar al patrón de los demás
+    /// campos mutables del estado compartido).
+    pub(crate) mod_tx: Mutex<Option<std::sync::mpsc::Sender<crate::mods::ModTask>>>,
     /// Inventarios por jugador (sistemas de gameplay): creados lazy por
     /// nombre de jugador al primer uso (ver [`crate::gameplay`]). Detrás de
     /// `Mutex` con el patrón de veneno recuperado del crate; en memoria
@@ -372,6 +377,7 @@ impl Inner {
             // daynight.enabled).
             auth: Arc::new(lauth::AuthManager::new()),
             daynight: Mutex::new(DayNightCycle::new()),
+            mod_tx: Mutex::new(None),
             // Sistemas de gameplay: inventarios lazy por jugador (vacío),
             // registro de crafteo vacío (las recetas las registran las capas
             // de contenido/mods) y límites de stack con el default 99.
@@ -1728,6 +1734,12 @@ impl Server {
         // un directorio ausente o mods rotos se loguean y el servidor
         // sigue sin mods (nunca se falla el arranque por esto).
         self.mod_thread = Some(mods::spawn_mod_thread(&self.inner));
+        *self
+            .inner
+            .mod_tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            self.mod_thread.as_ref().map(mods::ModThreadHandle::sender);
         info!("hilo de mods lanzado (la carga y los nombres cargados se loguean allí)");
 
         // Loop de tick de mundo (fase 3): se detiene con el mismo shutdown.
@@ -2080,7 +2092,7 @@ async fn serve_client(stream: TcpStream, inner: Arc<Inner>) -> Result<()> {
                         break;
                     }
                 };
-                handle_client_edit(&inner, &edit);
+                handle_client_edit(&inner, &edit, &identity);
             }
             TOSERVER_CHAT_MESSAGE => {
                 // Fase 5 (gate chat.enabled): el handler decide — con el
@@ -2169,7 +2181,7 @@ async fn serve_client(stream: TcpStream, inner: Arc<Inner>) -> Result<()> {
 /// desconocido): silencio para el cliente y log en el servidor (decisión
 /// documentada en `lnet::TOSERVER_EDIT_NODE`: upstream no tiene comando
 /// "edición denegada").
-fn handle_client_edit(inner: &Inner, edit: &ToServerEditNode) {
+fn handle_client_edit(inner: &Inner, edit: &ToServerEditNode, player: &str) {
     let Some(id) = resolve_content(inner, &edit.content) else {
         warn!(
             pos = %edit.pos,
@@ -2184,8 +2196,47 @@ fn handle_client_edit(inner: &Inner, edit: &ToServerEditNode) {
         ?id,
         "edición de nodo de cliente aplicada"
     );
+    // Ola A2b: contenido anterior para `on_node_change` (lectura antes de
+    // aplicar). El evento se despacha al hilo de mods sin bloquear; los mods
+    // con capacidad `node_events` reaccionan (p. ej. drops, trampas).
+    let old = {
+        let (block_pos, local) = split_node_position(edit.pos);
+        let map = lock_map(&inner.map);
+        map.get_block(block_pos)
+            .ok()
+            .and_then(|block| {
+                read_block(&block)
+                    .get_node(local)
+                    .ok()
+                    .map(|n| n.content().0)
+            })
+            .unwrap_or(0)
+    };
     apply_node(inner, edit.pos, id);
+    notify_node_change(inner, edit.pos, old, id.0, player);
     broadcast_node(inner, edit.pos, id);
+}
+
+/// Despacha `ModTask::NodeChange` al hilo de mods (ola A2b). No bloquea: si
+/// el hilo no está arrancado (tests de unidad) o el canal cerró, es un no-op
+/// silencioso (el juego sigue; el evento es best-effort como el resto de la
+/// integración de mods).
+pub(crate) fn notify_node_change(inner: &Inner, pos: V3S, old: u16, new: u16, player: &str) {
+    let guard = inner
+        .mod_tx
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(tx) = guard.as_ref() else {
+        return;
+    };
+    if let Err(err) = tx.send(crate::mods::ModTask::NodeChange {
+        pos,
+        old,
+        new,
+        player: player.to_owned(),
+    }) {
+        debug!(%err, "no se pudo despachar NodeChange al hilo de mods");
+    }
 }
 
 /// Bomba de salida de una conexión (fase 4; ola 3: + canal directo).
@@ -2798,6 +2849,7 @@ mod tests {
                 pos,
                 content: "stone".to_owned(),
             },
+            "tester",
         );
         let frame = rx.try_recv().expect("edición buena difunde");
         let (_, payload) = lnet::decode_frame(&frame).expect("frame");
@@ -2812,6 +2864,7 @@ mod tests {
                 pos,
                 content: "contenido_fantasma".to_owned(),
             },
+            "tester",
         );
         assert!(
             rx.try_recv().is_err(),
@@ -3108,6 +3161,7 @@ mod tests {
                 pos,
                 content: "air".to_owned(),
             },
+            "tester",
         );
         assert!(
             !lock_map(&inner.map).has_metadata(pos),
@@ -3123,6 +3177,7 @@ mod tests {
                 pos,
                 content: "stone".to_owned(),
             },
+            "tester",
         );
         assert!(
             lock_map(&inner.map).has_metadata(pos),

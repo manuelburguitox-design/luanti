@@ -78,6 +78,7 @@
 //! rayon, no en los hilos de tokio).
 
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use rayon::prelude::*;
 
@@ -291,6 +292,31 @@ pub(crate) fn generate_spawn_blocks(inner: &Inner) -> Vec<(V3S, Arc<RwLock<MapBl
             }
         };
         result.push((pos, block));
+    }
+
+    // Fase 3.25 (ola A2b): hooks `on_generate` de los mods. Se despachan
+    // ANTES de iluminar y de enviar bloques: los scripts pueden encolar
+    // `SetNode` (con capacidad `node_edit`) para decorar el mundo, y esas
+    // ediciones se aplican al mapa compartido antes del streaming. El ack
+    // garantiza el orden; si el hilo de mods no está arrancado o tarda más
+    // del tope, se sigue con los bloques generados (el arranque jamás se
+    // bloquea por un mod).
+    if !missing.is_empty() {
+        let guard = inner
+            .mod_tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(tx) = guard.as_ref() {
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+            if let Err(err) = tx.send(crate::mods::ModTask::Generate {
+                positions: missing.clone(),
+                ack: ack_tx,
+            }) {
+                debug!(%err, "no se pudieron despachar los hooks de generación");
+            } else if ack_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                debug!("timeout esperando los hooks de generación; se streaminga sin decorar");
+            }
+        }
     }
 
     // Fase 3.5 (gate lighting.enabled, fase 5): iluminación completa de los

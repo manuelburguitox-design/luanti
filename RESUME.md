@@ -171,4 +171,10 @@ cargar con la compilación ni con el trabajo del agente; solo prueba la app).
 Responde al propietario con el estado de los gates y el APK final (si master
 ya está verde): md5 + dónde descargarlo + qué debe esperar ver (cielo +
 terreno gris + taps). Si la CI del emulador falló: diagnóstico con los logs
-del run + artifact de evidencia antes de cualquier otra cosa.
+del run + artifact de evidencia antes de cualquier otra cosa.## ACTUALIZACIÓN 2026-12-19 20:00 UTC — PAUSA del propietario (código congelado)
+- El propietario pidió pausa: se congela el trabajo y se apaga el Codespace (idle 60 min + cierre manual).
+- Estado congelado en rama `wip/ola-a2b-hooks`: commit `33ba91a7b` (A2b: capacidades generation/node_events + eventos on_generate/on_node_change en lmods) + working tree con hallazgos QA en progreso (5 archivos, ~+237/−2: `lmods/luau.rs`, `lserver/{mods,server,streaming}.rs`, tests `mods_integration.rs`).
+- Publicado hasta ahora: releases `apk-2026-12-19-a1` y `apk-2026-12-19-a2a` (Latest) + `apk-2026-12-19-7b`.
+- Total repo: ~80.972 líneas rastreadas. CI: wip/ola-a2b-hooks verde en `33ba91a7b` (50483199841); master verde con docs.
+- **Siguiente paso al reanudar**: verificar/terminar los hallazgos QA (parse_drawtype, DEFAULT_HARDNESS, breaks etiquetados, cacheo alturas franja árboles en `lworldgen/terrain.rs:318`), compilar+tests, commit, CI, Gate 2 (Actions), Gate 1, merge a master, release APK a2b; luego A2c (mods solo Android + controles por datos) → A3 (motor hooks: reglas/física/IA/render/UI/audio/red) → juego por defecto en Luau → SRP-6a+TLS → pulido 7b.
+- Notas de infra: modelo en la nube ahora `opencode/flint-v1.1-free` (262K, gratis) porque `hy4-flash-free` agotó cupo y NVIDIA qwen4 sigue 429; target de Cargo en `/tmp/luanti-target`; watchdog + handoff en `.agent-notes/`.

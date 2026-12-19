@@ -156,6 +156,27 @@ pub(crate) enum ModTask {
         /// Posición del nodo cuyo timer expiró.
         pos: V3S,
     },
+    /// Bloques recién generados (ola A2b): despacha [`ModEvent::Generate`]
+    /// por cada posición, drena los comandos que encoló `on_generate` y
+    /// avisa por `ack` (para que el streaming espere a las decoraciones).
+    Generate {
+        /// Posiciones de bloque generadas, en orden canónico.
+        positions: Vec<V3S>,
+        /// Aviso de "hooks ejecutados y comandos aplicados".
+        ack: Sender<()>,
+    },
+    /// Un jugador cambió un nodo (ola A2b): despacha
+    /// [`ModEvent::NodeChange`] a los mods con capacidad `node_events`.
+    NodeChange {
+        /// Posición mundial del nodo.
+        pos: V3S,
+        /// Contenido anterior.
+        old: u16,
+        /// Contenido nuevo.
+        new: u16,
+        /// Jugador autor del cambio.
+        player: String,
+    },
     /// Apagado: despachar [`ModEvent::Shutdown`] a los mods y terminar.
     Shutdown,
 }
@@ -667,6 +688,38 @@ fn mod_thread_loop(
                 }
                 drain_and_execute(&mut registry, &host);
             }
+            Ok(ModTask::Generate { positions, ack }) => {
+                eprintln!(
+                    "DBG Generate positions={} mods={:?}",
+                    positions.len(),
+                    registry.loaded_names()
+                );
+                for pos in &positions {
+                    if let Err(err) = registry.dispatch_event(&ModEvent::Generate { pos: *pos }) {
+                        warn!(%pos, %err, "errores despachando ModEvent::Generate");
+                    }
+                }
+                // Un solo drenaje para todo el lote: las órdenes de los mods
+                // se aplican al mapa compartido ANTES del streaming.
+                drain_and_execute(&mut registry, &host);
+                let _ = ack.send(());
+            }
+            Ok(ModTask::NodeChange {
+                pos,
+                old,
+                new,
+                player,
+            }) => {
+                if let Err(err) = registry.dispatch_event(&ModEvent::NodeChange {
+                    pos,
+                    old,
+                    new,
+                    player,
+                }) {
+                    warn!(%pos, %err, "errores despachando ModEvent::NodeChange");
+                }
+                drain_and_execute(&mut registry, &host);
+            }
             Ok(ModTask::Shutdown) => {
                 debug!("shutdown recibido en el hilo de mods");
                 quit = true;
@@ -729,7 +782,9 @@ fn reload_mod(registry: &mut ModRegistry, host: &ServerHost, name: &str) {
 /// Drena la cola de comandos de todos los mods y ejecuta cada orden con el
 /// host (que revalida la capacidad: segunda barrera).
 fn drain_and_execute(registry: &mut ModRegistry, host: &ServerHost) {
+    eprintln!("DBG drain enter");
     for (mod_name, cmd, capability) in registry.drain_all_commands() {
+        eprintln!("DBG command {mod_name} {cmd:?}");
         if let Err(err) = host.execute_command(&mod_name, cmd) {
             warn!(mod = %mod_name, %capability, %err, "error ejecutando comando de mod");
         }

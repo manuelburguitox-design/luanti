@@ -532,3 +532,101 @@ drops = "ruby"
     server.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Escribe un mod con hooks de generación/cambio de nodo y contenido propio.
+fn write_hooks_mod(dir: &Path) {
+    let mod_dir = dir.join("hooks");
+    std::fs::create_dir_all(&mod_dir).expect("crear directorio del mod de hooks");
+    std::fs::write(
+        mod_dir.join("mod.toml"),
+        r##"name = "hooks"
+capabilities = ["node_edit", "generation", "node_events", "server_log"]
+scripts = ["init.luau"]
+
+[contents.marker]
+description = "Marcador del mod de hooks"
+color = "#ff00ff"
+"##,
+    )
+    .expect("escribir mod.toml de hooks");
+    std::fs::write(
+        mod_dir.join("init.luau"),
+        r#"
+return {
+    on_generate = function(bx, by, bz)
+        host.command("log", "GEN " .. tostring(bx) .. "," .. tostring(by) .. "," .. tostring(bz))
+        if bx == 0 and by == 0 and bz == 0 then
+            host.command("set_node", 8, 8, 8, "air")
+        end
+    end,
+    on_node_change = function(x, y, z, old, new, player)
+        if x == 4 and z == 4 then
+            host.command("set_node", 5, 60, 5, "marker")
+            host.command("log", "cambio de " .. player)
+        end
+    end,
+}
+"#,
+    )
+    .expect("escribir init.luau de hooks");
+}
+
+/// Lee mensajes hasta que el bloque `pos` esté en el mundo local (streaming).
+async fn wait_block(client: &mut Client, pos: V3S) {
+    for _ in 0..64 {
+        if client.world().get_block(pos).is_ok() {
+            return;
+        }
+        let msg = timeout(IO_TIMEOUT, client.read_message())
+            .await
+            .expect("timeout esperando bloques del spawn")
+            .expect("lectura de bloque");
+        client.apply_message(&msg).expect("aplicar mensaje");
+    }
+    panic!("el cliente nunca recibió el bloque {pos}");
+}
+
+/// 7. OL[A] A2b: `on_generate` decora un bloque ANTES del streaming y
+/// `on_node_change` reacciona a una edición del jugador con otro `SetNode`.
+#[tokio::test]
+async fn generation_hooks_and_node_change_events_reach_the_client() {
+    let dir = std::env::temp_dir().join("lserver-hooks-a2b-test");
+    let _ = std::fs::remove_dir_all(&dir);
+    write_hooks_mod(&dir);
+
+    let server = TestServer::spawn(dir.clone()).await;
+    let mut client = connect_client(server.addr, Duration::from_secs(20)).await;
+
+    // El hook de generación cavó (8,8,8) en el bloque (0,0,0) antes de que
+    // se serializeara: el cliente lo ve como aire en el BLOCKDATA.
+    wait_block(&mut client, V3S::ZERO).await;
+    {
+        let block = client.world().get_block(V3S::ZERO).expect("bloque (0,0,0)");
+        let guard = block.read().expect("lock de bloque");
+        assert_eq!(
+            guard
+                .get_node(V3S::new(8, 8, 8))
+                .expect("nodo del hook")
+                .content(),
+            lworldgen::ID_AIR,
+            "on_generate debe aplicarse antes del streaming"
+        );
+    }
+
+    // Edición del jugador: dispara `on_node_change`, que coloca el marcador
+    // del mod en (5,60,5); el cliente recibe el ADDNODE difundido.
+    client
+        .send_edit(V3S::new(4, 60, 4), "stone")
+        .await
+        .expect("enviar edición");
+    let marker_id = client
+        .contents()
+        .find_by_name("marker")
+        .expect("contenido del mod sincronizado")
+        .0;
+    wait_add_node(&mut client, V3S::new(5, 60, 5), marker_id).await;
+
+    client.close();
+    server.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
