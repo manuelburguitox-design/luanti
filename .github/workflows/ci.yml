@@ -193,14 +193,39 @@ jobs:
           yes | "$SDKMAN" --sdk_root="$SDK" "emulator" "system-images;android-31;google_apis;x86_64" "platform-tools" > /dev/null
           test -x "$SDK/emulator/emulator"
           test -x "$SDK/platform-tools/adb"
-      - name: Crear el AVD
+      - name: Crear el AVD (con verificación dura)
         run: |
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          # ANDROID_AVD_HOME EXPLÍCITO y compartido con el paso del emulador
+          # (r1 de este job: avdmanager salió con exit 0 sin crear nada —
+          #  "Unknown AVD name" del emulador; causa probable: cmdline-tools
+          #  preinstalado del runner con quirk, mismo que rompió
+          #  setup-android en el run 50294989607. Con home explícito +
+          #  verificación, el fallo es ruidoso y diagnóstico, no silencioso.)
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          echo "diagnóstico: HOME=$HOME ANDROID_SDK_HOME=${ANDROID_SDK_HOME:-<unset>}"
           AVDMAN=$(ls -d "$SDK"/cmdline-tools/*/bin/avdmanager 2>/dev/null | sort -V | tail -1)
-          echo no | "$AVDMAN" create avd -n smoke -k "system-images;android-31;google_apis;x86_64" -d pixel_5 --force
+          test -n "$AVDMAN"
+          # SIN `-d pixel_5`: el perfil de device es cosmético para el smoke
+          # y una definición ausente en el runner es otro modo de fallo mudo.
+          echo no | "$AVDMAN" create avd -n smoke -k "system-images;android-31;google_apis;x86_64" --force 2>&1 | tee avdmanager.log
+          echo "== avdmanager list avd:"
+          "$AVDMAN" list avd 2>&1 | head -10 || true
+          echo "== contenido de ANDROID_AVD_HOME:"
+          ls -la "$ANDROID_AVD_HOME" || true
+          if [ ! -f "$ANDROID_AVD_HOME/smoke.ini" ]; then
+            echo "FALLO: avdmanager salió sin crear smoke.ini (log arriba)"
+            exit 1
+          fi
+          echo "AVD creado: $ANDROID_AVD_HOME/smoke.ini"
       - name: Arrancar el emulador (headless, KVM) y esperar boot
         run: |
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          # Mismo ANDROID_AVD_HOME que el paso de creación (lo fija vía
+          # GITHUB_ENV; re-export por si el env del runner lo pisara).
+          export ANDROID_AVD_HOME="${ANDROID_AVD_HOME:-$HOME/.android/avd}"
           "$SDK/emulator/emulator" -avd smoke \
             -no-window -no-audio -no-boot-anim -no-metrics \
             -no-snapshot -wipe-data \
