@@ -10,7 +10,7 @@ cargar con la compilación ni con el trabajo del agente; solo prueba la app).
 2. `AGENTS.md` — contrato de agentes (ownership, modo de verificación, calidad)
 3. `git log --oneline -12` — estado reciente
 
-## Estado actual (2026-12-19 tarde: FASE 7B terminada, en verificación CI)
+## Estado actual (2026-12-19 noche: FASE 7B PUBLICADA — release apk-2026-12-19-7b)
 - **Gate 3 (propietario) HECHO con el APK fcec8e10**: el mundo carga y se dibuja
   con luz en su LAVA LZX407 (los 4 fixes de fase 7a funcionan en dispositivo
   real). Pidió: controles VISIBLES, ejes corregidos, botones PONER/ROMPER y
@@ -24,10 +24,14 @@ cargar con la compilación ni con el trabajo del agente; solo prueba la app).
   stride 40 con color Uint8x4 en offset 36 — el offset 34 fue rechazado por
   wgpu: alineación 4 + no existe Uint8x3). Smoke del emulador: 0 errores
   wgpu, terreno coloreado, botones funcionales (tap → `tap: edit` en el log).
-- **Pendiente inmediato de ESTA sesión**: commit rama `wip/fase7b-hud` → CI
-  verde (check+android-check+android-apk+emulator-smoke) → merge master →
-  APK final (artifact de CI) → Gate 1 (`tools/check-apk.sh` vs oficial) →
-  release público con md5 → avisar al propietario (Gate 3 ronda 2).
+- **CERRADO esta sesión**: wip/fase7b-hud → CI verde (run 50440584519) →
+  merge master `7291f7aeb` (árbol idéntico, diff 0) → CI master verde (run
+  50441147882) → APK final **md5 `146c65ea7ee7b73e4f0719f3e21d5b68`** (6.9 MB,
+  artifact de CI) → Gate 1 PASS vs oficial → release público
+  **`apk-2026-12-19-7b`** (asset `luanti-fase7b-2026-12-19-arm64.apk`,
+  descarga verificada md5-a-md5 contra el artifact). Pendiente: Gate 3 ronda 2
+  (el propietario instala y prueba: HUD visible, botones ROMPER/PONER,
+  terreno con colores, ejes correctos).
 - **Master anterior = `883775002`** (docs RESUME de la mañana; código =
   `01f94912e` fase 7a, CI verde run 50432636707). Release público con el APK
   de 7a: tag `apk-2026-12-19-gates` (md5 fcec8e10 — el que crasheaba-less:
@@ -95,12 +99,15 @@ cargar con la compilación ni con el trabajo del agente; solo prueba la app).
   terreno iluminado (revisada por el orquestador propietario).
 
 ## Pendientes INMEDIATOS (en orden)
-1. **Cerrar la fase 7b**: commit `wip/fase7b-hud` → CI verde → merge master →
-   APK final de CI + Gate 1 + release público + md5 al propietario (Gate 3
-   ronda 2: debe ver HUD visible, botones ROMPER/PONER funcionando y terreno
-   con colores).
-2. **Fase siguiente: API de contenido** (ver "Estado actual", punto SIGUIENTE
-   FASE — decisión del propietario; entregar por olas).
+1. **Gate 3 ronda 2 (propietario)**: instalar el APK del release
+   `apk-2026-12-19-7b` y probar. Debe ver: HUD visible (joystick abajo-izq.,
+   botones ROMPER rojo / PONER verde abajo-der.), terreno COLOREADO (hierba
+   verde / tierra marrón / piedra gris), ejes correctos (adelante = hacia
+   donde miras). Si algo falla: pedir el log (trae diagnóstico Gate 0).
+2. **Fase siguiente: API de contenido** (decisión del propietario; olas
+   propuestas en el mensaje al propietario de cierre de 7b; ver también "Estado
+   actual" punto SIGUIENTE FASE). Empezar por CA-1 (registro de contenido desde
+   mods) si el propietario no reordena.
 3. Ideas registradas (no urgentes): el APK local del Codespace sale 11 MB
    (intermediates gradle viejos) vs 6.9 MB el de CI (limpio) — usar siempre el
    artifact de CI para entregar; `cargo test` host tras borrar `debug/` tarda
