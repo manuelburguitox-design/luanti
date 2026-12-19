@@ -51,11 +51,21 @@
 //!   ([`crate::diag`]: `/sdcard/Download/luanti-log.txt`), legible desde
 //!   Termux sin adb: el propietario puede diagnosticar la pantalla negra él
 //!   solo. El flush periódico (~2 s) lo dispara [`App::update`].
-//! * Si el bootstrap con el instance original (Vulkan + GLES) falla —
-//!   sospechoso #1: driver Vulkan de MTK mt6765— se loguea el error exacto
-//!   y se reintenta UNA vez con un instance nuevo de solo GLES (ver
-//!   `App::bootstrap_renderer` + [`crate::boot`]). Si ambos fallan:
-//!   [`Error::BootstrapAll`] (loguear-y-degradar, cero pánico).
+//! * **GLES primero** (decisión 2026-12-19, gate de verificación del APK):
+//!   el instance primario es SOLO GLES — el cliente Android oficial de
+//!   Luanti enlaza exclusivamente GLES (verificado en su APK arm64) y un
+//!   SIGSEGV nativo del driver Vulkan (sospechoso #1: MTK mt6765) mataría el
+//!   proceso antes de que el fallback por `Err` pueda correr. Si el bootstrap
+//!   GLES falla se loguea el error exacto y se reintenta UNA vez con un
+//!   instance wide Vulkan + GLES (ver `App::bootstrap_renderer` +
+//!   [`crate::boot`]). Si ambos fallan: [`Error::BootstrapAll`] (loguear-y-
+//!   degradar, cero pánico).
+//! * **Gate 0 (perfil + sondeo)**: el perfil del dispositivo (modelo/SoC/
+//!   Android/ABI, [`crate::device_info`]) y el sondeo del adapter (nombre/
+//!   driver/límites clave) se loguean al archivo de diagnóstico antes de
+//!   cualquier intento GPU; un hook de pánico (ver [`crate`]) escribe los
+//!   pánicos de Rust con su ubicación. Cualquier crash queda localizado en
+//!   una etapa exacta sin necesidad de adb.
 //! * **Backoff REAL de reintentos** (fix del spin de GPU, log del
 //!   propietario 2026-12-18): cuando todos los backends fallan, los
 //!   reintentos usan backoff por TIEMPO ([`boot::boot_retry_delay`]:
@@ -119,8 +129,8 @@ fn initial_spawn_position() -> V3F {
 }
 
 /// Etiquetas de backends para los logs de diagnóstico.
-const BACKENDS_PRIMARY_LABEL: &str = "vulkan+gl";
-const BACKENDS_FALLBACK_LABEL: &str = "gl";
+const BACKENDS_PRIMARY_LABEL: &str = "gl";
+const BACKENDS_FALLBACK_LABEL: &str = "vulkan+gl";
 
 /// Errores tipados de la ruta de la app (ver el módulo: se loguean, no
 /// paniquean).
@@ -135,8 +145,8 @@ pub enum Error {
     /// El bootstrap de [`Renderer`] falló (adapter/device/formatos).
     #[error("renderer bootstrap failed")]
     Bootstrap(#[source] lrender::Error),
-    /// Ambos intentos de bootstrap fallaron (backends originales + fallback
-    /// solo GLES). Los errores EXACTOS de cada intento se loguean al
+    /// Ambos intentos de bootstrap fallaron (GLES primario + fallback
+    /// Vulkan+GLES). Los errores EXACTOS de cada intento se loguean al
     /// archivo de diagnóstico ([`crate::diag`]); la app degrada a pantalla
     /// negra con logs (nunca paniquea) y reintenta con backoff por tiempo
     /// ([`boot::boot_retry_delay`], rendición tras
@@ -232,22 +242,32 @@ pub struct App {
     adapter_info_logged: bool,
 }
 
-/// Instance con los backends PRIMARIOS (Vulkan + GLES: GPU real en Android
-/// 8+; GLES el fallback). Decisión documentada del spike: sin `from_env`
+/// Instance con los backends PRIMARIOS: SOLO GLES. Decisión documentada
+/// (2026-12-19, gate de verificación del APK): el cliente Android OFICIAL de
+/// Luanti enlaza exclusivamente `libGLESv2`/`libGLESv1_CM` (verificado en
+/// `luanti-5.18.1-arm64-v8a.apk`, DT_NEEDED de `libluanti.so`: sin Vulkan) —
+/// el camino GLES es el madurado en la clase de dispositivo objetivo
+/// (minSdk 26 = Android 8.0: GLES 3.2 es obligatorio ahí; Vulkan NO). Además,
+/// un SIGSEGV nativo dentro del driver Vulkan (el de MTK mt6765 es el
+/// sospechoso #1 desde el diagnóstico de la pantalla negra) MATA el proceso
+/// antes de que el fallback por `Err` pueda correr: evitar Vulkan de entrada
+/// es la única defensa real contra ese modo de fallo. El renderer es
+/// conservador (un pipeline, uniform buffer, sin compute): dentro de las
+/// capacidades de GLES 3.2. Decisión documentada del spike: sin `from_env`
 /// (determinismo).
 fn primary_instance() -> wgpu::Instance {
     wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+        backends: wgpu::Backends::GL,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     })
 }
 
-/// Instance con SOLO GLES: el fallback cuando el driver Vulkan del
-/// dispositivo falla (sospechoso #1 de la pantalla negra: el Vulkan de MTK
-/// mt6765).
-fn gl_fallback_instance() -> wgpu::Instance {
+/// Instance con el backend de FALLBACK (Vulkan + GLES): se usa SOLO si el
+/// bootstrap GLES primario falla (dispositivo con GLES roto y Vulkan sano —
+/// raro pero posible). El orden wide aquí da al fallback la mayor cobertura.
+fn vulkan_fallback_instance() -> wgpu::Instance {
     wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::GL,
+        backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     })
 }
@@ -435,17 +455,58 @@ impl App {
             .map_err(Error::Bootstrap)
     }
 
+    /// Gate 0: sondeo del adapter SOLO para diagnóstico — nombre, driver,
+    /// backend y los límites clave (los que ya causaron un
+    /// `LimitsExceeded` real en el mt6765) se loguean al archivo de
+    /// diagnóstico ANTES de cualquier `request_device`. Si el driver muere
+    /// (SIGSEGV nativo) durante el sondeo, el log deja escrita la etapa
+    /// exacta ("requesting" sin "ok"/"FAILED"). Best-effort: un error de
+    /// sondeo se loguea y el bootstrap continúa (el sondeo real de
+    /// [`Renderer::bootstrap`] es el que decide).
+    fn log_adapter_probe(instance: &wgpu::Instance, label: &str) {
+        diag::log(format!("adapter probe ({label}): requesting"));
+        let options = wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            ..Default::default()
+        };
+        match pollster::block_on(instance.request_adapter(&options)) {
+            Ok(adapter) => {
+                let info = adapter.get_info();
+                let limits = adapter.limits();
+                diag::log(format!(
+                    "adapter probe ({label}): name={} driver={} device_type={:?} backend={:?} limits: inter_stage_vars={} max_bind_groups={} max_texture_2d={} max_compute_storage={} max_buffer_size={}",
+                    info.name,
+                    info.driver,
+                    info.device_type,
+                    info.backend,
+                    limits.max_inter_stage_shader_variables,
+                    limits.max_bind_groups,
+                    limits.max_texture_dimension_2d,
+                    limits.max_compute_workgroup_storage_size,
+                    limits.max_buffer_size,
+                ));
+            }
+            Err(err) => {
+                diag::log(format!(
+                    "adapter probe ({label}): request_adapter FAILED: {err}"
+                ));
+            }
+        }
+    }
+
     /// Bootstrap con fallback de backends (ver [`crate::boot`]): intenta con
-    /// el instance actual (etiqueta `BACKENDS_PRIMARY_LABEL`); si falla,
-    /// loguea el error exacto y reintenta UNA vez con un instance nuevo de
-    /// solo GLES
-    /// (handle + surface recreate limpios entre intentos: el surface del
-    /// intento fallido murió con el bootstrap que lo consumió). Si el
-    /// segundo intento gana (o corre), el instance GL queda como el
-    /// actual: los reintentos throttled NO vuelven a martillar el driver
-    /// Vulkan sospechoso. Ambos errores se loguean al archivo de
-    /// diagnóstico; el fallo total degrada a [`Error::BootstrapAll`]
-    /// (pantalla negra + logs, cero pánico).
+    /// el instance actual (etiqueta `BACKENDS_PRIMARY_LABEL`: GLES primero —
+    /// ver [`primary_instance`]); si falla, loguea el error exacto y
+    /// reintenta UNA vez con un instance nuevo wide (Vulkan + GLES,
+    /// [`vulkan_fallback_instance`]; handle + surface recreate limpios entre
+    /// intentos: el surface del intento fallido murió con el bootstrap que
+    /// lo consumió). Si el segundo intento gana (o corre), ese instance queda
+    /// como el actual: los reintentos throttled NO repiten el intento
+    /// perdedor. Antes de cada intento hay un sondeo de adapter con log
+    /// (Gate 0). Ambos errores se loguean al archivo de diagnóstico; el
+    /// fallo total degrada a [`Error::BootstrapAll`] (pantalla negra + logs,
+    /// cero pánico).
     fn bootstrap_renderer(
         &mut self,
         window: &Window,
@@ -456,6 +517,7 @@ impl App {
         diag::log(format!(
             "bootstrap attempt 1: backends={primary_label} {width}x{height}"
         ));
+        Self::log_adapter_probe(&self.instance, primary_label);
         let mut fallback_instance: Option<wgpu::Instance> = None;
         let outcome = boot::bootstrap_with_fallback(
             || Self::try_bootstrap(&self.instance, window, width, height),
@@ -467,11 +529,12 @@ impl App {
             },
             || {
                 diag::log(format!(
-                    "bootstrap attempt 2: backends={BACKENDS_FALLBACK_LABEL} (GL-only fallback instance)"
+                    "bootstrap attempt 2: backends={BACKENDS_FALLBACK_LABEL} (Vulkan+GLES fallback instance)"
                 ));
-                let gl = gl_fallback_instance();
-                let result = Self::try_bootstrap(&gl, window, width, height);
-                fallback_instance = Some(gl);
+                let wide = vulkan_fallback_instance();
+                Self::log_adapter_probe(&wide, BACKENDS_FALLBACK_LABEL);
+                let result = Self::try_bootstrap(&wide, window, width, height);
+                fallback_instance = Some(wide);
                 result
             },
         );

@@ -23,6 +23,10 @@ lmap = { path = "../lmap" }
 lcore = { path = "../lcore" }
 lclient = { path = "../lclient" }
 lworldgen = { path = "../lworldgen" }
+# Iluminación solar del mundo solo (fix del terreno negro 2026-12-19):
+# `propagate_light` escribe la luz diurna en param1 antes del mallado, igual
+# que hace lserver con sus bloques de spawn (gate lighting.enabled).
+llight = { path = "../llight" }
 # Errores tipados de la app (AGENTS.md §3.7).
 thiserror = { workspace = true }
 # Logs estructurados → logcat en Android vía paranoid-android.

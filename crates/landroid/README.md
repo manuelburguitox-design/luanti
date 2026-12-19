@@ -7,10 +7,12 @@ colocar sin dependencia alguna (el cliente de red `lclient`/`net` queda en el
 crate, testeado, para el switch futuro cuando exista infra de servidor).
 
 - **Stack**: GameActivity (AGDK, `androidx.games:games-activity:4.4.0`) +
-  winit 0.30 (feature `android-game-activity`) + wgpu 31 (vulkan+gles, vía
-  [`lrender`](../lrender)) + [`lworldgen`](../lworldgen) (generación del
-  mundo local) + [`lmesh`](../lmesh) (mallado) — spike de investigación
-  verificado 2026-12-18, ver `NOTES.md`.
+  winit 0.30 (feature `android-game-activity`) + wgpu 31 (**GLES primero**,
+  Vulkan+GLES de fallback, vía [`lrender`](../lrender)) +
+  [`lworldgen`](../lworldgen) (generación del mundo local) +
+  [`lmesh`](../lmesh) (mallado) + [`llight`](../llight) (luz solar del modo
+  solo) — spike de investigación verificado 2026-12-18, orden de backends
+  corregido 2026-12-19, ver `NOTES.md`.
 - **Paquete Java**: `dev.luanti.landroid` (elección documentada; `MainActivity`
   es una shell mínima de ~60 líneas del ejemplo known-good
   `rust-mobile/rust-android-examples` → `agdk-winit-wgpu`).
@@ -73,7 +75,8 @@ Módulos (los puros se testean en host; la ruta GPU se prueba en dispositivo):
 | `sky` | `sun_ratio` (curva upstream `daynightratio.h`, port de `llight`) + cielo interpolado. Pura. |
 | `world` | Réplica del `Map`, registro CPU de `BlockMesh`, diffs→mallado, ediciones locales. Pura. |
 | `diag` | Logger de diagnóstico a `/sdcard/Download/luanti-log.txt` (buffer + flush + rotación; rutas inyectables para tests). Pura. |
-| `boot` | Política de fallback de backends GPU del bootstrap (retry una vez con solo-GLES; callables inyectables, testeable sin GPU). Pura. |
+| `boot` | Política de fallback de backends GPU del bootstrap (GLES primero; retry una vez con Vulkan+GLES; callables inyectables, testeable sin GPU). Pura. |
+| `device_info` | Perfil del dispositivo (propiedades del sistema vía FFI del NDK) para el diagnóstico a distancia (Gate 0). Formateo puro testeable en host; la lectura real es Android. |
 | `net` | Hilo tokio: conexión, recepción, `send_edit`, reconexión. **No se lanza en el arranque** (queda para el switch futuro con servidor). |
 | `app` | `ApplicationHandler`: ciclo de vida Resumed/Suspended, frame loop, edits locales. Android. |
 | `window_handle` | `OwnedWindowHandle` (FFI `ANativeWindow_acquire/release`). Android. |
@@ -165,21 +168,31 @@ negra**), la app se diagnostica a sí misma:
    se conserva en `/sdcard/Download/luanti-log-prev.txt` (uno solo).
    Desde Termux (con el montaje de almacenamiento de Termux):
    `~/storage/downloads/luanti-log.txt`.
-3. **Qué se registra**: `android_main` start, creación de ventana, cada
-   intento de bootstrap GPU (backends + error exacto: variante +
-   mensaje), éxito con nombre/driver del adapter, generación del mundo
-   (duración + chunks/mallas), subida inicial de chunks, **primer frame
-   renderizado** (t ms), `SurfaceOutdated/Lost/Validation`, eventos
-   Suspended/Resumed/CloseRequested, taps (ediciones y denegaciones) y
-   errores del event loop. Cada línea se espeja también a logcat
-   (paranoid-android sigue como estaba; el archivo es adicional).
-4. **Fallback de backend GPU** (sospechoso #1 del negro: driver Vulkan
-   MTK mt6765): si el bootstrap con el instance original (Vulkan+GLES)
-   falla, se loguea el error y se reintenta **una vez** con un instance
-   nuevo de **solo GLES** (handle/surface recreados limpios entre
-   intentos). Si gana el fallback, los reintentos siguientes usan GLES
-   también. Si ambos fallan: degrada a pantalla negra con logs
-   (`BootstrapAll`, cero pánico).
+3. **Qué se registra**: `android_main` start, **perfil del dispositivo**
+   (modelo/SoC/Android/ABI, Gate 0), creación de ventana, cada intento de
+   bootstrap GPU (backends + error exacto: variante + mensaje), **sondeo
+   de adapter** (nombre/driver/backend/límites clave, Gate 0), éxito con
+   nombre/driver del adapter, generación del mundo (duración +
+   chunks/mallas), subida inicial de chunks, **primer frame renderizado**
+   (t ms), `SurfaceOutdated/Lost/Validation`, eventos Suspended/Resumed/
+   CloseRequested, taps (ediciones y denegaciones), **pánicoS de Rust**
+   (hook con ubicación) y errores del event loop. Cada línea se espeja
+   también a logcat (paranoid-android sigue como estaba; el archivo es
+   adicional).
+4. **GLES primero + fallback wide** (decisión 2026-12-19, gate de
+   verificación del APK): el bootstrap primario usa **solo GLES** — el
+   cliente Android oficial de Luanti enlaza exclusivamente GLES (verificado
+   en su APK arm64) y un SIGSEGV nativo del driver Vulkan (sospechoso #1:
+   MTK mt6765) mataría el proceso antes de que el fallback por `Err` pueda
+   correr. Si el bootstrap GLES falla, se loguea el error y se reintenta
+   **una vez** con un instance **Vulkan+GLES** (handle/surface recreados
+   limpios entre intentos). Antes de cada intento hay un **sondeo de
+   adapter** (Gate 0: nombre/driver/límites clave al archivo de
+   diagnóstico). Si ambos fallan: degrada a pantalla negra con logs
+   (`BootstrapAll`, cero pánico). Además, `lrender` instala un handler de
+   errores wgpu **no fatal** (loguea en vez de paniquear: los errores de
+   validación ya no matan el proceso) y hay un **hook de pánico** que
+   escribe los pánicoS de Rust con su ubicación en el archivo.
 5. **Backoff REAL de reintentos** (fix del spin de GPU, 2026-12-18):
    cuando todos los backends fallan, la app ya NO reintenta a 60 Hz
    (el throttle viejo contaba frames y el bucle de redraw sin surface no

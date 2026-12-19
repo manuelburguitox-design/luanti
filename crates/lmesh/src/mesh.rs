@@ -245,15 +245,35 @@ fn vertex_ao(side1: bool, side2: bool, corner: bool) -> u8 {
 /// }
 /// block.set_node(V3S::new(8, 8, 8), MapNode::new(NodeId(2))).unwrap();
 ///
-/// // Nadie es opaco: las 6 caras del nodo de piedra se emiten.
-/// let mesh = mesh_block(&block, &contents, &|_x, _y, _z| false);
+/// // Nadie es opaco: las 6 caras del nodo de piedra se emiten. La luz de
+/// // las caras sale del nodo vecino (aquí: todo oscuro, el doctest solo
+/// // verifica geometría).
+/// let mesh = mesh_block(&block, &contents, &|_x, _y, _z| false, &|_x, _y, _z| 0);
 /// assert_eq!(mesh.vertex_count(), 24); // 6 caras × 4 vértices
 /// assert_eq!(mesh.index_count(), 36); // 6 caras × 6 índices
 /// ```
+/// # Luz de las caras (contrato de `neighbor_light_at`)
+///
+/// Cada cara se ilumina con la luz del **nodo al que la cara mira hacia
+/// afuera** (el vecino no opaco), NO con la del nodo sólido que la porta:
+/// así lo hace upstream (`src/client/mapblock_mesh.cpp`: las caras del
+/// cliente se iluminan con la luz del nodo adyacente visible) y así DEBE
+/// ser, porque en el modelo de luz de Luanti/`llight` los nodos opacos
+/// nunca llevan luz (`propagate_light` los deja en `param1 = 0`: la luz
+/// solar vive en el aire/agua). Hornear la luz del nodo sólido pintaba el
+/// terreno NEGRO aun con el sol a tope (bug del smoke del emulador,
+/// 2026-12-19).
+///
+/// `neighbor_light_at(x, y, z)` devuelve el `param1` del vecino en esas
+/// coordenadas LOCALES (pueden caer fuera de 0..16: el llamador resuelve
+/// la adyacencia cruzada entre chunks contra su réplica —ver
+/// `WorldState::mesh_chunk`—; ausente/no disponible → 0). Aquí se extrae
+/// el nibble diurno ([`node_light`]).
 pub fn mesh_block(
     block: &MapBlock,
     contents: &ContentDefinitions,
     opaque_at: &dyn Fn(i16, i16, i16) -> bool,
+    neighbor_light_at: &dyn Fn(i16, i16, i16) -> u8,
 ) -> BlockMesh {
     let mut mesh = BlockMesh::default();
     for (index, &node) in block.nodes().iter().enumerate() {
@@ -271,7 +291,6 @@ pub fn mesh_block(
         let x = (index % SIZE) as i16;
         let y = ((index / SIZE) % SIZE) as i16;
         let z = (index / (SIZE * SIZE)) as i16;
-        let light = node_light(node.param1);
 
         for &face in Face::ORDER.iter() {
             // Culling de la cara: el vecino opaco la oculta.
@@ -279,6 +298,13 @@ pub fn mesh_block(
             if opaque_at(x + offset[0], y + offset[1], z + offset[2]) {
                 continue;
             }
+            // La cara se ilumina con el nodo al que mira afuera (ver el
+            // contrato de `neighbor_light_at` en la doc del módulo).
+            let light = node_light(neighbor_light_at(
+                x + offset[0],
+                y + offset[1],
+                z + offset[2],
+            ));
 
             // Quad: 4 vértices (v0..v3) + 6 índices (2 triángulos).
             let base = mesh.vertices.len() as u32;
@@ -333,10 +359,11 @@ pub fn mesh_blocks_parallel(
     pairs: &[(V3S, &MapBlock)],
     contents: &ContentDefinitions,
     opaque_at: &(dyn Fn(i16, i16, i16) -> bool + Sync),
+    neighbor_light_at: &(dyn Fn(i16, i16, i16) -> u8 + Sync),
 ) -> Vec<BlockMesh> {
     pairs
         .par_iter()
-        .map(|&(_position, block)| mesh_block(block, contents, opaque_at))
+        .map(|&(_position, block)| mesh_block(block, contents, opaque_at, neighbor_light_at))
         .collect()
 }
 
@@ -401,6 +428,19 @@ mod tests {
         block
     }
 
+    /// Callback de luz para tests de un solo bloque: lee el `param1` del
+    /// vecino dentro del MISMO bloque (fuera de 0..16 → 0: sin datos). El
+    /// contrato real de adyacencia cruzada entre chunks vive en
+    /// `WorldState::mesh_chunk` (landroid).
+    fn block_light(block: &MapBlock) -> impl Fn(i16, i16, i16) -> u8 + Sync + '_ {
+        move |x: i16, y: i16, z: i16| -> u8 {
+            block
+                .get_node(V3S::new(x, y, z))
+                .map(|node| node.param1)
+                .unwrap_or(0)
+        }
+    }
+
     /// Producto cruz de desplazamientos i16 (para verificar el winding).
     fn cross_i(a: [i16; 3], b: [i16; 3]) -> [i32; 3] {
         [
@@ -417,7 +457,12 @@ mod tests {
         set(&mut block, 8, 8, 8, STONE);
 
         // Nadie es opaco: las 6 caras del único nodo se emiten.
-        let mesh = mesh_block(&block, &contents, &|_x: i16, _y: i16, _z: i16| false);
+        let mesh = mesh_block(
+            &block,
+            &contents,
+            &|_x: i16, _y: i16, _z: i16| false,
+            &block_light(&block),
+        );
         assert_eq!(mesh.vertex_count(), 24); // 6 caras × 4 vértices
         assert_eq!(mesh.index_count(), 36); // 6 caras × 6 índices
 
@@ -461,7 +506,12 @@ mod tests {
         fill(&mut block, STONE);
         // Todos los vecinos (dentro y fuera del bloque) son opacos:
         // todas las caras quedan culled.
-        let mesh = mesh_block(&block, &contents, &|_x: i16, _y: i16, _z: i16| true);
+        let mesh = mesh_block(
+            &block,
+            &contents,
+            &|_x: i16, _y: i16, _z: i16| true,
+            &block_light(&block),
+        );
         assert!(mesh.is_empty());
         assert_eq!(mesh.vertex_count(), 0);
         assert_eq!(mesh.index_count(), 0);
@@ -482,9 +532,12 @@ mod tests {
         }
         // Opaco exactamente donde hay piedra (el exterior del bloque se
         // resuelve por la y, así las caras inferiores también se emiten).
-        let mesh = mesh_block(&block, &contents, &|_x: i16, y: i16, _z: i16| {
-            (0..=7).contains(&y)
-        });
+        let mesh = mesh_block(
+            &block,
+            &contents,
+            &|_x: i16, y: i16, _z: i16| (0..=7).contains(&y),
+            &block_light(&block),
+        );
 
         // Caras emitidas: 256 arriba (y=7 → vecino y=8, aire) + 256 abajo
         // (y=0 → vecino y=-1, no opaco). Los laterales quedan culled (el
@@ -519,9 +572,12 @@ mod tests {
         // Dos celdas opacas junto a la cara +x del nodo (plano x=9):
         // (9,7,8) y (9,8,7). La cara +x se emite (su vecino (9,8,8) no es
         // opaco) y el vértice (9,8,8) tiene ambos lados oclusores.
-        let mesh = mesh_block(&block, &contents, &|x: i16, y: i16, z: i16| {
-            (x == 9 && y == 7 && z == 8) || (x == 9 && y == 8 && z == 7)
-        });
+        let mesh = mesh_block(
+            &block,
+            &contents,
+            &|x: i16, y: i16, z: i16| (x == 9 && y == 7 && z == 8) || (x == 9 && y == 8 && z == 7),
+            &block_light(&block),
+        );
 
         // La cara +x aporta 4 vértices.
         let plus_x: Vec<&MeshVertex> = mesh
@@ -574,7 +630,12 @@ mod tests {
         let contents = defs();
         let mut block = air_block();
         set(&mut block, 8, 8, 8, STONE);
-        let mesh = mesh_block(&block, &contents, &|_x: i16, _y: i16, _z: i16| false);
+        let mesh = mesh_block(
+            &block,
+            &contents,
+            &|_x: i16, _y: i16, _z: i16| false,
+            &block_light(&block),
+        );
 
         // Blob de GPU: vértices concatenados, stride VERTEX_BYTES.
         let mut blob = Vec::new();
@@ -596,8 +657,8 @@ mod tests {
         let block = mixed_block(42);
         let opaque = |x: i16, y: i16, z: i16| (x * 3 + y * 5 + z * 7) % 11 == 0;
 
-        let first = mesh_block(&block, &contents, &opaque);
-        let second = mesh_block(&block, &contents, &opaque);
+        let first = mesh_block(&block, &contents, &opaque, &block_light(&block));
+        let second = mesh_block(&block, &contents, &opaque, &block_light(&block));
         assert_eq!(first, second, "dos llamadas idénticas → mallas iguales");
         // Invariante estructural: cada quad aporta 4 vértices y 6 índices.
         assert_eq!(
@@ -616,10 +677,15 @@ mod tests {
         set(&mut block, 15, 15, 15, STONE);
 
         let queries = RefCell::new(Vec::new());
-        let mesh = mesh_block(&block, &contents, &|x: i16, y: i16, z: i16| {
-            queries.borrow_mut().push((x, y, z));
-            false
-        });
+        let mesh = mesh_block(
+            &block,
+            &contents,
+            &|x: i16, y: i16, z: i16| {
+                queries.borrow_mut().push((x, y, z));
+                false
+            },
+            &block_light(&block),
+        );
         // 2 nodos × 6 caras × 4 vértices (nadie es opaco).
         assert_eq!(mesh.vertex_count(), 48);
 
@@ -653,20 +719,23 @@ mod tests {
             .enumerate()
             .map(|(i, block)| (V3S::new(i as i16, 0, 0), block))
             .collect();
-        // Closure sin capturas: Send + Sync (lo exige rayon).
+        // Closures sin capturas: Send + Sync (lo exige rayon). La luz es
+        // constante (0): este test verifica equivalencia de GEOMETRÍA
+        // paralelo vs secuencial, no la luz.
         let opaque = |x: i16, y: i16, z: i16| (x + 2 * y + 3 * z) % 5 == 0;
+        let light = |_x: i16, _y: i16, _z: i16| 0u8;
 
-        let parallel = mesh_blocks_parallel(&pairs, &contents, &opaque);
+        let parallel = mesh_blocks_parallel(&pairs, &contents, &opaque, &light);
         assert_eq!(parallel.len(), pairs.len());
 
         let sequential: Vec<BlockMesh> = pairs
             .iter()
-            .map(|&(_position, block)| mesh_block(block, &contents, &opaque))
+            .map(|&(_position, block)| mesh_block(block, &contents, &opaque, &light))
             .collect();
         assert_eq!(parallel, sequential, "paralelo == secuencial");
 
         // Entrada vacía: malla vacía, sin pánico.
-        assert!(mesh_blocks_parallel(&[], &contents, &opaque).is_empty());
+        assert!(mesh_blocks_parallel(&[], &contents, &opaque, &light).is_empty());
     }
 
     #[test]
@@ -675,12 +744,22 @@ mod tests {
         // Bloque nuevo: todo IGNORE (no registrado) → nada se dibuja,
         // incluso con opaque_at siempre falso.
         let fresh = MapBlock::new();
-        let mesh = mesh_block(&fresh, &contents, &|_x: i16, _y: i16, _z: i16| false);
+        let mesh = mesh_block(
+            &fresh,
+            &contents,
+            &|_x: i16, _y: i16, _z: i16| false,
+            &block_light(&fresh),
+        );
         assert!(mesh.is_empty());
 
         // Bloque todo-aire: nada que dibujar.
         let airy = air_block();
-        let mesh = mesh_block(&airy, &contents, &|_x: i16, _y: i16, _z: i16| false);
+        let mesh = mesh_block(
+            &airy,
+            &contents,
+            &|_x: i16, _y: i16, _z: i16| false,
+            &block_light(&airy),
+        );
         assert!(mesh.is_empty());
     }
 
@@ -691,29 +770,98 @@ mod tests {
         let contents = defs();
         let mut block = air_block();
         set(&mut block, 4, 4, 4, GLASS);
-        let mesh = mesh_block(&block, &contents, &|_x: i16, _y: i16, _z: i16| false);
+        let mesh = mesh_block(
+            &block,
+            &contents,
+            &|_x: i16, _y: i16, _z: i16| false,
+            &block_light(&block),
+        );
         assert_eq!(mesh.vertex_count(), 24);
         assert_eq!(mesh.index_count(), 36);
     }
 
     #[test]
-    fn light_comes_from_the_day_nibble_of_param1() {
+    fn face_light_comes_from_the_day_nibble_of_the_facing_node() {
+        // Contrato (fix del terreno negro, 2026-12-19): la luz de una cara
+        // sale del nibble diurno del param1 del nodo al que la cara MIRA
+        // HACIA AFUERA (el vecino), no del nodo sólido que la porta. En el
+        // modelo de luz de Luanti/llight los nodos opacos nunca llevan luz
+        // (propagate_light los deja en 0): hornear la luz del propio nodo
+        // sólido pintaba el terreno negro aun con sol a tope.
         let contents = defs();
 
-        // Nibble diurno 0xa = 10; el nibble nocturno (0x3) se ignora.
+        // Piedra en (8,8,8) con sus 6 vecinos faciales a param1 = 0x3a
+        // (nibble diurno 10; el nocturno 0x3 se ignora). Las 6 caras se
+        // emiten (opaque_at falso) y TODAS llevan luz 10.
         let mut block = air_block();
-        let mut node = MapNode::new(STONE);
-        node.param1 = 0x3a;
-        block.set_node(V3S::new(8, 8, 8), node).unwrap();
-        let mesh = mesh_block(&block, &contents, &|_x: i16, _y: i16, _z: i16| false);
-        assert!(mesh.vertices.iter().all(|vertex| vertex.light == 10));
+        set(&mut block, 8, 8, 8, STONE);
+        for (dx, dy, dz) in [
+            (1, 0, 0),
+            (-1, 0, 0),
+            (0, 1, 0),
+            (0, -1, 0),
+            (0, 0, 1),
+            (0, 0, -1),
+        ] {
+            let mut node = MapNode::new(AIR);
+            node.param1 = 0x3a;
+            block
+                .set_node(V3S::new(8 + dx, 8 + dy, 8 + dz), node)
+                .unwrap();
+        }
+        let mesh = mesh_block(
+            &block,
+            &contents,
+            &|_x: i16, _y: i16, _z: i16| false,
+            &block_light(&block),
+        );
+        assert_eq!(mesh.vertex_count(), 24); // 6 caras × 4 vértices
+        assert!(
+            mesh.vertices.iter().all(|vertex| vertex.light == 10),
+            "las caras deben heredar la luz del nodo vecino mirado"
+        );
 
-        // Nibble diurno 15 (fuera del rango documentado 0..=14): clamp.
+        // El param1 del nodo SÓLIDO ya no pinta las caras: con vecinos
+        // oscuros y el propio nodo a 0xff, todo queda oscuro.
         let mut block = air_block();
         let mut node = MapNode::new(STONE);
         node.param1 = 0xff;
         block.set_node(V3S::new(8, 8, 8), node).unwrap();
-        let mesh = mesh_block(&block, &contents, &|_x: i16, _y: i16, _z: i16| false);
+        let mesh = mesh_block(
+            &block,
+            &contents,
+            &|_x: i16, _y: i16, _z: i16| false,
+            &block_light(&block),
+        );
+        assert!(
+            mesh.vertices.iter().all(|vertex| vertex.light == 0),
+            "la luz del nodo sólido no debe filtrarse a sus caras"
+        );
+
+        // Nibble diurno 15 en los vecinos (fuera del rango 0..=14): clamp
+        // a LIGHT_MAX.
+        let mut block = air_block();
+        set(&mut block, 8, 8, 8, STONE);
+        for (dx, dy, dz) in [
+            (1, 0, 0),
+            (-1, 0, 0),
+            (0, 1, 0),
+            (0, -1, 0),
+            (0, 0, 1),
+            (0, 0, -1),
+        ] {
+            let mut node = MapNode::new(AIR);
+            node.param1 = 0xff;
+            block
+                .set_node(V3S::new(8 + dx, 8 + dy, 8 + dz), node)
+                .unwrap();
+        }
+        let mesh = mesh_block(
+            &block,
+            &contents,
+            &|_x: i16, _y: i16, _z: i16| false,
+            &block_light(&block),
+        );
         assert!(mesh.vertices.iter().all(|vertex| vertex.light == LIGHT_MAX));
     }
 

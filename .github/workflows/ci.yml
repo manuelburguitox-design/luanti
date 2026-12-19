@@ -131,11 +131,159 @@ jobs:
           path: crates/landroid/android/app/build/outputs/apk/debug/*.apk
           retention-days: 14
 
-  # (El job android-emulator-smoke se ELIMINÓ el 2026-12-18 tras el run
-  # 50362412124: su action `reactivecirculator/android-emulator-runner` ya
-  # no existe — "repository not found". La vía real de diagnóstico en
-  # dispositivo es el logger-a-archivo del propio APK
-  # (Descargas/luanti-log.txt, legible desde Termux sin WiFi/PC/adb). Si
-  # algún día se restaura un emulador de CI, el diseño estaba: needs
-  # android-apk + download-artifact + boot x86_64 api-31 + screenshot +
-  # logcat como artefactos, continue-on-error.)
+  # --- Gate 2: smoke del APK en emulador Android de CI ---
+  # Restaurado el 2026-12-19 (el job viejo con
+  # `reactivecirculator/android-emulator-runner` murió: su repo ya no
+  # existe, run 50362412124). Ahora es MANUAL (sdkmanager + avdmanager +
+  # emulator headless), con el diseño validado en el Codespace el
+  # 2026-12-19 (ahí se cazaron el crash COPY_DST y el terreno negro):
+  #
+  #   * runners ubuntu-latest: 4 vCPU / 16 GB con KVM real (el emulador
+  #     x86_64 EXIGE aceleración por hardware; sin /dev/kvm el job falla
+  #     con mensaje claro en el paso de KVM).
+  #   * system image android-31;google_apis;x86_64 (Android 12 = mismo
+  #     API que el dispositivo del propietario) cacheado entre runs.
+  #   * el APK arm64 corre vía la traducción ARM→x86 del image (verificado
+  #     en el Codespace: install + boot + render completos).
+  #   * GPU: swiftshader_indirect (los runners no tienen GPU; el renderer
+  #     usa su fallback GLES — el mismo camino que lleva el teléfono del
+  #     propietario desde el fix GLES-primero).
+  #   * ajustes del emulador aprendidos del debugging: hide_error_dialogs
+  #     (los ANRs del emulador lento no tapan la evidencia),
+  #     immersive_mode_confirmations=confirmed (el diálogo "Viewing full
+  #     screen" roba el foco), appops MANAGE_EXTERNAL_STORAGE (el logger
+  #     de diagnóstico escribe /sdcard/Download/luanti-log.txt).
+  #   * el job es PUERTA ESTATICA (sin continue-on-error): si el APK no
+  #     arranca, no renderiza ("first frame rendered" en el log de
+  #     diagnóstico), o logcat trae FATAL/RustPanic/"Validation Error"/
+  #     "wgpu error", CI falla y el APK NO se entrega.
+  #   * evidencia siempre subida (if: always()): screenshot, logcat
+  #     (app + completo), luanti-log.txt del dispositivo y emulator.log.
+  android-emulator-smoke:
+    name: android emulator smoke (Gate 2)
+    needs: android-apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Descargar el APK (artefacto de android-apk)
+        uses: actions/download-artifact@v4
+        with:
+          name: luanti-android-debug
+          path: apk/
+      - name: KVM (regla udev + verificación)
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -la /dev/kvm
+          test -r /dev/kvm || { echo "SIN KVM: el emulador x86_64 no arranca sin aceleración por hardware"; exit 1; }
+      - name: Caché de paquetes del SDK (emulador + system image)
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/lib/android/sdk/system-images
+            /usr/local/lib/android/sdk/emulator
+          key: android-smoke-sdk-${{ runner.os }}-api31-v1
+          restore-keys: android-smoke-sdk-${{ runner.os }}-
+      - name: Instalar emulator + system image + platform-tools
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMAN=$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)
+          test -n "$SDKMAN"
+          yes | "$SDKMAN" --sdk_root="$SDK" "emulator" "system-images;android-31;google_apis;x86_64" "platform-tools" > /dev/null
+          test -x "$SDK/emulator/emulator"
+          test -x "$SDK/platform-tools/adb"
+      - name: Crear el AVD
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          AVDMAN=$(ls -d "$SDK"/cmdline-tools/*/bin/avdmanager 2>/dev/null | sort -V | tail -1)
+          echo no | "$AVDMAN" create avd -n smoke -k "system-images;android-31;google_apis;x86_64" -d pixel_5 --force
+      - name: Arrancar el emulador (headless, KVM) y esperar boot
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          "$SDK/emulator/emulator" -avd smoke \
+            -no-window -no-audio -no-boot-anim -no-metrics \
+            -no-snapshot -wipe-data \
+            -gpu swiftshader_indirect \
+            -accel on -memory 2048 -cores 2 \
+            > emulator.log 2>&1 &
+          ADB="$SDK/platform-tools/adb"
+          "$ADB" start-server
+          # timeout: si el emulador muere al arrancar (sin KVM, imagen
+          # corrupta), wait-for-device colgaría para siempre.
+          if ! timeout 180 "$ADB" wait-for-device; then
+            echo "el emulador no apareció como dispositivo en 180s"; tail -30 emulator.log
+            exit 1
+          fi
+          BOOTED=0
+          for _ in $(seq 1 72); do
+            if [ "$("$ADB" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then
+              BOOTED=1
+              break
+            fi
+            sleep 5
+          done
+          if [ "$BOOTED" != "1" ]; then
+            echo "BOOT TIMEOUT (6 min); últimas líneas del log del emulador:"
+            tail -30 emulator.log
+            exit 1
+          fi
+          echo "emulador booteado"
+      - name: Ajustes del emulador + instalar y lanzar la app
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          ADB="$SDK/platform-tools/adb"
+          # Lecciones del debugging en el Codespace (2026-12-19):
+          "$ADB" shell settings put global hide_error_dialogs 1
+          "$ADB" shell settings put secure immersive_mode_confirmations confirmed
+          "$ADB" shell settings put global window_animation_scale 0
+          "$ADB" shell settings put global transition_animation_scale 0
+          "$ADB" install -r apk/app-debug.apk
+          # El logger de diagnóstico necesita el permiso de almacenamiento
+          # (en el dispositivo real se concede una vez en Ajustes; en CI, appops).
+          "$ADB" shell appops set dev.luanti.landroid MANAGE_EXTERNAL_STORAGE allow
+          "$ADB" logcat -c
+          "$ADB" shell am start -n dev.luanti.landroid/.MainActivity
+          sleep 40
+      - name: Verificar (pid vivo + logcat limpio + first frame renderizado)
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          ADB="$SDK/platform-tools/adb"
+          PID=$("$ADB" shell pidof dev.luanti.landroid | tr -d '\r')
+          if [ -z "$PID" ]; then
+            echo "FALLO: la app no está viva tras el lanzamiento"
+            "$ADB" logcat -d -b crash | tail -40 || true
+            exit 1
+          fi
+          echo "app viva (pid $PID)"
+          "$ADB" logcat -d --pid="$PID" > logcat-app.txt
+          "$ADB" logcat -d > logcat-full.txt
+          ERRORES=$(grep -E "FATAL EXCEPTION|RustPanic|Validation Error|wgpu error" logcat-app.txt logcat-full.txt | head -10 || true)
+          if [ -n "$ERRORES" ]; then
+            echo "FALLO: errores wgpu/Java en logcat:"
+            echo "$ERRORES"
+            exit 1
+          fi
+          echo "logcat limpio (sin FATAL/RustPanic/Validation Error/wgpu error)"
+          "$ADB" pull /sdcard/Download/luanti-log.txt ./luanti-log.txt
+          if ! grep -q "first frame rendered" luanti-log.txt; then
+            echo "FALLO: el log de diagnóstico no tiene 'first frame rendered' (¿no renderizó?)"
+            tail -20 luanti-log.txt || true
+            exit 1
+          fi
+          echo "first frame rendered confirmado en el log del dispositivo"
+          "$ADB" exec-out screencap -p > screenshot.png
+          test -s screenshot.png
+      - name: Subir evidencia (siempre, falle o no)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-smoke-evidence
+          path: |
+            screenshot.png
+            logcat-app.txt
+            logcat-full.txt
+            luanti-log.txt
+            emulator.log
+          retention-days: 14
+          if-no-files-found: warn

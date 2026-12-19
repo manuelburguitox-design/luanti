@@ -496,10 +496,20 @@ impl ChunkMeshes {
         let vertex_bytes = pack_vertices(mesh, offset);
         let index_bytes = pack_indices(mesh);
 
+        // COPY_DST es OBLIGATORIO aquí: `Queue::write_buffer` valida que el
+        // buffer tenga ese usage (`validate_write_buffer_impl` →
+        // `check_usage(COPY_DST)`, wgpu-core-31.0.1 src/device/queue.rs:1027).
+        // Sin él, cada subida de chunk era un
+        // Validation Error — y con el handler de errores DEFAULT de wgpu
+        // (pánico, `default_error_handler -> !`) eso MATA el proceso: así
+        // crasheaba el teléfono del propietario (master 2026-12-18) después
+        // del bootstrap, y en el emulador (con el handler no-fatal de este
+        // crate) el terreno nunca subía y solo se veía el cielo. Bug
+        // encontrado por el smoke del emulador (Gate 2, 2026-12-19).
         let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("chunk-vertices"),
             size: vertex_bytes.len() as u64,
-            usage: wgpu::BufferUsages::VERTEX,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         queue.write_buffer(&vertex_buffer, 0, &vertex_bytes);
@@ -507,7 +517,7 @@ impl ChunkMeshes {
         let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("chunk-indices"),
             size: index_bytes.len() as u64,
-            usage: wgpu::BufferUsages::INDEX,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         queue.write_buffer(&index_buffer, 0, &index_bytes);
@@ -710,6 +720,25 @@ impl<'s> Renderer<'s> {
             .request_device(&descriptor)
             .await
             .map_err(Error::NoDevice)?;
+
+        // Handler de errores NO fatal (política de la app: loguear-y-degradar,
+        // nunca paniquear). El handler DEFAULT de wgpu panifica ante cualquier
+        // error de validación (`default_error_handler(err) -> !` en
+        // wgpu-core-31.0.1 src/error.rs:191-194: log + `panic!("wgpu error:
+        // {err}")`), matando el proceso antes de que la política de degradar
+        // pueda actuar. Caso real (emulador Android 12, 2026-12-19): el
+        // adapter Vulkan SwiftShader "Subzero" reporta `max_buffer_size = 0`
+        // (bug del driver: wgpu-hal vulkan/adapter.rs:1703-1707 toma
+        // `maintenance_4.max_buffer_size` tal cual) → el device clamp-ado
+        // permite buffers de 0 bytes → `create_buffer('uniforms', 128 B)` →
+        // Validation Error → pánico → crash. Con este handler el mismo error
+        // se LOGUEA y wgpu devuelve un recurso inválido: la app sobrevive y
+        // el diagnóstico continúa por los logs y los milestones del frontend.
+        // Se instala INMEDIATAMENTE tras request_device (antes de crear
+        // cualquier recurso) para cubrir todo el ciclo de vida del device.
+        device.on_uncaptured_error(std::sync::Arc::new(|err: wgpu::Error| {
+            tracing::error!("wgpu error (no fatal; logueado, no pánico): {err}");
+        }));
 
         let config = surface
             .get_default_config(&adapter, width, height)

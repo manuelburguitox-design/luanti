@@ -192,6 +192,15 @@ impl WorldState {
         contents.get(node.content()).ok()
     }
 
+    /// El nodo del voxel absoluto `pos` (None: el bloque o el voxel no
+    /// existen). Mismo patrón de lock que [`Self::definition_at`]; el nodo
+    /// se copia (`MapNode` es `Copy`).
+    fn node_at(map: &Map, pos: V3S) -> Option<MapNode> {
+        let block = map.get_block(Self::chunk_of(pos)).ok()?;
+        let guard = block.read().ok()?;
+        guard.get_node(Self::local_of(pos)).ok()
+    }
+
     /// Vuelca el chunk recibido en la réplica y lo marca sucio junto con sus
     /// vecinos faciales ya cargados.
     ///
@@ -366,7 +375,18 @@ impl WorldState {
             // (ver el módulo).
             Self::solid_at(map, contents, abs_voxel)
         };
-        Some(mesh_block(&guard, contents, &opaque))
+        // Luz de las caras (contrato de `mesh_block`): el param1 del nodo
+        // al que la cara mira hacia afuera, resuelto EN la réplica (adyacencia
+        // cruzada entre chunks incluida). Ausente/fuera del mundo → 0 (oscuro;
+        // la luz de Luanti vive en los nodos no sólidos —ver lmesh).
+        let light_at = |x: i16, y: i16, z: i16| -> u8 {
+            let abs = Self::absolute_of_i32(pos, [i32::from(x), i32::from(y), i32::from(z)]);
+            let Some(abs_voxel) = absolute_to_v3s(abs) else {
+                return 0;
+            };
+            Self::node_at(map, abs_voxel).map_or(0, |node| node.param1)
+        };
+        Some(mesh_block(&guard, contents, &opaque, &light_at))
     }
 
     /// Registra la malla CPU del chunk `pos` (re-subida tras Suspended).

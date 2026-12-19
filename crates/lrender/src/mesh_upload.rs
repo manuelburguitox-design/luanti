@@ -284,8 +284,9 @@ mod tests {
             .set_node(V3S::new(8, 8, 8), MapNode::new(NodeId(2)))
             .expect("coordenada en rango");
 
-        // Nadie es opaco: las 6 caras del nodo de piedra se emiten.
-        let mesh = mesh_block(&block, &contents, &|_x, _y, _z| false);
+        // Nadie es opaco: las 6 caras del nodo de piedra se emiten. La luz
+        // sale del nodo vecino (aquí oscura: el test verifica empaquetado).
+        let mesh = mesh_block(&block, &contents, &|_x, _y, _z| false, &|_x, _y, _z| 0);
         assert_eq!(mesh.vertex_count(), 24);
         assert_eq!(mesh.index_count(), 36);
 

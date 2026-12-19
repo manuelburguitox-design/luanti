@@ -193,8 +193,9 @@ pub fn generate_updates(gen: &TerrainGenerator, positions: &[V3S]) -> Vec<ChunkU
 
 /// Genera el mundo solo dentro de `world` (que debe estar vacío o tener
 /// chunks idénticos: [`WorldState::apply_chunk`] salta los idénticos):
-/// terreno [`lworldgen`] alrededor del spawn + mallado inicial completo en
-/// el registro CPU (las re-subidas GPU las hace [`crate::app`] en `Resumed`).
+/// terreno [`lworldgen`] alrededor del spawn + iluminación solar
+/// ([`light_all`]) + mallado inicial completo en el registro CPU (las
+/// re-subidas GPU las hace [`crate::app`] en `Resumed`).
 ///
 /// Bloquea hasta terminar (en el primer `Resumed`, antes del primer render:
 /// es el costo de "mundo instantáneo" del arranque; se loguea con su
@@ -205,7 +206,36 @@ pub fn generate_into(world: &mut WorldState) {
     for update in &generate_updates(&gen, &positions) {
         world.apply_chunk(update);
     }
+    light_all(world);
     mesh_all(world);
+}
+
+/// Escribe la luz diurna (`param1`, nibble bajo) de cada bloque generado con
+/// [`llight::propagate_light`] — el mismo paso que `lserver` aplica a sus
+/// bloques de spawn (gate `lighting.enabled`).
+///
+/// Por qué existe (bug del terreno negro, smoke del emulador 2026-12-19): en
+/// el modelo de luz de Luanti/`llight` los nodos opacos NUNCA llevan luz
+/// (`propagate_light` los deja en `param1 = 0`; la luz solar vive en el
+/// aire/agua) y [`lmesh`] ilumina cada cara con el nodo al que la cara mira
+/// (el vecino). Sin este paso, todo `param1` queda a 0 → luz de vértice 0 →
+/// el shader (`shaded = max(sun, AMBIENT) * ao * light`) pinta el terreno
+/// NEGRO aun con el sol a tope.
+///
+/// Subset documentado (idéntico al de `lserver` con `lighting.enabled`): la
+/// propagación NO cruza bloques (los bordes se oscurecen; entre bloques =
+/// fase 6). Determinista (mismo pool de rayon que el mallado).
+fn light_all(world: &mut WorldState) {
+    let positions = world.map().sorted_positions();
+    for pos in positions {
+        let Ok(block) = world.map().get_block(pos) else {
+            continue;
+        };
+        let Ok(mut guard) = block.write() else {
+            continue;
+        };
+        llight::propagate_light(&mut guard, world.contents());
+    }
 }
 
 /// Mundo solo nuevo y generado (atajo de conveniencia: [`WorldState::new`] +
@@ -538,6 +568,49 @@ mod tests {
             hit.is_some(),
             "el tap desde el spawn {spawn:?} debe alcanzar el suelo (reach {})",
             crate::ray::MAX_REACH
+        );
+    }
+
+    #[test]
+    fn solo_world_is_lit_before_meshing() {
+        // Fix del terreno negro (smoke del emulador, 2026-12-19): tras
+        // generate_solo_world, (1) el aire sobre la superficie del spawn
+        // lleva luz diurna en param1 y (2) alguna malla hornea vértices con
+        // luz > 0 (sin esto el shader pinta el terreno negro aun con sol).
+        let world = generate_solo_world();
+        let gen = generator();
+        let (x, z) = SPAWN_XZ;
+        let surface = i32::from(gen.surface_height(x, z));
+
+        // (1) El nodo de aire SOBRE la superficie de la columna (x, z).
+        let above = surface + 1;
+        let chunk = V3S::new(
+            x.div_euclid(i32::from(MAP_BLOCK_SIZE)) as i16,
+            above.div_euclid(i32::from(MAP_BLOCK_SIZE)) as i16,
+            z.div_euclid(i32::from(MAP_BLOCK_SIZE)) as i16,
+        );
+        let block = world.map().get_block(chunk).expect("columna generada");
+        let guard = block.read().expect("lock de lectura");
+        let node = guard
+            .get_node(V3S::new(
+                x.rem_euclid(i32::from(MAP_BLOCK_SIZE)) as i16,
+                above.rem_euclid(i32::from(MAP_BLOCK_SIZE)) as i16,
+                z.rem_euclid(i32::from(MAP_BLOCK_SIZE)) as i16,
+            ))
+            .expect("coordenada local válida");
+        assert_ne!(
+            node.param1 & 0x0f,
+            0,
+            "el aire sobre la superficie debe llevar luz diurna (h={surface})"
+        );
+        drop(guard);
+
+        // (2) Algún vértice del registro CPU tiene luz > 0.
+        assert!(
+            world
+                .meshes()
+                .any(|(_, mesh)| mesh.vertices.iter().any(|vertex| vertex.light > 0)),
+            "ninguna malla tiene vértices con luz (bug del terreno negro)"
         );
     }
 }

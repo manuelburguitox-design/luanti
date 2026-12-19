@@ -53,8 +53,10 @@
 //! }
 //! block.set_node(V3S::new(8, 8, 8), MapNode::new(NodeId(2))).unwrap();
 //!
-//! // Nadie es opaco: las 6 caras del nodo de piedra se emiten.
-//! let mesh = mesh_block(&block, &contents, &|_x, _y, _z| false);
+//! // Nadie es opaco: las 6 caras del nodo de piedra se emiten. La luz de
+//! // las caras sale del nodo vecino (aquí: todo oscuro, el doctest solo
+//! // verifica geometría).
+//! let mesh = mesh_block(&block, &contents, &|_x, _y, _z| false, &|_x, _y, _z| 0);
 //! assert_eq!(mesh.vertex_count(), 24); // 6 caras × 4 vértices
 //! assert_eq!(mesh.index_count(), 36); // 6 caras × 6 índices
 //! ```

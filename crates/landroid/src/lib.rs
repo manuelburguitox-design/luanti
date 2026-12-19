@@ -116,6 +116,10 @@
 pub mod boot;
 /// Máquina de estados de los controles táctiles (pura).
 pub mod controls;
+/// Perfil del dispositivo (propiedades del sistema Android vía FFI del NDK)
+/// para el diagnóstico a distancia (Gate 0). La parte pura (formateo) se
+/// testea en host; la lectura real solo compila en Android.
+pub mod device_info;
 /// Logger de diagnóstico a archivo (`/sdcard/Download/luanti-log.txt`): la
 /// app se diagnostica a sí misma sin adb (rutas inyectables para tests).
 pub mod diag;
@@ -169,6 +173,30 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
 
     use app::App;
 
+    // Gate 0 (diagnóstico a distancia): hook de pánico ANTES que nada — un
+    // pánico de Rust (cualquier crate: winit, wgpu, lrender, el propio app)
+    // queda escrito en el archivo de diagnóstico con su ubicación exacta.
+    // En Android el stderr nativo no llega a logcat, así que este hook es la
+    // UNica vía de ver un pánico sin adb. No se paniquea dentro del hook
+    // (diag::log recupera veneno de mutex por contrato).
+    std::panic::set_hook(Box::new(|info| {
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<payload no legible>".to_string()
+        };
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_else(|| "<ubicación desconocida>".to_string());
+        diag::log(format!(
+            "PANIC (pánico de Rust, app no controlada): {payload} en {location}"
+        ));
+        diag::flush();
+    }));
+
     // NB: android_main puede llamarse varias veces si la Activity se destruye
     // y recrea; el subscriber de tracing solo se inicializa UNA vez (una
     // segunda llamada pánico — mismo workaround que el ejemplo known-good).
@@ -197,6 +225,13 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         env!("CARGO_PKG_NAME"),
         env!("CARGO_PKG_VERSION")
     ));
+    // Gate 0: perfil del dispositivo (modelo/SoC/Android/ABI) ANTES de
+    // cualquier intento GPU — correlaciona cualquier crash con el driver
+    // concreto del dispositivo sin necesidad de adb.
+    match device_info::profile() {
+        Some(profile) => diag::log(format!("device profile: {profile}")),
+        None => diag::log("device profile: unavailable (sin propiedades legibles)"),
+    }
     diag::flush();
 
     // El EventLoop solo puede crearse una vez por proceso (winit 0.30); si

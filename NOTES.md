@@ -972,6 +972,104 @@ quimera. Regla futura: antes de relanzar un agente "muerto", confirmar con
 señales más fuertes (entrega pendiente + sin procesos + sin escritura >30 min)
 y preferir orquestar snapshots propios en vez de duplicar agentes.
 
+## 2026-12-19 — Fase 7a: gates de verificación + 4 fixes reales (crash del teléfono cazado)
+
+El propietario probó el APK 7.1 MB (md5 8a65a21b, master 5991b1c) en su LAVA
+LZX407: **sigue crasheando, sin dibujar nada**. Sesión nueva en el Codespace
+(reemplazó a la del teléfono); el propietario autorizó probar todo lo necesario
+y pidió un APK limpio y confirmado. Se ejecutó el plan de gates acordado.
+
+**Gate 1 (`tools/check-apk.sh`, nuevo):** checklist automático de empaquetado
+comparado contra el APK oficial (`luanti-5.18.1-arm64-v8a.apk`, GitHub
+releases). Resultado: nuestro APK es **idéntico en lo que importa** (abi
+arm64-v8a, .so Deflated, zipalign 4+páginas, firma v1-v4, ELF AArch64 DYN con
+DT_NEEDED solo de libs del sistema) → el crash NO era empaquetado. El script
+queda en `tools/` y se reejecuta en cada APK final.
+
+**Gate 2 (debug en el Codespace + oficial en CI):** el Codespace tiene `/dev/kvm`
+(con `sudo chmod 666`: el usuario no está en el grupo kvm) → emulador
+`android-31;google_apis;x86_64` headless (swiftshader_indirect) + el APK arm64
+corriendo vía la traducción ARM→x86 del image. El emulador **replicó el crash**
+y cazar 4 bugs reales:
+
+1. **Crash replicado**: `wgpu error: Validation Error` → **pánico** del handler
+   default de wgpu (`default_error_handler(err) -> !`,
+   wgpu-core-31.0.1 src/error.rs:191-194). Causa en el emulador: el adapter
+   Vulkan SwiftShader "Subzero" reporta `max_buffer_size = 0` (bug del driver:
+   wgpu-hal vulkan/adapter.rs:1703-1707 toma `maintenance_4.max_buffer_size`
+   tal cual) → el device clamp-ado permite buffers de 0 B →
+   `create_buffer('uniforms', 128 B)` falla → pánico → muerte.
+   **Fix A**: `lrender` instala un handler de errores **no fatal**
+   (`device.on_uncaptured_error`, justo tras `request_device`): los errores de
+   validación se loguean y wgpu devuelve recursos inválidos — la app sobrevive
+   (política loguear-y-degradar aplicada también a wgpu).
+2. **GLES primero**: el cliente Android OFICIAL de Luanti enlaza solo
+   `libGLESv2`/`libGLESv1_CM` (verificado en su APK) y un SIGSEGV nativo del
+   driver Vulkan (sospechoso #1: MTK mt6765) mata el proceso antes de que el
+   fallback por `Err` pueda correr. **Fix B**: instance primario = solo GLES
+   (el adapter GLES de wgpu-hal hardcodea `max_buffer_size: i32::MAX`, sano —
+   verificado en el emulador); fallback = Vulkan+GLES. En el teléfono esto
+   evita tocar el driver Vulkan roto de entrada.
+3. **El crash real del teléfono — `COPY_DST` faltante**: los buffers
+   `chunk-vertices`/`chunk-indices` de `lrender` se creaban solo con
+   `VERTEX`/`INDEX`, pero `queue.write_buffer` exige `COPY_DST`
+   (`validate_write_buffer_impl` → `check_usage(COPY_DST)`,
+   wgpu-core src/device/queue.rs:1027). En el master (APK del teléfono, SIN el
+   handler no-fatal del fix A) cada subida de chunk era un Validation Error →
+   pánico → **crash después del bootstrap**: exactamente "no dibujó nada y
+   crasheó". En el emulador (con fix A) el terreno nunca subía. **Fix C**:
+   `VERTEX | COPY_DST` e `INDEX | COPY_DST` en ambos buffers.
+4. **Terreno negro aun con sol — la luz de las caras**: `lmesh` hornéaba la luz
+   del nodo SÓLIDO que porta la cara (`node_light(node.param1)`), pero en el
+   modelo de luz de Luanti/`llight` los nodos opacos NUNCA llevan luz
+   (`propagate_light` los deja en `param1 = 0`; la luz solar vive en
+   aire/agua) → `light = 0` → `shaded = max(sun, AMBIENT) * ao * 0 = 0` →
+   negro con el sol a tope. Upstream ilumina cada cara con el nodo al que la
+   cara mira (`src/client/mapblock_mesh.cpp`). **Fix D (dos partes)**:
+   (a) `mesh_block`/`mesh_blocks_parallel` reciben `neighbor_light_at`
+   (contrato documentado: luz del vecino mirado, nibble diurno de su param1;
+   `WorldState::mesh_chunk` lo resuelve en la réplica con adyacencia cruzada);
+   (b) el modo solo corre `llight::propagate_light` sobre los bloques generados
+   antes del mallado (`solo::light_all`, mismo paso que lserver con
+   `lighting.enabled`). Tests: lmesh reescrito (la luz del sólido ya no se
+   filtra; los vecinos mandan), landroid `solo_world_is_lit_before_meshing`.
+
+**Gate 0 (diagnóstico a distancia, nuevo):** (a) `landroid::device_info` —
+perfil del dispositivo (`__system_property_get` vía FFI del NDK, sin JNI;
+formateo puro testeable en host) logueado en las primeras líneas del archivo
+de diagnóstico; (b) **hook de pánico** en `android_main` (los pánicoS de Rust
+quedan escritos con ubicación — en Android el stderr nativo no llega a
+logcat); (c) **sondeo de adapter** antes de cada intento de bootstrap
+(nombre/driver/backend/límites clave: el que delata un `max_buffer_size = 0`).
+Cualquier crash futuro queda localizado en una etapa exacta sin adb.
+
+**Evidencia del emulador (Gate 2 debug):** app viva + enfocada, `first frame
+rendered`, taps → `tap: edit V3S { x: 8, y: 39, z: 5 } content=10` (raycast
+contra el terreno + edición), ciclo Suspended/Resumed con re-bootstrap, 0
+errores wgpu en logcat, y captura con cielo celeste + horizonte + terreno
+iluminado (revisada visualmente por el orquestador). quirk del emulador
+aprendido y documentado en el job de CI: `hide_error_dialogs=1`,
+`immersive_mode_confirmations=confirmed` (el diálogo "Viewing full screen"
+roba el foco) y `appops set ... MANAGE_EXTERNAL_STORAGE allow` (el logger de
+diagnóstico necesita el permiso; en el teléfono se concede una vez en Ajustes).
+
+**Gate 2 oficial (CI):** job `android-emulator-smoke` en `.github/workflows/ci.yml`
+— manual (sdkmanager + avdmanager + emulator headless; la action vieja
+`reactivecirculator/android-emulator-runner` murió), `needs: android-apk`
+(reusa el APK), ubuntu-latest (4 vCPU/16 GB, KVM real), system image
+android-31 cacheado, verificación estática (pid vivo + logcat sin
+FATAL/RustPanic/"Validation Error"/"wgpu error" + "first frame rendered" en el
+log de diagnóstico del dispositivo) y evidencia siempre subida (screenshot,
+logcat app+completo, luanti-log.txt, emulator.log). Puerta dura: sin CI verde
+no se entrega APK.
+
+**Lecciones:** (1) el handler default de wgpu PANIFICA — cualquier lib que envuelva
+wgpu debe instalar su handler; (2) "el driver reporta X" puede ser mentira
+(SwiftShader Subzero: max_buffer_size 0) — los gates de verificación en
+emulador cazan lo que la revisión no; (3) la luz de las caras en voxel engines
+vive en el nodo VECINO mirado, no en el sólido — portar el modelo de luz
+completo, no solo su almacenamiento.
+
 ## Flujo de compilación (decisión del propietario, 2026-12-17)
 
 Modo elegido para los agentes de implementación (a partir de la ola 2 de la
