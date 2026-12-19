@@ -67,7 +67,9 @@ pub mod serialization;
 pub mod timers;
 
 pub use block::{MapBlock, MapNode};
-pub use content::{ContentDefinition, ContentDefinitions, DrawType};
+pub use content::{
+    ContentDefinition, ContentDefinitions, DrawType, DEFAULT_COLOR, DEFAULT_HARDNESS,
+};
 pub use error::{Error, Result};
 pub use map::Map;
 pub use metadata::NodeMetadata;

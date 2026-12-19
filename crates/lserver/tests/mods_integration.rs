@@ -450,3 +450,85 @@ return {{
     server.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 6. API DE CONTENIDO (ola A1): un mod declara contenido en `mod.toml`; el
+/// servidor lo registra al arrancar y lo sincroniza al cliente con
+/// `TOCLIENT_CONTENTS_SYNC`. El cliente expone el registro en `contents()`,
+/// con color, dureza, drawtype y drops. Sin contenido de mods NO se envía el
+/// frame (el registro de worldgen ya coincide en ambos extremos).
+#[tokio::test]
+async fn mod_content_is_synced_to_the_client() {
+    let dir = std::env::temp_dir().join("lserver-mods-content-sync-test");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mod_dir = dir.join("gems");
+    std::fs::create_dir_all(&mod_dir).expect("crear directorio del mod");
+    std::fs::write(
+        mod_dir.join("mod.toml"),
+        r##"name = "gems"
+scripts = []
+
+[contents.ruby]
+description = "Bloque de gema roja"
+color = "#e0344e"
+hardness = 2.5
+light_source = 3
+drawtype = "Glasslike"
+
+[contents.crystal]
+color = "#aaddff"
+drops = "ruby"
+"##,
+    )
+    .expect("escribir mod.toml con contenido");
+
+    let server = TestServer::spawn(dir.clone()).await;
+    let mut client = connect_client(server.addr, Duration::from_secs(20)).await;
+
+    // El sync viaja justo DESPUÉS del handshake (connect solo espera
+    // LOGIN_OK/INIT2); se lee como cualquier otro mensaje y se aplica al
+    // registro local del cliente.
+    let mut saw_sync = false;
+    for _ in 0..32 {
+        let msg = timeout(IO_TIMEOUT, client.read_message())
+            .await
+            .expect("timeout esperando el sync de contenidos")
+            .expect("lectura del sync");
+        client.apply_message(&msg).expect("aplicar mensaje");
+        if matches!(msg, ServerMessage::ContentsSync(_)) {
+            saw_sync = true;
+            break;
+        }
+    }
+    assert!(
+        saw_sync,
+        "el servidor debe sincronizar el contenido del mod"
+    );
+
+    let contents = client.contents();
+    let (ruby_id, ruby) = contents
+        .find_by_name("ruby")
+        .expect("el contenido del mod debe estar sincronizado");
+    assert_eq!(ruby.name, "ruby");
+    assert_eq!(ruby.description, "Bloque de gema roja");
+    assert_eq!(ruby.color, [0xe0, 0x34, 0x4e]);
+    assert!((ruby.hardness - 2.5).abs() < 1e-6);
+    assert_eq!(ruby.light_source, 3);
+    assert_eq!(ruby.drawtype, lmap::DrawType::Glasslike);
+
+    let (crystal_id, crystal) = contents
+        .find_by_name("crystal")
+        .expect("el segundo contenido del mod debe estar sincronizado");
+    assert_eq!(crystal.drops, Some(ruby_id), "drop por nombre resuelto");
+    assert_ne!(crystal_id, ruby_id);
+    assert_eq!(crystal.drawtype, lmap::DrawType::Solid);
+
+    // El contenido de worldgen también viaja en el snapshot.
+    assert!(
+        contents.find_by_name("stone").is_some(),
+        "el snapshot incluye el registro completo"
+    );
+
+    client.close();
+    server.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

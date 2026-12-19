@@ -969,6 +969,17 @@ impl ApplicationHandler<AppEvent> for App {
                 self.daynight = Some(time);
                 self.apply_daynight_settings();
             }
+            AppEvent::ContentsSync(entries) => {
+                let added = self.world.apply_contents_sync(&entries);
+                if added > 0 {
+                    self.flush_dirty_meshes();
+                }
+                diag::log(format!(
+                    "contents sync: {} entries, {added} new, total {}",
+                    entries.len(),
+                    self.world.contents().len()
+                ));
+            }
         }
         // Cualquier evento pide un frame (el bucle ya se auto-sostiene, pero
         // tras un suspend el primer frame debe llegar sí o sí).

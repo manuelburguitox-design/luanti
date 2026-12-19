@@ -153,15 +153,16 @@
 use std::sync::{RwLock, RwLockWriteGuard};
 use std::time::Duration;
 
-use lcore::{MAP_BLOCK_SIZE, V3S};
-use lmap::{Map, MapBlock, MapNode};
+use lcore::{NodeId, MAP_BLOCK_SIZE, V3S};
+use lmap::{ContentDefinition, ContentDefinitions, DrawType, Map, MapBlock, MapNode};
 use lnet::{
     command_name, decode_frame, encode_frame, ToClientAccessDenied, ToClientAddNode,
-    ToClientAuthAccept, ToClientBlockData, ToClientHello, ToClientInventory, ToClientRemoveNode,
-    ToServerChatMessage, ToServerCraftRequest, ToServerEditNode, ToServerInit, ToServerInit2,
-    ToServerInventoryMove, ToServerInventoryRequest, ToServerLogin, AUTH_MECHANISM_NONE,
-    TOSERVER_CHAT_MESSAGE, TOSERVER_CRAFT_REQUEST, TOSERVER_EDIT_NODE, TOSERVER_INIT,
-    TOSERVER_INIT2, TOSERVER_INVENTORY_MOVE, TOSERVER_INVENTORY_REQUEST, TOSERVER_LOGIN,
+    ToClientAuthAccept, ToClientBlockData, ToClientContentsSync, ToClientHello, ToClientInventory,
+    ToClientRemoveNode, ToServerChatMessage, ToServerCraftRequest, ToServerEditNode, ToServerInit,
+    ToServerInit2, ToServerInventoryMove, ToServerInventoryRequest, ToServerLogin,
+    AUTH_MECHANISM_NONE, TOSERVER_CHAT_MESSAGE, TOSERVER_CRAFT_REQUEST, TOSERVER_EDIT_NODE,
+    TOSERVER_INIT, TOSERVER_INIT2, TOSERVER_INVENTORY_MOVE, TOSERVER_INVENTORY_REQUEST,
+    TOSERVER_LOGIN,
 };
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
@@ -172,6 +173,48 @@ use crate::config::{
 use crate::error::{Error, Result};
 use crate::framing;
 use crate::message::ServerMessage;
+
+/// Convierte una entrada de cable [`lnet::ContentEntry`] (del snapshot
+/// `TOCLIENT_CONTENTS_SYNC`, ola A1) en la definición de `lmap`.
+///
+/// `drawtype` desconocido se degrada a [`DrawType::Solid`] (mismo criterio
+/// seguro que `lserver::mods`); `light_source` se clamp a 14 (`LIGHT_MAX`).
+fn definition_from_entry(entry: &lnet::ContentEntry) -> ContentDefinition {
+    ContentDefinition {
+        name: entry.name.clone(),
+        description: entry.description.clone(),
+        solid: entry.solid,
+        walkable: entry.walkable,
+        pointable: entry.pointable,
+        diggable: entry.diggable,
+        drawtype: DrawType::from_name(&entry.drawtype).unwrap_or(DrawType::Solid),
+        light_source: entry.light_source.min(14),
+        color: entry.color,
+        hardness: entry.hardness,
+        drops: entry.drops.map(NodeId),
+    }
+}
+
+/// Aplica un snapshot de contenidos al registro local (ola A1): cada entrada
+/// se registra bajo `entry.id`; las que chocan por id o por nombre se saltan
+/// (el registro del cliente coincide con el del servidor al arrancar).
+/// Devuelve cuántas se añadieron.
+fn apply_contents_sync(contents: &mut ContentDefinitions, sync: &ToClientContentsSync) -> usize {
+    let mut added = 0usize;
+    for entry in &sync.entries {
+        let id = NodeId(entry.id);
+        if contents.contains(id) || contents.find_by_name(&entry.name).is_some() {
+            continue;
+        }
+        match contents.register(id, definition_from_entry(entry)) {
+            Ok(()) => added += 1,
+            Err(err) => {
+                warn!(id = entry.id, name = %entry.name, %err, "contenido del sync ignorado");
+            }
+        }
+    }
+    added
+}
 
 /// Bloquea un bloque del mapa para escritura, recuperándose de un veneno.
 ///
@@ -399,6 +442,10 @@ pub struct Client {
     /// privado `record_session_state`), como el username autenticado y la
     /// hora del día.
     inventory: Option<ToClientInventory>,
+    /// Registro de contenidos sincronizado del servidor
+    /// (`TOCLIENT_CONTENTS_SYNC`, ola A1). Vacío hasta el primer sync; lo
+    /// puebla `record_session_state` al decodificar el frame.
+    contents: ContentDefinitions,
 }
 
 impl Client {
@@ -472,6 +519,7 @@ impl Client {
             authenticated_username: None,
             daynight_time: None,
             inventory: None,
+            contents: ContentDefinitions::new(),
         };
 
         // Etapa 1: TOSERVER_INIT (compresión 0 = NETPROTO_COMPRESSION_NONE;
@@ -722,6 +770,15 @@ impl Client {
                     "TOCLIENT_INVENTORY recibido; snapshot de inventario registrado"
                 );
             }
+            ServerMessage::ContentsSync(sync) => {
+                let added = apply_contents_sync(&mut self.contents, sync);
+                debug!(
+                    entries = sync.entries.len(),
+                    added,
+                    total = self.contents.len(),
+                    "TOCLIENT_CONTENTS_SYNC recibido; registro de contenidos actualizado"
+                );
+            }
             _ => {}
         }
     }
@@ -767,6 +824,15 @@ impl Client {
     /// decodificar el frame (no depende de [`Client::apply_message`]).
     pub fn inventory(&self) -> Option<&ToClientInventory> {
         self.inventory.as_ref()
+    }
+
+    /// Registro de contenidos sincronizado del servidor (ola A1, API de
+    /// contenido): poblado por [`TOCLIENT_CONTENTS_SYNC`](lnet::TOCLIENT_CONTENTS_SYNC)
+    /// al decodificar el frame (no depende de [`Client::apply_message`]).
+    /// Incluye el contenido de worldgen y los contenidos declarados por mods
+    /// (`mod.toml`), con su color, dureza, drops y drawtype.
+    pub fn contents(&self) -> &ContentDefinitions {
+        &self.contents
     }
 
     /// Aplica un mensaje del servidor al mundo local.
@@ -875,6 +941,16 @@ impl Client {
                 debug!(
                     entries = snapshot.entries.len(),
                     "TOCLIENT_INVENTORY recibido; snapshot ya registrado al decodificarse (no afecta al Map)"
+                );
+                Ok(())
+            }
+            ServerMessage::ContentsSync(sync) => {
+                // Ola A1: el registro ya lo aplicó record_session_state al
+                // decodificarse; no toca el Map.
+                debug!(
+                    entries = sync.entries.len(),
+                    total = self.contents.len(),
+                    "TOCLIENT_CONTENTS_SYNC recibido; registro de contenidos ya aplicado (no afecta al Map)"
                 );
                 Ok(())
             }
@@ -1175,6 +1251,7 @@ mod tests {
             authenticated_username: None,
             daynight_time: None,
             inventory: None,
+            contents: ContentDefinitions::new(),
         }
     }
 

@@ -1146,6 +1146,68 @@ alineación a 4 (y no existe Uint8x3) — el layout de GPU no es el de lmesh;
 test funcional de botones (tap → edición en el log) verifica HUD y render sin
 necesitar ver la imagen.
 
+## 2026-12-19 — Higiene: eliminados 4 archivos untracked de lrender (refactor muerto)
+
+Tras la directiva de la API de contenido, el propietario pidió investigar los 4
+archivos untracked de `crates/lrender/src/` (`error.rs`, `math.rs`,
+`settings.rs`, `uniforms.rs`, 707 líneas en total, fuera de master desde el
+18-dic 03:11). Investigación: son un **refactor interrumpido** (sesión de
+agentes que murió antes de integrarlos en `lib.rs`): duplican —y quedaron
+POR DETRÁS de— el código actual de `gpu.rs`/`camera.rs`:
+
+- `error.rs`: enum `Error` sin las variantes de surface de 7a
+  (SurfaceOutdated/Lost/Validation) ni el contexto del bootstrap actual.
+- `math.rs`: `Mat4`/`mat_mul`/`transform_clip` duplican `camera.rs`
+  (que ya re-exporta `Mat4`/`transform_point`).
+- `settings.rs`: `RenderSettings` con API VIEJA (`clear_color`,
+  `base_color: [f32;3]`, niebla near/far) — anterior al blanco de 7b y al
+  layout actual.
+- `uniforms.rs`: `UNIFORM_BYTES = 112` con layout viejo (sun/fog sueltos) —
+  anterior al uniform de 128 bytes actual (params vec4 + fog_range vec2).
+
+Nadie los referenciaba (ni `lib.rs` ni ningún crate). **Decisión: ELIMINADOS**
+(no integrados): integrarlos sería retroceder a APIs obsoletas; la motivación
+legítima (partir el `gpu.rs` de ~55 KB en módulos) queda como refactor
+independiente futuro SOBRE el código actual, no sobre estos duplicados.
+
+## 2026-12-19 — Ola A1: API de contenido (registro desde mods + sync al cliente)
+
+Primera ola de la ruta crítica de la "API con poder total" (directiva del
+propietario 2026-12-19). El diagnosticó que `lmods` no podía registrar nodos:
+ahora los mods declaran contenido en `mod.toml` y el motor lo registra y lo
+sincroniza a los clientes. Decisiones:
+
+- **`lmap`**: `ContentDefinition` gana `hardness: f32` y `drops: Option<NodeId>`
+  (subset de `groups`/drops de upstream; sin herramientas). Por `f32` el
+  struct pierde `Eq` (documentado). `DrawType::as_name`/`from_name` dan un
+  nombre de cable único (snake_case) para el protocolo y los manifiestos.
+  `ContentDefinitions::ids()`/`find_by_name()` (sin exponer el `HashMap`).
+- **`lmods`**: `[contents.<name>]` en `mod.toml` con `ContentSpec`
+  (`color` hex, dureza, banderas, `drawtype`, `drops`, `light_source`);
+  validación estricta (color `#rrggbb`, dureza finita ≥ 0, luz ≤ 14, nombres
+  seguros) y `load_manifests()` tolerante (barrido separado de las VMs, para
+  registrar contenido ANTES de compartir el registro con los clientes).
+- **`lserver`**: `register_mod_contents` (ola A1) hace dos pasadas: pre-asigna
+  ids (`max+1`) para poder resolver `drops` con referencias hacia delante,
+  luego registra las definiciones. Política: nombre duplicado → primero gana;
+  drawtype desconocido → `Solid`; sin mods → arranque igual que antes.
+- **Cable**: `TOCLIENT_CONTENTS_SYNC` (`EXTENSION_BASE + 11`, extensión propia;
+  no existe upstream —allí las nodedefs viajan en el FORMSPEC del handshake—)
+  con `ContentEntry` (tipos planos; `drawtype` como nombre, `drops` como id).
+  Se envía tras login y antes del streaming. **Solo si los mods declararon
+  contenido**: sin él el registro del cliente ya es el de `lworldgen` y un
+  frame extra rompería el orden del cable de las fases 1-6 (verificado: los
+  17 tests de integración que leían el primer frame tras INIT2 fallaron con
+  el frame incondicional; la condición los deja intactos y el test nuevo
+  `mod_content_is_synced_to_the_client` cubre el camino con mods).
+- **`lclient` / `landroid`**: decodifican el frame, aplican las entradas
+  (saltan duplicados por id/nombre) y exponen `contents()`; landroid re-malla
+  los chunks cargados si el sync añadió contenido (colores de mods).
+
+Verificación local (Codespace): `cargo check --workspace --all-targets`,
+`cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`
+y `cargo test --workspace --no-fail-fast` → **todos verdes** (393 tests en 29 suites, 1 ignorado).
+
 ## Flujo de compilación (decisión del propietario, 2026-12-17)
 
 Modo elegido para los agentes de implementación (a partir de la ola 2 de la

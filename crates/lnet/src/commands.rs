@@ -499,6 +499,27 @@ pub const TOSERVER_CRAFT_REQUEST: u16 = EXTENSION_BASE + 9;
 /// estándar; la lectura no crea inventarios).
 pub const TOSERVER_INVENTORY_REQUEST: u16 = EXTENSION_BASE + 10;
 
+/// `TOCLIENT_CONTENTS_SYNC` — snapshot del registro de contenidos del
+/// servidor (servidor → cliente). Subset propio de la API de contenido (ola
+/// A1 de la directiva del propietario 2026-12-19).
+///
+/// Id de extensión: [`EXTENSION_BASE`] + 11. **No existe en el Luanti
+/// upstream**: allí las node definitions viajan en el FORMSPEC del handshake
+/// (y el cliente oficial es C++ con su propio serializador); este subset
+/// Rust↔Rust manda el registro como payload bincode explícito
+/// ([`crate::ToClientContentsSync`] con [`crate::ContentEntry`]).
+///
+/// Semántica: el servidor lo envía al conectar cada cliente (después del
+/// auth-accept y ANTES del streaming de bloques): el cliente aplica las
+/// entradas a SU registro de contenidos (mismo proceso de nombre: una
+/// entrada cuyo nombre ya existe se salta — el registro de worldgen del
+/// cliente coincide con el del servidor) y a partir de ahí puede mallar/dibujar
+/// el contenido de mods con su color propio. El contenido se registra al
+/// arrancar el servidor (manifiestos de mods, `lserver::mods::
+/// register_mod_contents`), así que el snapshot es estable por sesión
+/// (subset v1: cambios de contenido requieren reiniciar).
+pub const TOCLIENT_CONTENTS_SYNC: u16 = EXTENSION_BASE + 11;
+
 /// Devuelve un nombre legible de `cmd` para debugging y logs.
 ///
 /// Cubre los ids definidos en este módulo; un id desconocido devuelve
@@ -524,6 +545,7 @@ pub fn command_name(cmd: u16) -> &'static str {
         TOSERVER_INVENTORY_MOVE => "TOSERVER_INVENTORY_MOVE",
         TOSERVER_CRAFT_REQUEST => "TOSERVER_CRAFT_REQUEST",
         TOSERVER_INVENTORY_REQUEST => "TOSERVER_INVENTORY_REQUEST",
+        TOCLIENT_CONTENTS_SYNC => "TOCLIENT_CONTENTS_SYNC",
         _ => "UNKNOWN",
     }
 }

@@ -1,5 +1,19 @@
 # RESUME — sesión nueva del orquestador (LECTURA OBLIGATORIA AL ARRANCAR)
 
+## ACTUALIZACIÓN 2026-12-19 (sesión hy4) — OLA A1 TERMINADA LOCALMENTE
+- Se retomó el working tree sin commitear de la Ola A (18 archivos) y se completó el cable de contenido: `DrawType::as_name/from_name`, `hardness`/`drops` en `ContentDefinition`, `ContentEntry`/`TOCLIENT_CONTENTS_SYNC`, `ContentSpec` en `mod.toml`, `register_mod_contents`, sync en `lclient`/`landroid`.
+- Hallazgo: el sync incondicional rompía 17 tests de integración (orden de frames tras INIT2). Fix: enviar el sync SOLO si los mods declararon contenido; test full-stack nuevo `mod_content_is_synced_to_the_client` cubre ese camino.
+- Verificación local: `cargo check`, `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --no-fail-fast` → 393 tests verdes.
+- Estado: master `18f39440e` sin cambios; Ola A1 commiteada en rama `wip/ola-a1-contenido`, pendiente de CI/merge/release (ver NOTES.md "Ola A1").
+- SIGUIENTE: Ola A2 — lmods en modo solo Android + hooks de generación (biomas/cuevas/árboles/estructuras) + eventos de gameplay, inventario/crafteo y controles por datos; después Ola B (física/entidades), Ola C (visual/shaders), juego por defecto Luau, SRP-6a/TLS, APK final.
+
+## ACTUALIZACIÓN 2026-12-19 10:58 UTC — corte por 429 y cambio a modelo gratis
+- La sesión anterior (qwen/NVIDIA) trabajó la Ola A hasta 07:25 UTC; NVIDIA devolvió 429 persistente (cuenta). El disco se llenó (127 MB); se liberaron ~11 GB (borrado /workspaces/luanti-target/debug y emulador local).
+- Hay cambios SIN COMMITEAR de la Ola A en el working tree (10 archivos, ~833 líneas: lmap content/lib, lmods manifest/registry, lnet commands/messages, lserver mods/server, lworldgen terrain, NOTES.md). Handoff: ~/handoff_olaA.md; parche: ~/wip_olaA_0711.patch.
+- Modelo cambiado a opencode/deepseek-v4.1-flash-free (gratis, verificado). Watchdog en tmux watchdog con auto-continue tras ERROR y sesión nueva si muere.
+- Siguiente: continuar la Ola A desde el working tree (cable de contenido: DrawType/ContentEntry/TOCLIENT_CONTENTS_SYNC, aplicar en cliente/landroid), commit en wip, CI, merge, release; luego resto de olas/fases según ~/directiva_total.txt.
+
+
 Eres el orquestador del proyecto de migración de Luanti a Rust. Esta sesión
 vive en el **GitHub Codespace** (`/workspaces/luanti`) — reemplazó a la sesión
 del teléfono el 2026-12-18 (decisión del propietario: el teléfono no debe

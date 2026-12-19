@@ -22,6 +22,7 @@ lmesh = { path = "../lmesh" }
 lmap = { path = "../lmap" }
 lcore = { path = "../lcore" }
 lclient = { path = "../lclient" }
+lnet = { path = "../lnet" }
 lworldgen = { path = "../lworldgen" }
 # Iluminación solar del mundo solo (fix del terreno negro 2026-12-19):
 # `propagate_light` escribe la luz diurna en param1 antes del mallado, igual

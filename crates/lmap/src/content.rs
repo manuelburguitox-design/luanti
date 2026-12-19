@@ -77,6 +77,61 @@ pub enum DrawType {
     PlantlikeRooted,
 }
 
+impl DrawType {
+    /// Nombre de cable (snake_case, estilo Luanti: `"solid"`,
+    /// `"glasslike_framed"`...). Lo usa el sync de contenidos
+    /// (`TOCLIENT_CONTENTS_SYNC`, ola A1) y los manifiestos de mods.
+    #[must_use]
+    pub const fn as_name(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::Air => "air",
+            Self::Simple => "simple",
+            Self::Fluid => "fluid",
+            Self::Flowing => "flowing",
+            Self::Glasslike => "glasslike",
+            Self::AllFaces => "allfaces",
+            Self::Torchlike => "torchlike",
+            Self::Signlike => "signlike",
+            Self::Plantlike => "plantlike",
+            Self::Fencelike => "fencelike",
+            Self::Raillike => "raillike",
+            Self::Nodebox => "nodebox",
+            Self::GlasslikeFramed => "glasslike_framed",
+            Self::Firelike => "firelike",
+            Self::Mesh => "mesh",
+            Self::PlantlikeRooted => "plantlike_rooted",
+        }
+    }
+
+    /// Parsea desde su nombre de cable (case-insensitive; acepta también los
+    /// nombres serde de variante `"Solid"`, `"GlasslikeFramed"`...).
+    /// `None` si el nombre es desconocido.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "solid" => Self::Solid,
+            "air" => Self::Air,
+            "simple" => Self::Simple,
+            "fluid" => Self::Fluid,
+            "flowing" => Self::Flowing,
+            "glasslike" => Self::Glasslike,
+            "allfaces" => Self::AllFaces,
+            "torchlike" => Self::Torchlike,
+            "signlike" => Self::Signlike,
+            "plantlike" => Self::Plantlike,
+            "fencelike" => Self::Fencelike,
+            "raillike" => Self::Raillike,
+            "nodebox" => Self::Nodebox,
+            "glasslike_framed" => Self::GlasslikeFramed,
+            "firelike" => Self::Firelike,
+            "mesh" => Self::Mesh,
+            "plantlike_rooted" => Self::PlantlikeRooted,
+            _ => return None,
+        })
+    }
+}
+
 /// Definición de las propiedades de un contenido, subset del
 /// `ContentFeatures` de Luanti (`src/nodedef.h` upstream).
 ///
@@ -88,7 +143,9 @@ pub enum DrawType {
 /// Nota: upstream no tiene un campo `solid` explícito — la solidez se deriva
 /// de `walkable` y de las cajas de colisión —; se incluye aquí porque el
 /// contrato lo pide.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+// SIN `Eq`: la dureza es `f32` (ola A1) y `f32` no es `Eq` (NaN).
+// `PartialEq` basta para las aserciones y comparaciones del código.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ContentDefinition {
     /// Nombre interno del contenido (campo `name` de `ContentFeatures`),
     /// p. ej. `"stone"`. La cadena vacía significa "nodo sin definir".
@@ -118,6 +175,20 @@ pub struct ContentDefinition {
     /// Cuantizado a u8 (no f32) para conservar el `Eq` del struct y casar
     /// exacto con el layout de vértice de la GPU.
     pub color: [u8; 3],
+    /// Segundos que tarda en romperse a mano (API de contenido, ola A1 de la
+    /// directiva del propietario 2026-12-19). Subset documentado de la
+    /// `hardness`/`groups.{crumbly,snappy,...}` de Luanti: un solo número
+    /// (sin herramientas ni multiplicadores). Con `diggable = false` el
+    /// contenido es irrompible independentemente de la dureza. El consumo
+    /// (tiempo real de cavar con el raycast del frontend) llega con la ola
+    /// de gameplay; de momento es dato de registro + cable.
+    pub hardness: f32,
+    /// Qué contenido suelta al romperse (ola A1): `None` = suelta el mismo
+    /// contenido (default razonable); `Some(id)` = suelta ese contenido.
+    /// Subset: el inventario de drops lo consume la ola de gameplay
+    /// (eventos `on_dig` + inventarios); de momento es dato de registro +
+    /// cable (los mods ya pueden declararlo).
+    pub drops: Option<NodeId>,
 }
 
 /// Color por defecto de un contenido sin color propio: gris neutro
@@ -128,7 +199,8 @@ pub const DEFAULT_COLOR: [u8; 3] = [153, 153, 153];
 
 impl Default for ContentDefinition {
     /// Definición vacía: sin nombre ni descripción, banderas a `false`,
-    /// [`DrawType::Solid`], sin luz y [`DEFAULT_COLOR`].
+    /// [`DrawType::Solid`], sin luz, [`DEFAULT_COLOR`], dureza 1.0 s y sin
+    /// drop declarado (suelta el mismo contenido).
     fn default() -> Self {
         Self {
             name: String::new(),
@@ -140,9 +212,15 @@ impl Default for ContentDefinition {
             drawtype: DrawType::Solid,
             light_source: 0,
             color: DEFAULT_COLOR,
+            hardness: DEFAULT_HARDNESS,
+            drops: None,
         }
     }
 }
+
+/// Dureza por defecto de un contenido sin dureza propia: 1.0 segundo (una
+/// referencia "piedra suave" para contenidos registrados a mano).
+pub const DEFAULT_HARDNESS: f32 = 1.0;
 
 impl ContentDefinition {
     /// Crea una definición con `name`, `description` y `drawtype`; el resto
@@ -217,6 +295,24 @@ impl ContentDefinitions {
     /// ¿No hay ningún contenido registrado?
     pub fn is_empty(&self) -> bool {
         self.definitions.is_empty()
+    }
+
+    /// Todos los ids registrados, en orden arbitrario (el registro es un
+    /// `HashMap`). Sirve para asignar ids nuevos (`max(ids) + 1`, ola A1 de
+    /// contenido desde mods) sin exponer el mapa interno.
+    pub fn ids(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.definitions.keys().copied()
+    }
+
+    /// Definición registrada bajo `name` (búsqueda lineal: los registros son
+    /// del orden de decenas de entradas). `None` si ningún contenido tiene
+    /// ese nombre. Lo usan el sync de contenidos al cliente (saltar
+    /// duplicados por nombre) y la resolución de `drops` por nombre.
+    pub fn find_by_name(&self, name: &str) -> Option<(NodeId, &ContentDefinition)> {
+        self.definitions
+            .iter()
+            .find(|(_, definition)| definition.name == name)
+            .map(|(id, definition)| (*id, definition))
     }
 
     /// Registro con algunos contenidos básicos de prueba (air, stone, dirt,
@@ -303,12 +399,47 @@ mod tests {
             drawtype: DrawType::Solid,
             light_source: 0,
             color: DEFAULT_COLOR,
+            hardness: DEFAULT_HARDNESS,
+            drops: None,
         };
         defs.register(NodeId(2), stone.clone()).unwrap();
         assert_eq!(defs.get(NodeId(2)).unwrap(), &stone);
         assert!(defs.contains(NodeId(2)));
         assert!(!defs.contains(NodeId(3)));
         assert_eq!(defs.len(), 1);
+    }
+
+    #[test]
+    fn ids_and_find_by_name_support_mod_registration() {
+        // Ola A1 (registro de contenido desde mods): ids() para asignar
+        // nuevos ids (max+1) y find_by_name para el sync al cliente
+        // (duplicados por nombre) y la resolución de drops.
+        let mut defs = ContentDefinitions::new();
+        defs.register(
+            NodeId(10),
+            ContentDefinition::new("grass", "Grass", DrawType::Solid),
+        )
+        .unwrap();
+        defs.register(
+            NodeId(16),
+            ContentDefinition {
+                hardness: 2.5,
+                drops: Some(NodeId(10)),
+                ..ContentDefinition::new("mod:block", "Mod Block", DrawType::Solid)
+            },
+        )
+        .unwrap();
+
+        let mut ids: Vec<u16> = defs.ids().map(|id| id.0).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![10, 16]);
+        assert_eq!(defs.ids().map(|id| id.0).max(), Some(16));
+
+        let (id, def) = defs.find_by_name("mod:block").unwrap();
+        assert_eq!(id.0, 16);
+        assert!((def.hardness - 2.5).abs() < 1e-6);
+        assert_eq!(def.drops, Some(NodeId(10)));
+        assert!(defs.find_by_name("nope").is_none());
     }
 
     #[test]

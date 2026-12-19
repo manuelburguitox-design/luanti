@@ -17,10 +17,11 @@ use std::fmt;
 
 use lnet::{
     command_name, decode_message, ToClientAccessDenied, ToClientAddNode, ToClientAuthAccept,
-    ToClientBlockData, ToClientChatMessage, ToClientHello, ToClientInventory, ToClientLoginOk,
-    ToClientRemoveNode, ToClientTimeOfDay, TOCLIENT_ACCESS_DENIED, TOCLIENT_ADDNODE,
-    TOCLIENT_AUTH_ACCEPT, TOCLIENT_BLOCKDATA, TOCLIENT_CHAT_MESSAGE, TOCLIENT_HELLO,
-    TOCLIENT_INVENTORY, TOCLIENT_LOGIN_OK, TOCLIENT_REMOVENODE, TOCLIENT_TIME_OF_DAY,
+    ToClientBlockData, ToClientChatMessage, ToClientContentsSync, ToClientHello, ToClientInventory,
+    ToClientLoginOk, ToClientRemoveNode, ToClientTimeOfDay, TOCLIENT_ACCESS_DENIED,
+    TOCLIENT_ADDNODE, TOCLIENT_AUTH_ACCEPT, TOCLIENT_BLOCKDATA, TOCLIENT_CHAT_MESSAGE,
+    TOCLIENT_CONTENTS_SYNC, TOCLIENT_HELLO, TOCLIENT_INVENTORY, TOCLIENT_LOGIN_OK,
+    TOCLIENT_REMOVENODE, TOCLIENT_TIME_OF_DAY,
 };
 
 use crate::error::{Error, Result};
@@ -80,6 +81,13 @@ pub enum ServerMessage {
     /// otro). Este cliente lo registra en
     /// [`Client::inventory`](crate::Client::inventory) al recibirlo.
     Inventory(ToClientInventory),
+    /// `TOCLIENT_CONTENTS_SYNC` (`EXTENSION_BASE + 11`, extensión propia de
+    /// la ola A1 — API de contenido): snapshot del registro de contenidos
+    /// del servidor (`id` + definición plana; ver [`lnet::ContentEntry`]).
+    /// El cliente lo aplica a su registro local al decodificarlo
+    /// (`record_session_state`) y lo expone en
+    /// [`Client::contents()`](crate::Client::contents).
+    ContentsSync(ToClientContentsSync),
     /// Id de comando fuera del subset de las fases 1-6. El payload NO se
     /// decodifica: [`ServerMessage::decode`] devuelve la variante con el id
     /// crudo y quien llama decide (loguear y seguir, o cerrar).
@@ -132,6 +140,9 @@ impl ServerMessage {
             TOCLIENT_INVENTORY => ServerMessage::Inventory(
                 decode_message(payload).map_err(|e| invalid_payload(cmd, e))?,
             ),
+            TOCLIENT_CONTENTS_SYNC => ServerMessage::ContentsSync(
+                decode_message(payload).map_err(|e| invalid_payload(cmd, e))?,
+            ),
             other => return Ok(ServerMessage::Unknown(other)),
         };
         Ok(msg)
@@ -165,6 +176,7 @@ impl fmt::Display for ServerMessage {
             Self::LoginOk(_) => f.write_str("TOCLIENT_LOGIN_OK"),
             Self::TimeOfDay(_) => f.write_str("TOCLIENT_TIME_OF_DAY"),
             Self::Inventory(_) => f.write_str("TOCLIENT_INVENTORY"),
+            Self::ContentsSync(_) => f.write_str("TOCLIENT_CONTENTS_SYNC"),
             Self::Unknown(cmd) => write!(f, "UNKNOWN({cmd:#06x})"),
         }
     }

@@ -80,6 +80,14 @@ pub const WATER_COLOR: [u8; 3] = [64, 112, 214];
 /// Color plano del bedrock (gris oscuro).
 pub const BEDROCK_COLOR: [u8; 3] = [70, 70, 70];
 
+/// Dureza (segundos a mano) de la piedra: la más dura del terreno base
+/// (ola A1 de contenido; subset de la hardness de Luanti —un solo número).
+pub const STONE_HARDNESS: f32 = 1.5;
+/// Dureza de la tierra (más blanda que la piedra).
+pub const DIRT_HARDNESS: f32 = 0.5;
+/// Dureza del césped (la más blanda del terreno base).
+pub const GRASS_HARDNESS: f32 = 0.6;
+
 /// Registra en `defs` los seis contenidos que genera [`TerrainGenerator`],
 /// con nombres `"air"`, `"stone"`, `"dirt"`, `"grass"`, `"water"` y
 /// `"bedrock"`.
@@ -116,6 +124,7 @@ pub fn register_contents(defs: &mut ContentDefinitions) -> lmap::Result<()> {
             pointable: true,
             diggable: true,
             color: STONE_COLOR,
+            hardness: STONE_HARDNESS,
             ..ContentDefinition::new("stone", "Stone", DrawType::Solid)
         },
     )?;
@@ -127,6 +136,7 @@ pub fn register_contents(defs: &mut ContentDefinitions) -> lmap::Result<()> {
             pointable: true,
             diggable: true,
             color: DIRT_COLOR,
+            hardness: DIRT_HARDNESS,
             ..ContentDefinition::new("dirt", "Dirt", DrawType::Solid)
         },
     )?;
@@ -138,6 +148,10 @@ pub fn register_contents(defs: &mut ContentDefinitions) -> lmap::Result<()> {
             pointable: true,
             diggable: true,
             color: GRASS_COLOR,
+            hardness: GRASS_HARDNESS,
+            // El césped suelta tierra al romperse (como upstream); el resto
+            // de contenidos sueltan a sí mismos (drops = None, default).
+            drops: Some(ID_DIRT),
             ..ContentDefinition::new("grass", "Grass", DrawType::Solid)
         },
     )?;
@@ -146,6 +160,8 @@ pub fn register_contents(defs: &mut ContentDefinitions) -> lmap::Result<()> {
         ContentDefinition {
             pointable: true,
             color: WATER_COLOR,
+            // Agua: no cavable (diggable = false); dureza 0 (no aplica).
+            hardness: 0.0,
             ..ContentDefinition::new("water", "Water", DrawType::Fluid)
         },
     )?;
@@ -157,6 +173,8 @@ pub fn register_contents(defs: &mut ContentDefinitions) -> lmap::Result<()> {
             pointable: true,
             diggable: false,
             color: BEDROCK_COLOR,
+            // Bedrock irrompible (diggable = false); dureza 0 (no aplica).
+            hardness: 0.0,
             ..ContentDefinition::new("bedrock", "Bedrock", DrawType::Solid)
         },
     )?;

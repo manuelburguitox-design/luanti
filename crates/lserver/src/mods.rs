@@ -120,6 +120,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use lcore::{NodeId, V3S};
+use lmap::{ContentDefinition, ContentDefinitions, DrawType};
 use lmods::api::{ModCommand, ModEvent, ModQuery, ModQueryResult};
 use lmods::luau::LuauRuntime;
 use lmods::manifest::Capability;
@@ -735,9 +736,236 @@ fn drain_and_execute(registry: &mut ModRegistry, host: &ServerHost) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// API de contenido (ola A1): contenido declarado por mods en mod.toml
+// ---------------------------------------------------------------------------
+
+/// Parsea un drawtype por nombre (case-insensitive; nombres de cable de
+/// [`DrawType::from_name`]). Desconocido → `None` (el llamador degrada a
+/// `Solid` con warning: el contenido existe, se dibuja como cubo sólido).
+fn parse_drawtype(name: &str) -> Option<DrawType> {
+    DrawType::from_name(name)
+}
+
+/// Registra en `contents` el contenido DECLARADO por los mods de `mods_dir`
+/// (API de contenido, ola A1 de la directiva del propietario 2026-12-19).
+///
+/// Se llama UNA vez al arrancar ([`crate::Inner::new`]), ANTES de compartir
+/// el registro (`Arc<ContentDefinitions>`) y de que conecte ningún cliente:
+/// el sync `TOCLIENT_CONTENTS_SYNC` manda el registro completo al conectar,
+/// así que todo lo registrado aquí viaja a todos. Subset v1 documentado:
+/// estático por sesión (cambiar el contenido requiere reiniciar; el registro
+/// dinámico en runtime es una ola posterior).
+///
+/// Política (nunca falla el arranque por mods — misma política que el hilo
+/// de mods): nombre duplicado (worldgen o mod anterior) → primero gana +
+/// warning; drawtype desconocido → `Solid` + warning; `drops` irreconciliable
+/// → `None` (suelta el mismo contenido) + warning; ids agotados (u16) → para
+/// el barrido + warning.
+///
+/// Devuelve cuántos contenidos se registraron.
+pub(crate) fn register_mod_contents(
+    contents: &mut ContentDefinitions,
+    mods_dir: &std::path::Path,
+) -> usize {
+    let manifests = lmods::registry::load_manifests(mods_dir);
+    if manifests.is_empty() {
+        return 0;
+    }
+
+    // Passe 0: preasignar ids a TODO el contenido de mods (orden
+    // determinista: manifiestos por nombre, contenidos por BTreeMap =
+    // nombre). El pre-mapa permite resolver `drops` con referencias
+    // hacia delante (un contenido puede soltar otro declarado más abajo).
+    let mut next_id: u32 = contents
+        .ids()
+        .map(|id| u32::from(id.0))
+        .max()
+        .map(|max| max + 1)
+        .unwrap_or(1);
+    let mut mod_id_by_name: HashMap<String, NodeId> = HashMap::new();
+    let mut planned: Vec<(NodeId, String, lmods::manifest::ContentSpec)> = Vec::new();
+    for manifest in &manifests {
+        for (name, spec) in &manifest.contents {
+            if contents.find_by_name(name).is_some() || mod_id_by_name.contains_key(name) {
+                warn!(
+                    mod = %manifest.name,
+                    content = %name,
+                    "contenido duplicado; se ignora (primera gana)"
+                );
+                continue;
+            }
+            let Ok(id_u16) = u16::try_from(next_id) else {
+                warn!("ids de contenido agotados (u16); el resto del contenido de mods se ignora");
+                break;
+            };
+            let id = NodeId(id_u16);
+            next_id += 1;
+            mod_id_by_name.insert(name.clone(), id);
+            planned.push((id, name.clone(), spec.clone()));
+        }
+    }
+
+    // Passe 1: registrar cada definición (drops resuelto contra el registro
+    // existente + el pre-mapa de mods).
+    let mut registered = 0usize;
+    for (id, name, spec) in &planned {
+        let drops = spec.drops.as_deref().and_then(|drops_name| {
+            contents
+                .find_by_name(drops_name)
+                .map(|(drops_id, _)| drops_id)
+                .or_else(|| mod_id_by_name.get(drops_name).copied())
+                .or_else(|| {
+                    warn!(
+                        content = %name,
+                        drops = %drops_name,
+                        "drop con nombre irreconciliable; el contenido soltará el mismo"
+                    );
+                    None
+                })
+        });
+        let drawtype = match spec.drawtype.as_deref() {
+            Some(drawtype) => match parse_drawtype(drawtype) {
+                Some(parsed) => parsed,
+                None => {
+                    warn!(
+                        content = %name,
+                        drawtype = %drawtype,
+                        "drawtype desconocido; se degrada a Solid"
+                    );
+                    DrawType::Solid
+                }
+            },
+            None => DrawType::Solid,
+        };
+        let definition = ContentDefinition {
+            name: name.clone(),
+            description: spec.description.clone(),
+            solid: spec.solid,
+            walkable: spec.walkable,
+            pointable: spec.pointable,
+            diggable: spec.diggable,
+            drawtype,
+            light_source: spec.light_source.min(llight::LIGHT_MAX),
+            color: spec.parsed_color().unwrap_or(lmap::DEFAULT_COLOR),
+            hardness: spec.hardness,
+            drops,
+        };
+        match contents.register(*id, definition) {
+            Ok(()) => registered += 1,
+            Err(err) => {
+                // Inalcanzable con el pre-asignado (ids nuevos), pero el
+                // registro manda: se loguea y se continúa (nunca pánico).
+                warn!(content = %name, %err, "no se pudo registrar el contenido de mod");
+            }
+        }
+    }
+    if registered > 0 {
+        info!(count = registered, "contenido de mods registrado");
+    }
+    registered
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn register_mod_contents_registers_declared_content_with_drops() {
+        // API de contenido (ola A1): dos mods declaran contenido; el drop
+        // de ruby apunta a glass (referencia HACIA ADELANTE: resuelta por el
+        // pre-mapa de ids) y un "stone" duplicado cede al de worldgen.
+        let dir = std::env::temp_dir().join("lserver-mods-content-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("aaa")).expect("dir aaa");
+        std::fs::write(
+            dir.join("aaa/mod.toml"),
+            r##"name = "aaa"
+scripts = []
+
+[contents.ruby]
+description = "Red gem"
+color = "#e0344e"
+hardness = 2.0
+drops = "glass"
+light_source = 3
+"##,
+        )
+        .expect("write aaa");
+        std::fs::create_dir_all(dir.join("zzz")).expect("dir zzz");
+        std::fs::write(
+            dir.join("zzz/mod.toml"),
+            r##"name = "zzz"
+scripts = []
+
+[contents.glass]
+color = "#aaddff"
+drawtype = "glasslike"
+solid = false
+
+[contents.stone]
+color = "#ff0000"
+"##,
+        )
+        .expect("write zzz");
+
+        let mut contents = ContentDefinitions::new();
+        lworldgen::register_contents(&mut contents).expect("worldgen contents");
+        let registered = register_mod_contents(&mut contents, &dir);
+        assert_eq!(registered, 2, "ruby + glass (el stone duplicado se salta)");
+
+        // ruby: id posterior a worldgen, color/hardness/luz, drop resuelto.
+        let (ruby_id, ruby) = contents.find_by_name("ruby").expect("ruby registrado");
+        assert!(
+            ruby_id.0 > 15,
+            "id después de worldgen (10..=15): {}",
+            ruby_id.0
+        );
+        assert_eq!(ruby.color, [0xe0, 0x34, 0x4e]);
+        assert!((ruby.hardness - 2.0).abs() < 1e-6);
+        assert_eq!(ruby.light_source, 3);
+        let (glass_id, _) = contents.find_by_name("glass").expect("glass registrado");
+        assert_eq!(ruby.drops, Some(glass_id), "drop hacia delante resuelto");
+
+        // glass: Glasslike + no sólido (banderas del spec).
+        let (_, glass) = contents.find_by_name("glass").expect("glass registrado");
+        assert_eq!(glass.drawtype, DrawType::Glasslike);
+        assert!(!glass.solid);
+
+        // El "stone" duplicado: gana el de worldgen (no se pone rojo).
+        let (_, stone) = contents.find_by_name("stone").expect("stone de worldgen");
+        assert_ne!(stone.color, [0xff, 0x00, 0x00]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn register_mod_contents_missing_dir_or_broken_mods_is_safe() {
+        // Directorio ausente: no-op (el arranque nunca falla por mods).
+        let mut contents = ContentDefinitions::new();
+        lworldgen::register_contents(&mut contents).expect("worldgen contents");
+        let n = register_mod_contents(
+            &mut contents,
+            std::path::Path::new("/nonexistent-mods-dir-ola-a1"),
+        );
+        assert_eq!(n, 0);
+
+        // Mod con manifiesto roto: se salta, lo válido entra.
+        let dir = std::env::temp_dir().join("lserver-mods-content-broken");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("broken")).expect("dir broken");
+        std::fs::write(dir.join("broken/mod.toml"), "name = [unclosed").expect("write");
+        std::fs::create_dir_all(dir.join("ok")).expect("dir ok");
+        std::fs::write(
+            dir.join("ok/mod.toml"),
+            "name = \"ok\"\nscripts = []\n\n[contents.okblock]\ncolor = \"#123456\"\n",
+        )
+        .expect("write ok");
+        let n = register_mod_contents(&mut contents, &dir);
+        assert_eq!(n, 1, "solo el mod válido");
+        assert!(contents.find_by_name("okblock").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use crate::config::ServerConfig;
     use lcore::NodeId;
 

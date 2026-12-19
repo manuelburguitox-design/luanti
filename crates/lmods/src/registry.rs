@@ -319,6 +319,49 @@ impl ModRegistry {
     }
 }
 
+/// Carga SOLO los manifiestos de `dir` (sin VMs ni scripts): barrido
+/// tolerante en orden de nombre (subdirectorios con `mod.toml`, la misma
+/// convención que [`ModRegistry::load_all`]). Un mod inválido se loguea y se
+/// salta (nunca aborta el barrido; el arranque del servidor jamás falla por
+/// mods).
+///
+/// Lo usa la API de contenido (ola A1): `lserver` registra el contenido
+/// declarado por los mods ANTES de que ningún cliente conecte (el registro
+/// de contenidos es inmutable una vez compartido); el hilo de mods carga las
+/// VMs después con [`ModRegistry::load_all`].
+#[must_use]
+pub fn load_manifests(dir: &std::path::Path) -> Vec<ModManifest> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() && path.join(MANIFEST_FILE).is_file() {
+            if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names.sort();
+    for name in names {
+        let manifest_path = dir.join(&name).join(MANIFEST_FILE);
+        match std::fs::read_to_string(&manifest_path) {
+            Ok(toml) => match ModManifest::from_toml(&toml) {
+                Ok(manifest) => out.push(manifest),
+                Err(err) => {
+                    tracing::warn!(mod = %name, %err, "invalid manifest; skipping");
+                }
+            },
+            Err(err) => {
+                tracing::warn!(mod = %name, %err, "cannot read manifest; skipping");
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,6 +444,35 @@ mod tests {
             registry.unload("fantasma"),
             Err(Error::ModNotFound(_))
         ));
+    }
+
+    #[test]
+    fn load_manifests_reads_valid_mods_and_skips_broken_ones() {
+        // API de contenido (ola A1): el barrido tolerante de manifiestos que
+        // usa lserver al arrancar (registro de contenido ANTES de clientes).
+        let dir = std::env::temp_dir().join("lmods-registry-test-manifests");
+        let _ = std::fs::remove_dir_all(&dir);
+        // Mod válido CON contenido declarado.
+        std::fs::create_dir_all(dir.join("gems")).expect("dir gems");
+        std::fs::write(
+            dir.join("gems/mod.toml"),
+            "name = \"gems\"\nscripts = []\n\n[contents.ruby]\ncolor = \"#e0344e\"\nhardness = 2.0\n",
+        )
+        .expect("write manifest");
+        // Mod roto (TOML inválido): se salta, no aborta.
+        std::fs::create_dir_all(dir.join("broken")).expect("dir broken");
+        std::fs::write(dir.join("broken/mod.toml"), "name = [unclosed").expect("write broken");
+        // Subdirectorio sin mod.toml: ignorado.
+        std::fs::create_dir_all(dir.join("notamod")).expect("dir notamod");
+
+        let manifests = load_manifests(&dir);
+        assert_eq!(manifests.len(), 1, "solo el mod válido");
+        assert_eq!(manifests[0].name, "gems");
+        assert!(manifests[0].contents.contains_key("ruby"));
+
+        // Directorio ausente: vacío, sin pánico.
+        assert!(load_manifests(&dir.join("does-not-exist")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

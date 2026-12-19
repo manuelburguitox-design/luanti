@@ -103,6 +103,11 @@ pub enum AppEvent {
     Disconnected,
     /// Hora del mundo normalizada `0.0..=1.0` (`TOCLIENT_TIME_OF_DAY`).
     TimeOfDay(f32),
+    /// Snapshot del registro de contenidos del servidor
+    /// (`TOCLIENT_CONTENTS_SYNC`, ola A1): el event loop lo aplica al
+    /// [`WorldState`] (`apply_contents_sync`) para renderizar/mallar el
+    /// contenido de mods con su color.
+    ContentsSync(Vec<lnet::ContentEntry>),
 }
 
 /// Sumidero de eventos del hilo de red: en Android lo implementa
@@ -324,6 +329,9 @@ async fn read_loop(
                     }
                     ServerMessage::TimeOfDay(tod) => {
                         sink.emit(AppEvent::TimeOfDay(tod.time));
+                    }
+                    ServerMessage::ContentsSync(sync) => {
+                        sink.emit(AppEvent::ContentsSync(sync.entries.clone()));
                     }
                     ServerMessage::Denied(denied) => {
                         // El servidor expulsó al cliente: la sesión murió;

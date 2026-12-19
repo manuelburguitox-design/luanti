@@ -595,6 +595,55 @@ pub struct ToServerCraftRequest;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToServerInventoryRequest;
 
+/// Entrada de contenido del cable ([`crate::TOCLIENT_CONTENTS_SYNC`], ola
+/// A1): el subconjunto serializable de una definición de contenido
+/// (`lmap::ContentDefinition`) con tipos planos de cable.
+///
+/// Conversión (vive en los extremos, `lnet` no depende de `lmap`):
+/// `lserver` construye cada entrada desde su registro al sincronizar; el
+/// cliente reconstruye la definición (el `drawtype` viaja como nombre de
+/// cable —`lmap::DrawType::from_name`—; `drops` como id o `None`).
+///
+/// `PartialEq` sin `Eq`: `hardness` es `f32`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContentEntry {
+    /// Id del contenido en el registro del servidor.
+    pub id: u16,
+    /// Nombre interno (único; el cliente salta las entradas cuyo nombre ya
+    /// conoce).
+    pub name: String,
+    /// Descripción legible.
+    pub description: String,
+    /// Color plano rgb (sustituto v1 de texturas).
+    pub color: [u8; 3],
+    /// El contenido es sólido.
+    pub solid: bool,
+    /// El jugador puede caminar sobre el contenido.
+    pub walkable: bool,
+    /// El jugador puede apuntar al contenido.
+    pub pointable: bool,
+    /// El contenido se puede cavar.
+    pub diggable: bool,
+    /// Segundos que tarda en romperse a mano.
+    pub hardness: f32,
+    /// Id de lo que suelta al romperse; `None` = suelta el mismo contenido.
+    pub drops: Option<u16>,
+    /// Nombre de cable del drawtype (`lmap::DrawType::as_name`).
+    pub drawtype: String,
+    /// Luz emitida 0..=14.
+    pub light_source: u8,
+}
+
+/// Payload de [`crate::TOCLIENT_CONTENTS_SYNC`]: el registro de contenidos
+/// completo del servidor (todas las entradas, en orden determinista —id
+/// ascendente—; el cliente las aplica por nombre).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToClientContentsSync {
+    /// Entradas del registro (puede incluir las de worldgen: el cliente ya
+    /// las tiene y las salta por nombre).
+    pub entries: Vec<ContentEntry>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

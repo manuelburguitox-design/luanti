@@ -250,6 +250,49 @@ impl WorldState {
         }
     }
 
+    /// Aplica un snapshot de contenidos del servidor (`TOCLIENT_CONTENTS_SYNC`,
+    /// ola A1 de la API de contenido): registra las entradas cuyo id y nombre
+    /// no estén ya en el registro local (las de worldgen ya coinciden y se
+    /// saltan; los contenidos de mods entran con su color/dureza/drawtype) y
+    /// marca TODOS los chunks cargados para re-mallar si algo se añadió (el
+    /// color de los nodos ya presentes puede cambiar). Devuelve cuántos se
+    /// añadieron.
+    pub fn apply_contents_sync(&mut self, entries: &[lnet::ContentEntry]) -> usize {
+        use lmap::DrawType;
+        let mut added = 0usize;
+        for entry in entries {
+            let id = NodeId(entry.id);
+            if self.contents.contains(id) || self.contents.find_by_name(&entry.name).is_some() {
+                continue;
+            }
+            let def = ContentDefinition {
+                name: entry.name.clone(),
+                description: entry.description.clone(),
+                solid: entry.solid,
+                walkable: entry.walkable,
+                pointable: entry.pointable,
+                diggable: entry.diggable,
+                drawtype: DrawType::from_name(&entry.drawtype).unwrap_or(DrawType::Solid),
+                light_source: entry.light_source.min(14),
+                color: entry.color,
+                hardness: entry.hardness,
+                drops: entry.drops.map(NodeId),
+            };
+            match self.contents.register(id, def) {
+                Ok(()) => added += 1,
+                Err(err) => {
+                    tracing::warn!(id = entry.id, name = %entry.name, %err, "landroid: contenido del sync ignorado");
+                }
+            }
+        }
+        if added > 0 {
+            for pos in self.map.sorted_positions() {
+                self.dirty.insert(pos);
+            }
+        }
+        added
+    }
+
     /// Edición LOCAL (modo solo, [`crate::solo`]): pone `content` en la
     /// posición absoluta `pos` de la réplica y marca el chunk sucio junto
     /// con sus vecinos faciales ya cargados (el frontend re-malla solo

@@ -20,6 +20,7 @@
 //! el registro clasifica cada archivo por su extensión
 //! ([`ScriptSource`](crate::runtime::ScriptSource)).
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -169,6 +170,155 @@ pub fn validate_script_path(path: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// Valor por defecto de las banderas de un bloque "típico" (olido a piedra:
+/// sólido, transitable, apuntlable y cavable).
+fn default_true() -> bool {
+    true
+}
+
+/// Dureza por defecto de un contenido de mod sin dureza declarada: 1.0
+/// segundo (mismo valor que [`lmap`]'s default; lmods no depende de lmap,
+/// el valor se replica aquí y se documenta).
+fn default_hardness() -> f32 {
+    1.0
+}
+
+/// Parsea un color hexadecimal de manifiesto: `"#rrggbb"`, `"rrggbb"` o
+/// `"0xrrggbb"` (exactamente 6 dígitos hex). `None` si el formato no casa.
+#[must_use]
+pub fn parse_hex_color(s: &str) -> Option<[u8; 3]> {
+    let s = s.strip_prefix('#').unwrap_or(s);
+    let s = s.strip_prefix("0x").unwrap_or(s);
+    if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 3];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Valida el nombre de un contenido declarado por un mod: no vacío, ≤ 64
+/// caracteres, sin espacios ni caracteres de control. Se aceptan letras,
+/// dígitos, `_`, `-` y `:` (nombres con namespace estilo `"default:wood"`).
+fn validate_content_name(name: &str) -> std::result::Result<(), String> {
+    if name.is_empty() {
+        return Err("content name must not be empty".into());
+    }
+    if name.chars().count() > 64 {
+        return Err("content name too long (> 64 chars)".into());
+    }
+    if name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("content name must not contain whitespace or control chars".into());
+    }
+    Ok(())
+}
+
+/// Contenido declarado por un mod en `mod.toml` (API de contenido, ola A1 de
+/// la directiva del propietario 2026-12-19): el host lo registra al arrancar
+/// (ver `lserver`) y lo sincroniza a los clientes por cable
+/// (`TOCLIENT_CONTENTS_SYNC`).
+///
+/// # Ejemplo (`mod.toml`)
+///
+/// ```toml
+/// [contents.ruby]
+/// description = "Bloque de gema roja"
+/// color = "#e0344e"
+/// hardness = 2.0
+/// light_source = 3
+/// # drops = "ruby"   # omitido = suelta el mismo contenido
+/// # drawtype = "Solid"
+/// ```
+///
+/// Banderas a `true` por defecto (bloque típico sólido/cable/apuntlable/
+/// cavable); `hardness` 1.0 s; `color` gris por defecto si se omite. Subset
+/// documentado: `sound` y la transparencia fina (opaque vs translucent)
+/// llegan con sus subsistemas (audio / render de líquidos); `drawtype` acepta
+/// los nombres de variante de `lmap::DrawType` ("Solid", "Air", "Fluid",
+/// "Glasslike", ...).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, Deserialize)]
+pub struct ContentSpec {
+    /// Descripción legible (opcional; ≤ 256 caracteres).
+    #[serde(default)]
+    pub description: String,
+    /// Color hex `"#rrggbb"` (admite `"rrggbb"` / `"0xrrggbb"`); omitido =
+    /// gris neutro por defecto.
+    #[serde(default)]
+    pub color: Option<String>,
+    /// El contenido es sólido (bloquea el movimiento).
+    #[serde(default = "default_true")]
+    pub solid: bool,
+    /// El jugador puede caminar sobre el contenido.
+    #[serde(default = "default_true")]
+    pub walkable: bool,
+    /// El jugador puede apuntar al contenido.
+    #[serde(default = "default_true")]
+    pub pointable: bool,
+    /// El contenido se puede cavar.
+    #[serde(default = "default_true")]
+    pub diggable: bool,
+    /// Segundos que tarda en romperse a mano (finito ≥ 0; con `diggable =
+    /// false` es irrompible independentemente).
+    #[serde(default = "default_hardness")]
+    pub hardness: f32,
+    /// Nombre del contenido que suelta al romperse; omitido = suelta el
+    /// mismo contenido (el host lo resuelve por nombre al registrar).
+    #[serde(default)]
+    pub drops: Option<String>,
+    /// Drawtype por nombre de variante de `lmap::DrawType` (omitido =
+    /// "Solid"); lo parsea el host al registrar.
+    #[serde(default)]
+    pub drawtype: Option<String>,
+    /// Luz emitida 0..=14 (`LIGHT_MAX`).
+    #[serde(default)]
+    pub light_source: u8,
+}
+
+impl ContentSpec {
+    /// Color parseado (None = no declarado; el host aplica su default).
+    #[must_use]
+    pub fn parsed_color(&self) -> Option<[u8; 3]> {
+        self.color.as_deref().and_then(parse_hex_color)
+    }
+
+    /// Valida las invariantes del spec (color hex, dureza finita ≥ 0, luz
+    /// ≤ 14, descripción acotada, nombre de drop razonable).
+    ///
+    /// # Errors
+    ///
+    /// `Err` con el motivo (el manifiesto lo envuelve en
+    /// [`Error::InvalidManifest`]).
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.description.chars().count() > 256 {
+            return Err("description too long (> 256 chars)".into());
+        }
+        if let Some(color) = &self.color {
+            if parse_hex_color(color).is_none() {
+                return Err(format!("invalid hex color '{color}' (expected #rrggbb)"));
+            }
+        }
+        if !self.hardness.is_finite() || self.hardness < 0.0 {
+            return Err(format!(
+                "hardness must be finite and >= 0 (got {})",
+                self.hardness
+            ));
+        }
+        if self.light_source > 14 {
+            return Err(format!(
+                "light_source {} > LIGHT_MAX (14)",
+                self.light_source
+            ));
+        }
+        if let Some(drops) = &self.drops {
+            validate_content_name(drops)
+                .map_err(|reason| format!("invalid drops name: {reason}"))?;
+        }
+        Ok(())
+    }
+}
+
 /// Manifiesto de un mod, parseado desde `mod.toml`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, Deserialize)]
 pub struct ModManifest {
@@ -189,6 +339,14 @@ pub struct ModManifest {
     /// resto debe ser texto UTF-8 válido
     /// ([`ScriptSource::Luau`](crate::runtime::ScriptSource::Luau)).
     pub scripts: Vec<String>,
+    /// Contenido declarado por el mod (API de contenido, ola A1): nombre →
+    /// spec. Vacío por defecto. El host lo registra al arrancar (orden
+    /// determinista: `BTreeMap` = nombre ordenado) y lo sincroniza a los
+    /// clientes. Subset v1: estático por sesión (cambiar el contenido
+    /// requiere reiniciar; el registro dinámico en runtime llega en olas
+    /// posteriores).
+    #[serde(default)]
+    pub contents: BTreeMap<String, ContentSpec>,
 }
 
 impl ModManifest {
@@ -229,6 +387,18 @@ impl ModManifest {
                     reason: format!("duplicate script '{script}'"),
                 });
             }
+        }
+
+        // Contenido declarado (ola A1): nombre + spec válidos.
+        for (content_name, spec) in &self.contents {
+            validate_content_name(content_name).map_err(|reason| Error::InvalidManifest {
+                name: self.name.clone(),
+                reason: format!("contents '{content_name}': {reason}"),
+            })?;
+            spec.validate().map_err(|reason| Error::InvalidManifest {
+                name: self.name.clone(),
+                reason: format!("contents '{content_name}': {reason}"),
+            })?;
         }
         Ok(())
     }
@@ -280,6 +450,120 @@ scripts = ["init.luau", "helpers/utils.luau"]
         assert_eq!(m.description, "");
         assert!(m.capabilities.is_empty());
         assert!(m.scripts.is_empty());
+        // Ola A1: sin [contents.*] el mapa queda vacío.
+        assert!(m.contents.is_empty());
+    }
+
+    #[test]
+    fn manifest_with_contents_parses_with_block_defaults() {
+        let toml = r##"
+name = "gems"
+scripts = []
+
+[contents.ruby]
+description = "Bloque de gema roja"
+color = "#e0344e"
+hardness = 2.0
+light_source = 3
+"##;
+        let m = ModManifest::from_toml(toml).expect("manifest with contents");
+        assert_eq!(m.contents.len(), 1);
+        let ruby = &m.contents["ruby"];
+        assert_eq!(ruby.description, "Bloque de gema roja");
+        assert_eq!(ruby.parsed_color(), Some([0xe0, 0x34, 0x4e]));
+        assert!((ruby.hardness - 2.0).abs() < 1e-6);
+        assert_eq!(ruby.light_source, 3);
+        // Banderas de bloque típico por defecto.
+        assert!(ruby.solid && ruby.walkable && ruby.pointable && ruby.diggable);
+        assert_eq!(ruby.drops, None);
+        assert_eq!(ruby.drawtype, None);
+    }
+
+    #[test]
+    fn parse_hex_color_accepts_documented_forms() {
+        assert_eq!(parse_hex_color("#e0344e"), Some([0xe0, 0x34, 0x4e]));
+        assert_eq!(parse_hex_color("e0344e"), Some([0xe0, 0x34, 0x4e]));
+        assert_eq!(parse_hex_color("0xe0344e"), Some([0xe0, 0x34, 0x4e]));
+        assert_eq!(parse_hex_color("#000000"), Some([0, 0, 0]));
+        assert_eq!(parse_hex_color("#ffffff"), Some([255, 255, 255]));
+        // Formatos inválidos.
+        assert_eq!(parse_hex_color("#e0344"), None); // 5 dígitos
+        assert_eq!(parse_hex_color("#e0344ee"), None); // 7 dígitos
+        assert_eq!(parse_hex_color("#e034gg"), None); // no hex
+        assert_eq!(parse_hex_color("e0344e "), None); // espacio
+        assert_eq!(parse_hex_color(""), None);
+    }
+
+    #[test]
+    fn invalid_contents_are_rejected() {
+        // Color hex inválido.
+        let bad_color = r##"
+name = "gems"
+scripts = []
+[contents.ruby]
+color = "#zzzzzz"
+"##;
+        assert!(ModManifest::from_toml(bad_color).is_err());
+
+        // Dureza negativa.
+        let bad_hardness = r#"
+name = "gems"
+scripts = []
+[contents.ruby]
+hardness = -1.0
+"#;
+        assert!(ModManifest::from_toml(bad_hardness).is_err());
+
+        // Luz por encima de LIGHT_MAX.
+        let bad_light = r#"
+name = "gems"
+scripts = []
+[contents.ruby]
+light_source = 15
+"#;
+        assert!(ModManifest::from_toml(bad_light).is_err());
+
+        // Nombre de contenido con espacios.
+        let bad_name = r##"
+name = "gems"
+scripts = []
+[contents."bad name"]
+color = "#ffffff"
+"##;
+        assert!(ModManifest::from_toml(bad_name).is_err());
+
+        // Drop con nombre inválido.
+        let bad_drops = r#"
+name = "gems"
+scripts = []
+[contents.ruby]
+drops = "bad drops"
+"#;
+        assert!(ModManifest::from_toml(bad_drops).is_err());
+    }
+
+    #[test]
+    fn valid_contents_with_drawtype_and_drops_round_trip() {
+        let toml = r##"
+name = "gems"
+scripts = []
+
+[contents.glass_block]
+color = "#aaddff"
+solid = false
+diggable = true
+drops = "glass_block"
+drawtype = "Glasslike"
+hardness = 0.3
+"##;
+        let m = ModManifest::from_toml(toml).expect("valid");
+        let spec = &m.contents["glass_block"];
+        assert!(!spec.solid);
+        assert_eq!(spec.drawtype.as_deref(), Some("Glasslike"));
+        assert_eq!(spec.drops.as_deref(), Some("glass_block"));
+        // Round-trip TOML (el manifiesto se re-serializa sin perder contenido).
+        let back = ModManifest::from_toml(&m.to_toml().expect("to_toml")).expect("round trip");
+        assert_eq!(back, m);
     }
 
     #[test]

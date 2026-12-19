@@ -78,15 +78,16 @@ use lcore::{Error, NodeId, Result, MAP_BLOCK_SIZE, V3F, V3S};
 use llight::{DayNightCycle, SunlightMask};
 use lmap::{ContentDefinitions, Map, MapBlock, MapNode, NodeTimers};
 use lnet::{
-    command_name, decode_frame, decode_message, encode_frame, ToClientAccessDenied,
-    ToClientAddNode, ToClientAuthAccept, ToClientChatMessage, ToClientHello, ToClientInventory,
-    ToClientInventoryEntry, ToClientLoginOk, ToClientTimeOfDay, ToServerChatMessage,
-    ToServerEditNode, ToServerInit, ToServerInit2, ToServerInventoryMove, ToServerLogin,
-    AUTH_MECHANISM_NONE, SERVER_ACCESSDENIED_WRONG_PASSWORD, SERVER_ACCESSDENIED_WRONG_VERSION,
-    TOCLIENT_ACCESS_DENIED, TOCLIENT_ADDNODE, TOCLIENT_AUTH_ACCEPT, TOCLIENT_CHAT_MESSAGE,
-    TOCLIENT_HELLO, TOCLIENT_INVENTORY, TOCLIENT_LOGIN_OK, TOCLIENT_TIME_OF_DAY,
-    TOSERVER_CHAT_MESSAGE, TOSERVER_CRAFT_REQUEST, TOSERVER_EDIT_NODE, TOSERVER_INIT,
-    TOSERVER_INIT2, TOSERVER_INVENTORY_MOVE, TOSERVER_INVENTORY_REQUEST, TOSERVER_LOGIN,
+    command_name, decode_frame, decode_message, encode_frame, ContentEntry, ToClientAccessDenied,
+    ToClientAddNode, ToClientAuthAccept, ToClientChatMessage, ToClientContentsSync, ToClientHello,
+    ToClientInventory, ToClientInventoryEntry, ToClientLoginOk, ToClientTimeOfDay,
+    ToServerChatMessage, ToServerEditNode, ToServerInit, ToServerInit2, ToServerInventoryMove,
+    ToServerLogin, AUTH_MECHANISM_NONE, SERVER_ACCESSDENIED_WRONG_PASSWORD,
+    SERVER_ACCESSDENIED_WRONG_VERSION, TOCLIENT_ACCESS_DENIED, TOCLIENT_ADDNODE,
+    TOCLIENT_AUTH_ACCEPT, TOCLIENT_CHAT_MESSAGE, TOCLIENT_CONTENTS_SYNC, TOCLIENT_HELLO,
+    TOCLIENT_INVENTORY, TOCLIENT_LOGIN_OK, TOCLIENT_TIME_OF_DAY, TOSERVER_CHAT_MESSAGE,
+    TOSERVER_CRAFT_REQUEST, TOSERVER_EDIT_NODE, TOSERVER_INIT, TOSERVER_INIT2,
+    TOSERVER_INVENTORY_MOVE, TOSERVER_INVENTORY_REQUEST, TOSERVER_LOGIN,
 };
 use lworldgen::{TerrainGenerator, WorldGenSettings};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -202,8 +203,15 @@ pub(crate) struct Inner {
     pub(crate) map: Mutex<Map>,
     /// Generador determinista de terreno (construido con `config.seed`).
     pub(crate) gen: TerrainGenerator,
-    /// Contenidos de mundo registrados (`lworldgen::register_contents`).
+    /// Contenidos de mundo registrados (`lworldgen::register_contents`
+    /// más el contenido declarado por mods; ola A1).
     pub(crate) contents: Arc<ContentDefinitions>,
+    /// Ola A1: `true` cuando los mods declararon contenido nuevo. El sync
+    /// `TOCLIENT_CONTENTS_SYNC` solo se envía en ese caso: sin contenido de
+    /// mods el registro del cliente ( Generado con el mismo `lworldgen`) ya
+    /// coincide con el del servidor, y un frame extra rompería el orden del
+    /// cable que las pruebas y los clientes antiguos esperan tras INIT2.
+    pub(crate) has_mod_contents: bool,
     /// Señal de apagado gracioso (compartida con el loop de tick).
     pub(crate) shutdown: Arc<Notify>,
     /// Marca de shutdown ya señalizado: red de seguridad para el loop de
@@ -333,6 +341,12 @@ impl Inner {
         if let Err(err) = lworldgen::register_contents(&mut contents) {
             error!(%err, "no se pudieron registrar los contenidos de mundo");
         }
+        // Contenido DECLARADO por mods (API de contenido, ola A1): se
+        // registra AHORA — antes de compartir el registro (Arc) y de que
+        // conecte ningún cliente—, así el sync TOCLIENT_CONTENTS_SYNC
+        // (enviado al conectar) manda el registro completo. Un mods_dir
+        // ausente o mods rotos no fallan el arranque (política de mods).
+        let has_mod_contents = mods::register_mod_contents(&mut contents, &config.mods_dir) > 0;
         let settings = WorldGenSettings {
             seed: config.seed,
             ..Default::default()
@@ -345,6 +359,7 @@ impl Inner {
             map: Mutex::new(Map::new()),
             gen,
             contents: Arc::new(contents),
+            has_mod_contents,
             shutdown: Arc::new(Notify::new()),
             shutting_down: AtomicBool::new(false),
             timers: Mutex::new(NodeTimers::new()),
@@ -370,6 +385,36 @@ impl Inner {
             next_connection_id: AtomicU64::new(0),
         }
     }
+}
+
+/// Construye el payload `TOCLIENT_CONTENTS_SYNC` (ola A1, API de
+/// contenido) con TODO el registro de contenidos del servidor, en orden
+/// determinista de id ascendente. El cliente lo aplica a su registro local
+/// (salta duplicados por id/nombre).
+fn build_contents_sync(contents: &ContentDefinitions) -> ToClientContentsSync {
+    let mut ids: Vec<NodeId> = contents.ids().collect();
+    ids.sort_unstable_by_key(|id| id.0);
+    let mut entries = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Ok(def) = contents.get(id) else {
+            continue;
+        };
+        entries.push(ContentEntry {
+            id: id.0,
+            name: def.name.clone(),
+            description: def.description.clone(),
+            color: def.color,
+            solid: def.solid,
+            walkable: def.walkable,
+            pointable: def.pointable,
+            diggable: def.diggable,
+            hardness: def.hardness,
+            drops: def.drops.map(|drop| drop.0),
+            drawtype: def.drawtype.as_name().to_string(),
+            light_source: def.light_source,
+        });
+    }
+    ToClientContentsSync { entries }
 }
 
 /// Construye la resolución nombre → [`NodeId`] del registro de contenidos
@@ -1951,6 +1996,21 @@ async fn serve_client(stream: TcpStream, inner: Arc<Inner>) -> Result<()> {
     // esta conexión (el broadcast retiene los frames por suscriptor).
     let broadcast_rx = inner.broadcast.subscribe();
     let (cancel_tx, cancel_rx) = oneshot::channel();
+
+    // Ola A1 (API de contenido): sync del registro de contenidos completo al
+    // cliente (worldgen + mods), DESPUÉS del login y ANTES del streaming.
+    // Solo si los mods declararon contenido: sin él el cliente ya tiene el
+    // mismo registro de worldgen y un frame extra sería redundante (y
+    // rompería el orden del cable de las fases 1-6). Escrito directo en el
+    // socket (la bomba aún no arranca): orden determinista sync → bloques →
+    // snapshot de inventario.
+    if inner.has_mod_contents {
+        let contents_sync = encode_frame(
+            TOCLIENT_CONTENTS_SYNC,
+            &build_contents_sync(&inner.contents),
+        )?;
+        framing::write_frame(&mut writer, &contents_sync).await?;
+    }
 
     // Etapa 3: streaming del área de spawn (si está activado): generación
     // paralela + luz solar + TOCLIENT_BLOCKDATA en orden canónico. Los
