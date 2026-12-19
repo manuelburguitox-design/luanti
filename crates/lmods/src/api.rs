@@ -199,6 +199,25 @@ pub enum ModEvent {
         /// Posición del nodo cuyo timer expiró.
         pos: V3S,
     },
+    /// Se ha generado un bloque (ola A2b): el mod puede decorarlo encolando
+    /// comandos `SetNode` (con capacidad `NodeEdit`). Handler Luau:
+    /// `on_generate(x, y, z)` (posición de BLOQUE).
+    Generate {
+        /// Posición de bloque generada (coordenadas de bloque).
+        pos: V3S,
+    },
+    /// Un jugador colocó/cavó un nodo (ola A2b). Handler Luau:
+    /// `on_node_change(x, y, z, old, new, player)`.
+    NodeChange {
+        /// Posición mundial del nodo cambiado.
+        pos: V3S,
+        /// Id de contenido anterior.
+        old: u16,
+        /// Id de contenido nuevo.
+        new: u16,
+        /// Nombre del jugador autor del cambio.
+        player: String,
+    },
 }
 
 impl ModEvent {
@@ -209,6 +228,8 @@ impl ModEvent {
             Self::Shutdown => "Shutdown",
             Self::Reload => "Reload",
             Self::Timer { .. } => "Timer",
+            Self::Generate { .. } => "Generate",
+            Self::NodeChange { .. } => "NodeChange",
         }
     }
 }
@@ -303,5 +324,28 @@ mod tests {
         assert_eq!(ModEvent::Shutdown.name(), "Shutdown");
         assert_eq!(ModEvent::Reload.name(), "Reload");
         assert_eq!(ModEvent::Timer { pos: V3S::ZERO }.name(), "Timer");
+        assert_eq!(ModEvent::Generate { pos: V3S::ZERO }.name(), "Generate");
+        assert_eq!(
+            ModEvent::NodeChange {
+                pos: V3S::ZERO,
+                old: 1,
+                new: 2,
+                player: "alice".into(),
+            }
+            .name(),
+            "NodeChange"
+        );
+    }
+
+    #[test]
+    fn new_capabilities_round_trip() {
+        for capability in [Capability::Generation, Capability::NodeEvents] {
+            assert_eq!(
+                Capability::parse(capability.as_str()),
+                Ok(capability),
+                "round-trip de {capability}"
+            );
+        }
+        assert_eq!(Capability::ALL.len(), 9);
     }
 }

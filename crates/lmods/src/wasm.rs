@@ -678,6 +678,10 @@ impl ModInstance for WasmInstance {
                 &context,
                 self.budget,
             ),
+            // Ola A2b: los hooks de generación/cambio de nodo aún no tienen
+            // ABI WASM (el backend Luau los soporta). No-op seguro: el mod
+            // WASM sigue vivo y el resto de eventos funcionan igual.
+            ModEvent::Generate { .. } | ModEvent::NodeChange { .. } => Ok(()),
         }
     }
 

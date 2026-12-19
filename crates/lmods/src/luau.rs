@@ -253,6 +253,8 @@ struct ScriptHandlers {
     on_shutdown: Option<RegistryKey>,
     on_reload: Option<RegistryKey>,
     on_timer: Option<RegistryKey>,
+    on_generate: Option<RegistryKey>,
+    on_node_change: Option<RegistryKey>,
 }
 
 impl ScriptHandlers {
@@ -271,6 +273,8 @@ impl ScriptHandlers {
             ("on_shutdown", &mut self.on_shutdown),
             ("on_reload", &mut self.on_reload),
             ("on_timer", &mut self.on_timer),
+            ("on_generate", &mut self.on_generate),
+            ("on_node_change", &mut self.on_node_change),
         ];
         for (field, slot) in fields {
             let context = format!("script '{script}' handler '{field}'");
@@ -297,6 +301,8 @@ impl ScriptHandlers {
             ModEvent::Shutdown => self.on_shutdown.as_ref(),
             ModEvent::Reload => self.on_reload.as_ref(),
             ModEvent::Timer { .. } => self.on_timer.as_ref(),
+            ModEvent::Generate { .. } => self.on_generate.as_ref(),
+            ModEvent::NodeChange { .. } => self.on_node_change.as_ref(),
         }
     }
 }
@@ -547,7 +553,7 @@ impl LuauInstance {
     /// Limitación documentada: un handler que haga `coroutine.yield`
     /// termina el despacho sin error (la coroutine queda en yield); los
     /// handlers de ciclo de vida no deben ceder.
-    fn call_handler(&self, event: &ModEvent, args: (i64, i64, i64), has_pos: bool) -> Result<()> {
+    fn call_handler(&self, event: &ModEvent, args: HandlerArgs) -> Result<()> {
         let Some(key) = self.handlers.get(event) else {
             return Ok(()); // Script sin este handler: no-op.
         };
@@ -560,27 +566,60 @@ impl LuauInstance {
         let thread = function
             .into_thread()
             .map_err(|error| map_luau_error(&self.mod_name, &context, error))?;
-        if has_pos {
-            thread
-                .resume::<()>(args)
-                .map_err(|error| map_luau_error(&self.mod_name, &context, error))
-        } else {
-            thread
-                .resume::<()>(())
-                .map_err(|error| map_luau_error(&self.mod_name, &context, error))
-        }
+        let result = match args {
+            HandlerArgs::None => thread.resume::<()>(()),
+            HandlerArgs::Pos((x, y, z)) => thread.resume::<()>((x, y, z)),
+            HandlerArgs::NodeChange {
+                x,
+                y,
+                z,
+                old,
+                new,
+                player,
+            } => thread.resume::<()>((x, y, z, old, new, player)),
+        };
+        result.map_err(|error| map_luau_error(&self.mod_name, &context, error))
     }
+}
+
+/// Argumentos con los que se invoca un handler de evento (ola A2b).
+enum HandlerArgs {
+    None,
+    Pos((i64, i64, i64)),
+    NodeChange {
+        x: i64,
+        y: i64,
+        z: i64,
+        old: i64,
+        new: i64,
+        player: String,
+    },
 }
 
 impl ModInstance for LuauInstance {
     fn dispatch_event(&mut self, event: &ModEvent) -> Result<()> {
         match event {
-            ModEvent::Timer { pos } => self.call_handler(
+            ModEvent::Timer { pos } | ModEvent::Generate { pos } => self.call_handler(
                 event,
-                (i64::from(pos.x), i64::from(pos.y), i64::from(pos.z)),
-                true,
+                HandlerArgs::Pos((i64::from(pos.x), i64::from(pos.y), i64::from(pos.z))),
             ),
-            _ => self.call_handler(event, (0, 0, 0), false),
+            ModEvent::NodeChange {
+                pos,
+                old,
+                new,
+                player,
+            } => self.call_handler(
+                event,
+                HandlerArgs::NodeChange {
+                    x: i64::from(pos.x),
+                    y: i64::from(pos.y),
+                    z: i64::from(pos.z),
+                    old: i64::from(*old),
+                    new: i64::from(*new),
+                    player: player.clone(),
+                },
+            ),
+            _ => self.call_handler(event, HandlerArgs::None),
         }
     }
 

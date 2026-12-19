@@ -56,11 +56,19 @@ pub enum Capability {
     /// Solicitar el crafteo del grid de un jugador (comando `craft` del
     /// puente de gameplay; lo consume `lserver`).
     Craft,
+    /// Recibir `on_generate` cuando se generate un bloque (ola A2b): puede
+    /// encolar comandos `SetNode` para decorar el mundo. No otorga permisos
+    /// nuevos por sí sola — las escrituras siguen exigiendo `NodeEdit`.
+    Generation,
+    /// Recibir `on_node_change` cuando un jugador coloca/cava un nodo
+    /// (ola A2b): solo lectura del evento; escribir sigue exigiendo la
+    /// capacidad correspondiente.
+    NodeEvents,
 }
 
 impl Capability {
     /// Todas las capacidades en orden canónico.
-    pub const ALL: [Capability; 7] = [
+    pub const ALL: [Capability; 9] = [
         Capability::NodeRead,
         Capability::NodeEdit,
         Capability::Chat,
@@ -68,6 +76,8 @@ impl Capability {
         Capability::ServerLog,
         Capability::Inventory,
         Capability::Craft,
+        Capability::Generation,
+        Capability::NodeEvents,
     ];
 
     /// Nombre en el cable (manifiestos TOML y errores), en `snake_case`.
@@ -80,6 +90,8 @@ impl Capability {
             Self::ServerLog => "server_log",
             Self::Inventory => "inventory",
             Self::Craft => "craft",
+            Self::Generation => "generation",
+            Self::NodeEvents => "node_events",
         }
     }
 
@@ -93,6 +105,8 @@ impl Capability {
             "server_log" => Ok(Self::ServerLog),
             "inventory" => Ok(Self::Inventory),
             "craft" => Ok(Self::Craft),
+            "generation" => Ok(Self::Generation),
+            "node_events" => Ok(Self::NodeEvents),
             other => Err(format!("unknown capability '{other}'")),
         }
     }
