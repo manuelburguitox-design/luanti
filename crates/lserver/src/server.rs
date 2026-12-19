@@ -2654,11 +2654,35 @@ mod tests {
         let blocks = crate::streaming::generate_spawn_blocks(&server.inner);
         assert!(!blocks.is_empty());
 
-        // El bloque de spawn (0,0,0) es todo piedra/bedrock (wy 0..=15,
-        // h >= 24) → opaco → máscara con count 0 (ver el test del modelo de
-        // terreno en streaming.rs para la aserción completa).
+        // El bloque de spawn (0,0,0) es piedra/bedrock (wy 0..=15, h >= 24),
+        // ambos opacos. Las cuevas de la ola A2a pueden dejar aire iluminado,
+        // pero ningún nodo SÓLIDO puede recibir sol (ver el test del modelo
+        // de terreno en streaming.rs para la aserción completa).
         let mask = server.sunlight(V3S::ZERO).expect("máscara del spawn");
-        assert_eq!(mask.count(), 0);
+        let is_opaque = llight::is_opaque_from_contents(&server.inner.contents);
+        let block = {
+            let map = crate::server::lock_map(&server.inner.map);
+            map.get_block(V3S::ZERO).expect("bloque de spawn").clone()
+        };
+        let guard = block
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for ly in 0..16 {
+            for lz in 0..16 {
+                for lx in 0..16 {
+                    if mask.is_set(lx, ly, lz) {
+                        let content = guard
+                            .get_node(V3S::new(lx, ly, lz))
+                            .expect("coordenada local")
+                            .content();
+                        assert!(
+                            !is_opaque(content),
+                            "sólido {content} iluminado en el spawn"
+                        );
+                    }
+                }
+            }
+        }
         // Todas las posiciones del lote tienen máscara.
         for (pos, _) in &blocks {
             assert!(server.sunlight(*pos).is_some(), "sin máscara en {pos}");

@@ -435,13 +435,24 @@ async fn lighting_enabled_streams_lit_spawn_blocks() {
 
     assert!(!blocks.is_empty(), "el spawn debe streamearse");
 
-    // Bloques inferiores (by = 0): todo opaco → param1 = 0 en todos sus nodos.
+    // Bloques inferiores (by = 0): bedrock/stone son opacos → param1 = 0.
+    // La ola A2a talla cuevas en la piedra: el aire de una cueva puede llevar
+    // luz, pero un nodo SÓLIDO nunca debe llevarla.
+    let mut contents = lmap::ContentDefinitions::new();
+    lworldgen::register_contents(&mut contents).expect("registro de contenidos");
+    let is_opaque = llight::is_opaque_from_contents(&contents);
     for (pos, block) in &blocks {
         if pos.y == 0 {
-            assert!(
-                block.nodes().iter().all(|n| n.param1 == 0),
-                "el bloque inferior {pos} debe llegar oscuro (todo opaco)"
-            );
+            for node in block.nodes() {
+                if is_opaque(node.content()) {
+                    assert_eq!(
+                        node.param1,
+                        0,
+                        "el nodo sólido {} de {pos} debe llegar oscuro",
+                        node.content()
+                    );
+                }
+            }
         }
     }
 

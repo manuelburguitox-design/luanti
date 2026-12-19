@@ -63,6 +63,52 @@ pub const FBM_LACUNARITY: f64 = 2.0;
 /// 0.5 es el valor estándar; produce terreno suave con detalle acotado.
 pub const FBM_PERSISTENCE: f64 = 0.5;
 
+// --- Ola A2a: biomas, cuevas y decoraciones -------------------------------
+
+/// Longitud de onda base del ruido de temperatura/humedad (biomas), en nodos.
+/// Mucho mayor que la de las colinas para que los biomas formen regiones
+/// grandes y no un mosaico de manchas.
+pub const BIOME_FREQUENCY: f64 = 1.0 / 512.0;
+
+/// Umbral de temperatura por encima del cual el bioma es desierto (el ruido
+/// normalizado se reparte en `[-1, 1]`).
+pub const DESERT_TEMPERATURE: f64 = 0.28;
+
+/// Umbral de temperatura por debajo del cual el bioma es taiga (nieve).
+pub const TAIGA_TEMPERATURE: f64 = -0.35;
+
+/// Humedad mínima para que un bioma templado sea bosque (y crezcan árboles).
+pub const FOREST_HUMIDITY: f64 = 0.05;
+
+/// Frecuencia del ruido 3D de cuevas (longitud de onda ~24 nodos).
+pub const CAVE_FREQUENCY: f64 = 1.0 / 24.0;
+
+/// Umbral del ruido 3D de cuevas: valores por encima de él se tallan como
+/// aire. Cuanto mayor, menos cuevas.
+pub const CAVE_THRESHOLD: f64 = 0.28;
+
+/// Profundidad mínima bajo la superficie para tallar una cueva (evita que
+/// el techo del terreno se agujeree justo en la superficie).
+pub const CAVE_SURFACE_CLEARANCE: i64 = 3;
+
+/// Octavas del ruido de cuevas (2 = suficiente detalle, mitad de coste que
+/// el fBm del terreno).
+pub const CAVE_OCTAVES: usize = 2;
+
+/// Frecuencia con la que aparece un árbol en una columna de bosque/taiga:
+/// 1 de cada `TREE_CHANCE_DENOM` columnas (hash determinista por coordenada).
+pub const TREE_CHANCE_DENOM: u32 = 24;
+
+/// Altura del tronco de un árbol, en nodos (sobre el nodo de superficie).
+pub const TREE_TRUNK_HEIGHT: i64 = 4;
+
+/// Radio de la copa de un árbol, en nodos (esfera: `dx² + dy² + dz² <= r²`).
+pub const TREE_LEAVES_RADIUS: i64 = 2;
+
+/// Alcance horizontal máximo (nodos) desde un árbol hasta una de sus hojas;
+/// se usa para buscar los árboles que pueden tocar un bloque dado.
+pub const TREE_REACH: i64 = TREE_LEAVES_RADIUS + 1;
+
 /// Ajustes de generación de mundo de [`crate::terrain::TerrainGenerator`].
 ///
 /// Los campos son públicos y la estructura es `Copy`/comparable, para poder
@@ -114,6 +160,32 @@ const _: () = assert!(FBM_LACUNARITY > 1.0, "lacunarity debe ser > 1.0");
 const _: () = assert!(
     FBM_PERSISTENCE > 0.0 && FBM_PERSISTENCE < 1.0,
     "persistence fuera de (0, 1)"
+);
+
+// Invariantes de la ola A2a.
+const _: () = assert!(
+    BIOME_FREQUENCY > 0.0 && BIOME_FREQUENCY < FBM_FREQUENCY,
+    "los biomas deben ser regions más grandes que las colinas"
+);
+const _: () = assert!(
+    TAIGA_TEMPERATURE < DESERT_TEMPERATURE,
+    "los umbrales de temperatura deben estar ordenados"
+);
+const _: () = assert!(
+    CAVE_FREQUENCY > 0.0 && CAVE_FREQUENCY < 1.0,
+    "frecuencia de cuevas fuera de (0, 1)"
+);
+const _: () = assert!(
+    CAVE_THRESHOLD > 0.0 && CAVE_THRESHOLD < 1.0,
+    "umbral de cuevas fuera de (0, 1)"
+);
+const _: () = assert!(
+    CAVE_OCTAVES >= 1 && CAVE_OCTAVES <= FBM_OCTAVES,
+    "octavas de cuevas fuera de rango"
+);
+const _: () = assert!(
+    TREE_CHANCE_DENOM > 0 && TREE_TRUNK_HEIGHT > 0 && TREE_LEAVES_RADIUS > 0,
+    "parámetros de árboles inválidos"
 );
 
 #[cfg(test)]

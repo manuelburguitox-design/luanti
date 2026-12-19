@@ -40,9 +40,11 @@ use lmap::{ContentDefinition, ContentDefinitions, DrawType, MapBlock, MapNode};
 use noise::{Fbm, MultiFractal, NoiseFn, Perlin};
 use rayon::prelude::*;
 
+use crate::decoration::{Biome, Decorations, Tree};
 use crate::settings::{
-    WorldGenSettings, BEDROCK_MAX_WORLD_Y, DIRT_THICKNESS, FBM_FREQUENCY, FBM_LACUNARITY,
-    FBM_OCTAVES, FBM_PERSISTENCE, TERRAIN_MAX_HEIGHT, TERRAIN_MIN_HEIGHT,
+    WorldGenSettings, BEDROCK_MAX_WORLD_Y, CAVE_SURFACE_CLEARANCE, DIRT_THICKNESS, FBM_FREQUENCY,
+    FBM_LACUNARITY, FBM_OCTAVES, FBM_PERSISTENCE, TERRAIN_MAX_HEIGHT, TERRAIN_MIN_HEIGHT,
+    TREE_REACH,
 };
 
 /// Id de contenido del aire (vacío sobre el terreno).
@@ -178,6 +180,11 @@ pub fn register_contents(defs: &mut ContentDefinitions) -> lmap::Result<()> {
             ..ContentDefinition::new("bedrock", "Bedrock", DrawType::Solid)
         },
     )?;
+    // Ola A2a: arena, nieve, troncos y hojas (ids 16..=19). Se registran
+    // AQUÍ para que todos los llamadores (servidor, cliente, modo solo)
+    // tengan el mismo registro y un bloque generado siempre tenga su
+    // definición (incluidos los syncs de contenido).
+    crate::decoration::register_contents(defs)?;
     Ok(())
 }
 
@@ -216,7 +223,7 @@ fn layer_content(h: i64, wy: i64, sea_level: i64) -> NodeId {
 /// semillas consecutivas compartirían la mayoría de las octavas del fBm
 /// (`noise` siembra sus fuentes con `seed + octave`), generando mundos
 /// apenas distintos.
-fn mix_seed(seed: u64) -> u32 {
+pub(crate) fn mix_seed(seed: u64) -> u32 {
     let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -234,6 +241,7 @@ fn mix_seed(seed: u64) -> u32 {
 pub struct TerrainGenerator {
     settings: WorldGenSettings,
     fbm: Fbm<Perlin>,
+    decorations: Decorations,
 }
 
 impl TerrainGenerator {
@@ -256,6 +264,7 @@ impl TerrainGenerator {
         Self {
             settings: *settings,
             fbm,
+            decorations: Decorations::new(settings.seed),
         }
     }
 
@@ -293,12 +302,33 @@ impl TerrainGenerator {
         let base_z = pos.z as i64 * size;
         let sea_level = self.settings.sea_level as i64;
 
-        // Altura del terreno de cada columna del bloque, cacheada para no
-        // repetir el fBm por cada nodo (`heights[lz][lx]`).
+        // Altura del terreno y bioma de cada columna del bloque, cacheados
+        // para no repetir el fBm por cada nodo (`heights[lz][lx]`).
         let mut heights = [[0i64; MAP_BLOCK_SIZE as usize]; MAP_BLOCK_SIZE as usize];
+        let mut biomes = [[Biome::Plains; MAP_BLOCK_SIZE as usize]; MAP_BLOCK_SIZE as usize];
         for (lz, row) in heights.iter_mut().enumerate() {
             for (lx, cell) in row.iter_mut().enumerate() {
-                *cell = self.column_height(base_x + lx as i64, base_z + lz as i64);
+                let wx = base_x + lx as i64;
+                let wz = base_z + lz as i64;
+                *cell = self.column_height(wx, wz);
+                biomes[lz][lx] = self.decorations.biome_at(wx, wz);
+            }
+        }
+
+        // Ola A2a: anclas de árboles cuya copa puede tocar este bloque. Se
+        // buscan también en el margen de `TREE_REACH` columnas alrededor
+        // (un tronco en el bloque vecino puede meter hojas en este).
+        let mut trees: Vec<Tree> = Vec::new();
+        for wz in (base_z - TREE_REACH)..=(base_z + size + TREE_REACH) {
+            for wx in (base_x - TREE_REACH)..=(base_x + size + TREE_REACH) {
+                let biome = self.decorations.biome_at(wx, wz);
+                if !biome.has_trees() {
+                    continue;
+                }
+                let surface = self.column_height(wx, wz);
+                if let Some(tree) = self.decorations.tree_at(wx, wz, surface, biome) {
+                    trees.push(tree);
+                }
             }
         }
 
@@ -308,7 +338,43 @@ impl TerrainGenerator {
             for lz in 0..size {
                 for lx in 0..size {
                     let h = heights[lz as usize][lx as usize];
-                    let content = layer_content(h, wy, sea_level);
+                    let biome = biomes[lz as usize][lx as usize];
+                    let wx = base_x + lx;
+                    let wz = base_z + lz;
+                    let mut content = layer_content(h, wy, sea_level);
+
+                    // Superficie y subsuperficie por bioma (solo en seco:
+                    // bajo el agua manda el modelo de capas original).
+                    if h >= sea_level {
+                        if wy == h {
+                            content = match biome {
+                                Biome::Desert => crate::decoration::ID_SAND,
+                                Biome::Taiga => crate::decoration::ID_SNOW,
+                                _ => ID_GRASS,
+                            };
+                        } else if biome == Biome::Desert && wy > h - DIRT_THICKNESS {
+                            content = crate::decoration::ID_SAND;
+                        }
+                    }
+
+                    // Cuevas: solo en piedra/tierra, con techo garantizado y
+                    // nunca en bedrock ni en el agua.
+                    if matches!(content, ID_STONE | ID_DIRT)
+                        && wy > BEDROCK_MAX_WORLD_Y
+                        && wy < h - CAVE_SURFACE_CLEARANCE
+                        && self.decorations.is_cave(wx, wy, wz)
+                    {
+                        content = ID_AIR;
+                    }
+
+                    // Árboles: el tronco/las hojas ganan sobre la capa base.
+                    for tree in &trees {
+                        if let Some(tree_content) = tree.content_at(wx, wy, wz) {
+                            content = tree_content;
+                            break;
+                        }
+                    }
+
                     let local = V3S::new(lx as i16, ly as i16, lz as i16);
                     // Las coordenadas locales siempre están en 0..=15, así
                     // que `set_node` no puede fallar; se descarta el error
@@ -399,6 +465,97 @@ mod tests {
     }
 
     #[test]
+    fn caves_are_carved_in_generated_blocks() {
+        let g = gen(99);
+        let mut found = false;
+        'search: for by in 1..3 {
+            for bx in 0..4 {
+                for bz in 0..4 {
+                    let block = g.generate_block(V3S::new(bx, by, bz));
+                    for ly in 0..MAP_BLOCK_SIZE {
+                        for lz in 0..MAP_BLOCK_SIZE {
+                            for lx in 0..MAP_BLOCK_SIZE {
+                                let wy = by as i64 * MAP_BLOCK_SIZE as i64 + ly as i64;
+                                let wx = bx as i64 * MAP_BLOCK_SIZE as i64 + lx as i64;
+                                let wz = bz as i64 * MAP_BLOCK_SIZE as i64 + lz as i64;
+                                let h = g.column_height(wx, wz);
+                                let stone_depth = wy + 5 < h && wy > BEDROCK_MAX_WORLD_Y;
+                                if stone_depth && g.decorations.is_cave(wx, wy, wz) {
+                                    let local = V3S::new(lx, ly, lz);
+                                    assert_eq!(
+                                        block.get_node(local).expect("nodo").content(),
+                                        ID_AIR,
+                                        "la cueva debe tallar aire en (wx={wx},wy={wy},wz={wz})"
+                                    );
+                                    found = true;
+                                    break 'search;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found, "la semilla 99 debe producir al menos una cueva");
+    }
+
+    #[test]
+    fn trees_from_neighboring_columns_appear_in_generated_blocks() {
+        let g = gen(2026);
+        let mut tree = None;
+        'search: for z in 0..256 {
+            for x in 0..256 {
+                let biome = g.decorations.biome_at(x, z);
+                let surface = g.column_height(x, z);
+                if let Some(found) = g.decorations.tree_at(x, z, surface, biome) {
+                    tree = Some(found);
+                    break 'search;
+                }
+            }
+        }
+        let tree = tree.expect("debe aparecer un árbol en 256×256 columnas");
+        // El tronco y una hoja pueden vivir en bloques distintos del ancla.
+        let trunk = V3S::new(tree.x as i16, (tree.surface + 2) as i16, tree.z as i16);
+        let block_pos = V3S::new(
+            trunk.x.div_euclid(MAP_BLOCK_SIZE),
+            trunk.y.div_euclid(MAP_BLOCK_SIZE),
+            trunk.z.div_euclid(MAP_BLOCK_SIZE),
+        );
+        let block = g.generate_block(block_pos);
+        let local = V3S::new(
+            trunk.x.rem_euclid(MAP_BLOCK_SIZE),
+            trunk.y.rem_euclid(MAP_BLOCK_SIZE),
+            trunk.z.rem_euclid(MAP_BLOCK_SIZE),
+        );
+        assert_eq!(
+            block.get_node(local).expect("tronco").content(),
+            crate::decoration::ID_LOG
+        );
+        // Misma semilla → mismo bloque, incluso generado en paralelo.
+        let parallel = g.generate_blocks_parallel(&[block_pos]);
+        assert_eq!(
+            parallel[0]
+                .get_node(local)
+                .expect("tronco paralelo")
+                .content(),
+            crate::decoration::ID_LOG
+        );
+    }
+
+    #[test]
+    fn biomes_vary_across_the_world() {
+        let g = gen(55);
+        let mut seen = std::collections::BTreeSet::new();
+        for x in -1024..1024 {
+            seen.insert(g.decorations.biome_at(x, 0));
+        }
+        assert!(
+            seen.len() >= 2,
+            "un mundo de 2048 columnas debe tener más de un bioma: {seen:?}"
+        );
+    }
+
+    #[test]
     fn same_seed_is_deterministic() {
         let a = gen(12345);
         let b = gen(12345);
@@ -486,27 +643,41 @@ mod tests {
         let by = h.div_euclid(MAP_BLOCK_SIZE);
         let block = g.generate_block(V3S::new(0, by, 0));
         let ly = h.rem_euclid(MAP_BLOCK_SIZE);
+        let biome = g.decorations.biome_at(8, 8);
         let expected = if h < g.settings().sea_level {
             ID_DIRT
         } else {
-            ID_GRASS
+            match biome {
+                Biome::Desert => crate::decoration::ID_SAND,
+                Biome::Taiga => crate::decoration::ID_SNOW,
+                _ => ID_GRASS,
+            }
         };
         assert_eq!(
             block.get_node(V3S::new(8, ly, 8)).unwrap().content(),
             expected,
-            "superficie de la columna (8,8) con h={h}"
+            "superficie de la columna (8,8) con h={h}, bioma {biome:?}"
         );
-        // Debajo de la superficie siempre hay tierra (wy = h - 1).
+        // Debajo de la superficie hay tierra (arena en desiertos). Las
+        // cuevas empiezan a 3 nodos de profundidad, así que no afectan.
         if ly > 0 {
-            assert_eq!(
-                block.get_node(V3S::new(8, ly - 1, 8)).unwrap().content(),
+            let below_content = block.get_node(V3S::new(8, ly - 1, 8)).unwrap().content();
+            let expected_below = if biome == Biome::Desert {
+                crate::decoration::ID_SAND
+            } else {
                 ID_DIRT
-            );
+            };
+            assert_eq!(below_content, expected_below);
         }
-        // Encima de la superficie: aire (o agua si la columna es baja).
+        // Encima de la superficie: aire/agua, o parte de un árbol.
         if ly < MAP_BLOCK_SIZE - 1 {
             let above = block.get_node(V3S::new(8, ly + 1, 8)).unwrap().content();
-            assert!(above == ID_AIR || above == ID_WATER);
+            assert!(
+                above == ID_AIR
+                    || above == ID_WATER
+                    || above == crate::decoration::ID_LOG
+                    || above == crate::decoration::ID_LEAVES
+            );
         }
     }
 
@@ -599,7 +770,8 @@ mod tests {
     fn register_contents_registers_the_six_nodes() {
         let mut defs = ContentDefinitions::new();
         register_contents(&mut defs).unwrap();
-        assert_eq!(defs.len(), 6);
+        // Seis de terreno + cuatro de decoraciones (ola A2a).
+        assert_eq!(defs.len(), 10);
         assert_eq!(defs.get(ID_AIR).unwrap().name, "air");
         assert_eq!(defs.get(ID_STONE).unwrap().name, "stone");
         assert_eq!(defs.get(ID_DIRT).unwrap().name, "dirt");

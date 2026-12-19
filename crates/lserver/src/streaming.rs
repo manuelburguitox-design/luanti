@@ -616,11 +616,11 @@ mod tests {
     /// Iluminación del área de spawn (fase 3), aserciones estables según el
     /// modelo de `lworldgen` (cualquier semilla):
     ///
-    /// * El bloque `by = 0` de cada columna cubre `wy` 0..=15: todo es
-    ///   bedrock (`wy <= 3`) o stone (`wy < h - 4`, con `h >= 24` ⇒
-    ///   `h - 4 >= 20 > 15`). Ambos contenidos son sólidos ⇒ opacos según
-    ///   [`llight::is_opaque_from_contents`] ⇒ el barrido solar de la
-    ///   columna corta en el primer nodo: máscara con `count == 0`.
+    /// * El bloque `by = 0` de cada columna cubre `wy` 0..=15: bedrock
+    ///   (`wy <= 3`) o stone (con `h >= 24`). Ambos son opacos según
+    ///   [`llight::is_opaque_from_contents`]; la ola A2a talla cuevas en la
+    ///   piedra, así que el barrido solar puede iluminar el aire de una
+    ///   cueva, pero NUNCA un nodo sólido (eso es lo que se verifica).
     /// * En el bloque tope de cada columna, el nodo justo encima de la
     ///   superficie de la esquina (`wy = h + 1`, local `y = h % 16 + 1`) es
     ///   aire (columna seca) o agua (columna baja; en el subset de `llight`
@@ -635,15 +635,43 @@ mod tests {
 
         let sunlight = lock_sunlight(&inner.sunlight);
         for (bx, bz) in spawn_columns(radius) {
-            // Bloque inferior: todo bedrock/stone → cero nodos iluminados.
+            // Bloque inferior: bedrock/stone son opacos ⇒ NO pueden recibir
+            // sol. La ola A2a talla cuevas en la piedra, así que el bloque ya
+            // no es necesariamente todo oscuro: lo que importa es que todo
+            // nodo iluminado sea aire de cueva (nunca un sólido).
+            let bottom_pos = V3S::new(bx, 0, bz);
             let bottom = sunlight
-                .get(&V3S::new(bx, 0, bz))
+                .get(&bottom_pos)
                 .unwrap_or_else(|| panic!("sin máscara en ({bx}, 0, {bz})"));
-            assert_eq!(
-                bottom.count(),
-                0,
-                "bloque by=0 de ({bx},{bz}) debe ser oscuro"
-            );
+            let is_opaque = llight::is_opaque_from_contents(&inner.contents);
+            let block = {
+                let map = inner
+                    .map
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                map.get_block(bottom_pos)
+                    .unwrap_or_else(|_| panic!("sin bloque en {bottom_pos}"))
+                    .clone()
+            };
+            let guard = block
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for ly in 0..16 {
+                for lz in 0..16 {
+                    for lx in 0..16 {
+                        if bottom.is_set(lx, ly, lz) {
+                            let content = guard
+                                .get_node(V3S::new(lx, ly, lz))
+                                .expect("coordenada local")
+                                .content();
+                            assert!(
+                                !is_opaque(content),
+                                "un nodo sólido de {bottom_pos} recibió sol: {content}"
+                            );
+                        }
+                    }
+                }
+            }
 
             // Bloque tope: luz sobre la superficie de la esquina (local (0,0)).
             let h = i32::from(inner.gen.surface_height(
@@ -681,15 +709,24 @@ mod tests {
         let blocks = generate_spawn_blocks(&inner);
         assert!(!blocks.is_empty());
 
-        // Bloques inferiores (by = 0): todo opaco → param1 = 0.
+        // Bloques inferiores (by = 0): los sólidos son opacos → param1 = 0.
+        // Las cuevas de la ola A2a pueden dejar aire iluminado, pero jamás
+        // un nodo sólido con luz.
+        let is_opaque = llight::is_opaque_from_contents(&inner.contents);
         for (pos, block) in &blocks {
             if pos.y != 0 {
                 continue;
             }
-            assert!(
-                read_block(block).nodes().iter().all(|n| n.param1 == 0),
-                "el bloque inferior {pos} debe quedar oscuro (todo opaco)"
-            );
+            for node in read_block(block).nodes() {
+                if is_opaque(node.content()) {
+                    assert_eq!(
+                        node.param1,
+                        0,
+                        "el sólido {} de {pos} debe quedar oscuro",
+                        node.content()
+                    );
+                }
+            }
         }
 
         // Bloque tope de la columna (0,0): el nodo sobre la superficie de la
@@ -705,13 +742,23 @@ mod tests {
                 .find(|(p, _)| *p == V3S::new(0, top, 0))
                 .map(|(_, b)| Arc::clone(b))
                 .expect("el lote incluye el bloque tope de la columna (0,0)");
-            let node = read_block(&block)
+            let guard = read_block(&block);
+            let node = guard
                 .get_node(V3S::new(0, local_surface as i16 + 1, 0))
                 .expect("coordenada local válida");
-            assert_ne!(
-                node.param1, 0,
-                "el nodo sobre la superficie de la columna (0,0) debe llevar luz (h={h})"
-            );
+            if is_opaque(node.content()) {
+                // Un árbol de la ola A2a puede ocupar ese nodo con madera/
+                // hojas opacas: el bloque debe tener luz en algún otro nodo.
+                assert!(
+                    guard.nodes().iter().any(|n| n.param1 != 0),
+                    "el bloque tope debe tener algún nodo iluminado (h={h})"
+                );
+            } else {
+                assert_ne!(
+                    node.param1, 0,
+                    "el nodo sobre la superficie de la columna (0,0) debe llevar luz (h={h})"
+                );
+            }
         }
     }
 

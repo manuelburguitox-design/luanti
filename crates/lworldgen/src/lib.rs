@@ -70,9 +70,14 @@
 //! assert!((lworldgen::TERRAIN_MIN_HEIGHT..=lworldgen::TERRAIN_MAX_HEIGHT).contains(&h));
 //! ```
 
+pub mod decoration;
 pub mod settings;
 pub mod terrain;
 
+pub use decoration::{
+    register_contents as register_decoration_contents, Biome, Decorations, Tree, ID_LEAVES, ID_LOG,
+    ID_SAND, ID_SNOW,
+};
 pub use settings::{
     WorldGenSettings, BEDROCK_MAX_WORLD_Y, DEFAULT_SEA_LEVEL, DIRT_THICKNESS, FBM_FREQUENCY,
     FBM_LACUNARITY, FBM_OCTAVES, FBM_PERSISTENCE, TERRAIN_MAX_HEIGHT, TERRAIN_MIN_HEIGHT,
