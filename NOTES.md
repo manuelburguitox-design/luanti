@@ -1208,6 +1208,46 @@ Verificación local (Codespace): `cargo check --workspace --all-targets`,
 `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`
 y `cargo test --workspace --no-fail-fast` → **todos verdes** (393 tests en 29 suites, 1 ignorado).
 
+### Cierre de la Ola A1 (publicada)
+- CI del wip `wip/ola-a1-contenido` (run 50480993677) **success**: fmt+clippy+
+  build+test, android-check, android-apk y **emulador Gate 2** verdes.
+- Merge a master `4bb59f841` con árbol idéntico verificado (`226f0f247d…` en
+  ambos lados); CI de master verde.
+- APK del artifact: md5 `271ce8cc4e5ce906137571a1a8db07a2` (7.191.431 bytes).
+  Gate 1 PASS (todos los checks). Release público
+  **`apk-2026-12-19-a1`** (asset `luanti-ola-a1-2026-12-19-arm64.apk`); la
+  descarga pública se verificó md5-a-md5 contra el artifact.
+
+## 2026-12-19 — Ola A2a: biomas, cuevas, árboles y superficies por bioma
+
+Segunda ola de la ruta crítica. `lworldgen` deja de ser un plano de capas y
+genera un mundo con regiones climáticas y decoraciones, manteniendo el
+determinismo y el paralelismo (rayon) de las fases anteriores:
+
+- **`decoration.rs` (nuevo)**: `Biome` (Desert/Taiga/Forest/Plains) de dos
+  canales de ruido 2D de baja frecuencia (1/512, separados por avalancha de
+  semilla); `is_cave` de un fBm 3D (1/24, 2 octavas, umbral 0.28) con
+  distancia mínima de 3 nodos a la superficie; `Tree` con hash entero de
+  `(seed,x,z)` (1 de cada 24 columnas de bosque/taiga) y forma pura de tronco
+  + copa esférica. Cuatro contenidos nuevos: `sand`, `snow`, `log`, `leaves`
+  (ids 16..=19) con colores y durezas.
+- `register_contents` registra ahora los 10 contenidos (6 de terreno + 4 de
+  decoración) en un solo punto: servidor, cliente y modo solo comparten el
+  mismo registro, así el sync de la ola A1 y el render por color funcionan
+  sin cambios en los extremos.
+- `generate_block` cachea alturas y biomas por columna, busca las anclas de
+  árbol en un margen de `TREE_REACH` columnas (un tronco del bloque vecino
+  puede meter hojas en este) y aplica: superficie por bioma (arena/nieve),
+  cuevas en piedra/tierra y árboles. `surface_height` NO cambia (sigue siendo
+  el modelo de capas), así que el streaming del servidor no se altera.
+- **Tests adaptados (no rotos)**: las pruebas de iluminación asumían que el
+  bloque `by=0` era TODO opaco; ahora verifican la invariante real —ningún
+  nodo SÓLIDO recibe sol—, que es lo que importa (el aire de una cueva sí
+  puede recibirlo). Nuevos tests: cuevas talladas, árboles que cruzan bloques
+  (idénticos en secuencial y paralelo), variación de biomas y determinismo.
+- Verificación local: fmt, clippy `-D warnings` y `cargo test --workspace
+  --no-fail-fast` → **todos verdes**.
+
 ## Flujo de compilación (decisión del propietario, 2026-12-17)
 
 Modo elegido para los agentes de implementación (a partir de la ola 2 de la

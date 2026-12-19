@@ -1,11 +1,11 @@
 # RESUME — sesión nueva del orquestador (LECTURA OBLIGATORIA AL ARRANCAR)
 
-## ACTUALIZACIÓN 2026-12-19 (sesión hy4) — OLA A1 TERMINADA LOCALMENTE
-- Se retomó el working tree sin commitear de la Ola A (18 archivos) y se completó el cable de contenido: `DrawType::as_name/from_name`, `hardness`/`drops` en `ContentDefinition`, `ContentEntry`/`TOCLIENT_CONTENTS_SYNC`, `ContentSpec` en `mod.toml`, `register_mod_contents`, sync en `lclient`/`landroid`.
-- Hallazgo: el sync incondicional rompía 17 tests de integración (orden de frames tras INIT2). Fix: enviar el sync SOLO si los mods declararon contenido; test full-stack nuevo `mod_content_is_synced_to_the_client` cubre ese camino.
-- Verificación local: `cargo check`, `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --no-fail-fast` → 393 tests verdes.
-- Estado: master `18f39440e` sin cambios; Ola A1 commiteada en rama `wip/ola-a1-contenido`, pendiente de CI/merge/release (ver NOTES.md "Ola A1").
-- SIGUIENTE: Ola A2 — lmods en modo solo Android + hooks de generación (biomas/cuevas/árboles/estructuras) + eventos de gameplay, inventario/crafteo y controles por datos; después Ola B (física/entidades), Ola C (visual/shaders), juego por defecto Luau, SRP-6a/TLS, APK final.
+## ACTUALIZACIÓN 2026-12-19 (sesión hy4) — OLA A1 PUBLICADA; OLA A2a EN CURSO
+- **Ola A1 (API de contenido) CERRADA**: master `4bb59f841` (merge con árbol idéntico desde `wip/ola-a1-contenido`), CI run 50480993677 verde (incluido emulador Gate 2), release público `apk-2026-12-19-a1`, APK md5 `271ce8cc4e5ce906137571a1a8db07a2` (descarga verificada). Detalle en NOTES.md.
+- Hallazgo A1: el sync incondicional rompía 17 tests (orden de frames tras INIT2); se envía SOLO si los mods declaran contenido, con test full-stack nuevo.
+- **Ola A2a (biomas/cuevas/árboles)**: implementada y verificada localmente en `wip/ola-a2a-generacion` (commit `71a0f0e83`); `cargo check`/`clippy`/`test` de lworldgen y lserver en verde. Pendiente: subir rama → CI → Gate 1 → merge → release → actualizar md5 aquí.
+- RITMO (instrucción del propietario 2026-12-19): pasar de "velocidad" a "calidad": una pieza → check/clippy/tests del crate → commit pequeño → CI, sin acumular cambios masivos.
+- SIGUIENTE tras A2a: A2b (hooks de generación/eventos en lmods) → A2c (mods en modo solo Android + controles por datos) → Ola B (física/entidades) → Ola C (visual/shaders) → juego por defecto Luau → SRP-6a/TLS → APK final.
 
 ## ACTUALIZACIÓN 2026-12-19 10:58 UTC — corte por 429 y cambio a modelo gratis
 - La sesión anterior (qwen/NVIDIA) trabajó la Ola A hasta 07:25 UTC; NVIDIA devolvió 429 persistente (cuenta). El disco se llenó (127 MB); se liberaron ~11 GB (borrado /workspaces/luanti-target/debug y emulador local).
