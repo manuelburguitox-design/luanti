@@ -123,6 +123,10 @@ pub mod device_info;
 /// Logger de diagnóstico a archivo (`/sdcard/Download/luanti-log.txt`): la
 /// app se diagnostica a sí misma sin adb (rutas inyectables para tests).
 pub mod diag;
+/// HUD visible del modo solo (fase 7a): geometría del joystick + botones
+/// ROMPER/PONER y fuente bitmap 5×7 — malla 2D pura (testeable en host;
+/// `app` la convierte a `lrender::OverlayMesh`).
+pub mod hud;
 /// Hilo de red: conexión, recepción, reconexión con backoff. El arranque
 /// en modo solo NO lo lanza (queda para el switch futuro con servidor).
 pub mod net;

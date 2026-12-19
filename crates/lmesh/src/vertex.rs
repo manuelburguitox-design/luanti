@@ -17,13 +17,14 @@
 //! offset 24..32 : uv       (2 × f32, little-endian)
 //! offset     32 : ao       (u8)
 //! offset     33 : light    (u8)
+//! offset 34..37 : color    (3 × u8, rgb cuantizado)
 //! ```
 
 use serde::{Deserialize, Serialize};
 
 /// Tamaño en bytes de un [`MeshVertex`] serializado (ver el layout en la
 /// documentación del módulo).
-pub const VERTEX_BYTES: usize = 34;
+pub const VERTEX_BYTES: usize = 37;
 
 /// Nivel máximo de oclusión ambiental: 3 = sin oclusores (la esquina más
 /// iluminada), 0 = plenamente ocluida (dos lados oclusores). Rango válido de
@@ -61,12 +62,24 @@ pub struct MeshVertex {
     /// Luz del nodo, 0..=[`LIGHT_MAX`]: nibble diurno de `param1`
     /// (`param1 & 0x0f`). [`MeshVertex::new`] clamp a este rango.
     pub light: u8,
+    /// Color plano del bloque (rgb cuantizado 0..=255): el sustituto v1 de
+    /// las texturas (fase 7a). [`MeshVertex::new`] lo deja en BLANCO
+    /// (sin tinte); [`crate::mesh_block`] lo fija con el color del
+    /// contenido (`ContentDefinition::color`). El shader lo multiplica por
+    /// `base_color × shaded`.
+    pub color: [u8; 3],
 }
+
+/// Color por defecto de un vértice: blanco (sin tinte — el color lo aporta
+/// [`MeshVertex::color`] fijado por [`crate::mesh_block`]).
+pub const DEFAULT_VERTEX_COLOR: [u8; 3] = [255, 255, 255];
 
 impl MeshVertex {
     /// Crea un vértice clampando [`MeshVertex::ao`] a 0..=[`MAX_AO`] y
     /// [`MeshVertex::light`] a 0..=[`LIGHT_MAX`] (defensivo: un nibble de
     /// luz de 15, por datos arbitrarios, no corrompe el rango documentado).
+    /// El [`MeshVertex::color`] queda en [`DEFAULT_VERTEX_COLOR`] (blanco,
+    /// sin tinte): [`crate::mesh_block`] lo fija con el color del contenido.
     pub fn new(position: [f32; 3], normal: [f32; 3], uv: [f32; 2], ao: u8, light: u8) -> Self {
         Self {
             position,
@@ -74,6 +87,7 @@ impl MeshVertex {
             uv,
             ao: ao.min(MAX_AO),
             light: light.min(LIGHT_MAX),
+            color: DEFAULT_VERTEX_COLOR,
         }
     }
 
@@ -99,6 +113,9 @@ impl MeshVertex {
         debug_assert_eq!(offset, 32);
         out[offset] = self.ao;
         out[offset + 1] = self.light;
+        out[offset + 2] = self.color[0];
+        out[offset + 3] = self.color[1];
+        out[offset + 4] = self.color[2];
         out
     }
 
@@ -114,6 +131,7 @@ impl MeshVertex {
             uv: [f32_at(bytes, 24), f32_at(bytes, 28)],
             ao: bytes[32],
             light: bytes[33],
+            color: [bytes[34], bytes[35], bytes[36]],
         })
     }
 }
@@ -141,12 +159,21 @@ mod tests {
             uv: [0.25, 0.75],
             ao: 2,
             light: 11,
+            color: [96, 170, 64],
         };
         let bytes = vertex.to_bytes();
-        // Layout documentado: 34 bytes (8×f32 + 2×u8), sin padding.
-        assert_eq!(bytes.len(), 34);
+        // Layout documentado: 37 bytes (8×f32 + 2×u8 + 3×u8), sin padding.
+        assert_eq!(bytes.len(), 37);
         assert_eq!(bytes.len(), VERTEX_BYTES);
         assert_eq!(MeshVertex::from_bytes(&bytes), Some(vertex));
+        // El color viaja en los offsets 34..37.
+        assert_eq!(bytes[34..37], [96, 170, 64]);
+    }
+
+    #[test]
+    fn vertex_new_defaults_to_white_color() {
+        let vertex = MeshVertex::new([0.0; 3], [0.0; 3], [0.0; 2], 1, 7);
+        assert_eq!(vertex.color, DEFAULT_VERTEX_COLOR);
     }
 
     #[test]

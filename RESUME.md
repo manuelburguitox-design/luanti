@@ -10,10 +10,44 @@ cargar con la compilación ni con el trabajo del agente; solo prueba la app).
 2. `AGENTS.md` — contrato de agentes (ownership, modo de verificación, calidad)
 3. `git log --oneline -12` — estado reciente
 
-## Estado actual (2026-12-19: gates completados, APK final EN MASTER + release)
-- **Master = `01f94912e`** (wip/fase7a-gates mergeada fast-forward, árbol idéntico,
-  CI de master VERDE run 50432636707: check+android-check+android-apk+
-  android-emulator-smoke). Rama wip borrada.
+## Estado actual (2026-12-19 tarde: FASE 7B terminada, en verificación CI)
+- **Gate 3 (propietario) HECHO con el APK fcec8e10**: el mundo carga y se dibuja
+  con luz en su LAVA LZX407 (los 4 fixes de fase 7a funcionan en dispositivo
+  real). Pidió: controles VISIBLES, ejes corregidos, botones PONER/ROMPER y
+  colores ("notó que no hay colores").
+- **Fase 7b implementada y verificada en emulador** (detalle en NOTES.md,
+  entrada 2026-12-19 "Fase 7b"): ejes `(adelante, strafe)` corregidos
+  (`controls.rs`), HUD visible (`landroid::hud` puro + pipeline overlay 2D en
+  `lrender` + botones ROMPER/PONER con hit-test en `controls`), colores por
+  bloque (`ContentDefinition.color` u8 → color de vértice lmesh → shader
+  `base_color×vertex_color×shaded`, `base_color` default blanco; layout GPU
+  stride 40 con color Uint8x4 en offset 36 — el offset 34 fue rechazado por
+  wgpu: alineación 4 + no existe Uint8x3). Smoke del emulador: 0 errores
+  wgpu, terreno coloreado, botones funcionales (tap → `tap: edit` en el log).
+- **Pendiente inmediato de ESTA sesión**: commit rama `wip/fase7b-hud` → CI
+  verde (check+android-check+android-apk+emulator-smoke) → merge master →
+  APK final (artifact de CI) → Gate 1 (`tools/check-apk.sh` vs oficial) →
+  release público con md5 → avisar al propietario (Gate 3 ronda 2).
+- **Master anterior = `883775002`** (docs RESUME de la mañana; código =
+  `01f94912e` fase 7a, CI verde run 50432636707). Release público con el APK
+  de 7a: tag `apk-2026-12-19-gates` (md5 fcec8e10 — el que crasheaba-less:
+  ese SÍ dibuja, pero sin HUD ni colores).
+- **SIGUIENTE FASE (decisión del propietario, 2026-12-19): API de contenido**
+  para crear todo el contenido encima (árboles, estructuras, cuevas, juegos).
+  Diagnóstico verificado por el propietario: lmods hoy solo tiene comandos
+  SetNode/Chat/Log/ScheduleTimer/InventoryAdd/InventoryRemove/Craft + queries
+  GetNode/GetTime/GetInventory (SIN registro de nodos ni hooks de generación);
+  landroid/solo NO usa lmods; lworldgen solo genera terreno. Puntos:
+  (1) registro de contenido desde mods (nombre, color plano, solidez,
+  dureza/tiempo de romper, drops; conectar ContentDefinitions + render por
+  color); (2) integrar lmods al modo solo Android (mods corriendo en el
+  teléfono); (3) API de generación (hook on_generate/decoradores para
+  árboles/estructuras/cuevas + lworldgen cuevas/biomas); (4) eventos de
+  gameplay (on_node_change al romper/poner) + inventario/crafteo (ya en
+  lserver) expuestos a mods; (5) controles configurables por datos del juego/
+  mod en landroid; (6) juego por defecto en Luau encima de la API. Entregar
+  por OLAS commiteadas y verificadas (mismo proceso de calidad: tests, wip/CI,
+  emulador Gate 2, Gate 1, release con md5).
 - **APK FINAL verificado**: artifact `luanti-android-debug` del run 50432636707
   = **md5 `fcec8e10f8ed6197998bb41c814c2925`** (7,180,999 bytes). Gate 1 PASS
   (check-apk.sh vs oficial). Gate 2 PASS (emulador CI: first frame rendered,
@@ -61,16 +95,17 @@ cargar con la compilación ni con el trabajo del agente; solo prueba la app).
   terreno iluminado (revisada por el orquestador propietario).
 
 ## Pendientes INMEDIATOS (en orden)
-1. **Gate 3 (propietario)**: instalar el APK del release y probar. Debe ver
-   cielo + terreno gris iluminado (v1 sin texturas) + horizonte; tap = cavar,
-   dos dedos = colocar, joystick izq. = volar, swipe der. = mirar. Si crashea
-   o sale negro: pedir el log (trae el diagnóstico Gate 0) ANTES de tocar código.
-2. Después: **fase 7b** (HUD inventario/crafteo — cable 0x8007-0x800A ya en
-   master) → juego por defecto (Luau) → SRP-6a/TLS.
+1. **Cerrar la fase 7b**: commit `wip/fase7b-hud` → CI verde → merge master →
+   APK final de CI + Gate 1 + release público + md5 al propietario (Gate 3
+   ronda 2: debe ver HUD visible, botones ROMPER/PONER funcionando y terreno
+   con colores).
+2. **Fase siguiente: API de contenido** (ver "Estado actual", punto SIGUIENTE
+   FASE — decisión del propietario; entregar por olas).
 3. Ideas registradas (no urgentes): el APK local del Codespace sale 11 MB
    (intermediates gradle viejos) vs 6.9 MB el de CI (limpio) — usar siempre el
    artifact de CI para entregar; `cargo test` host tras borrar `debug/` tarda
-   la primera vez.
+   la primera vez; System UI del emulador entra en ANR bajo carga SwiftShader
+   (cerrar el diálogo para capturas; no es de nuestra app).
 
 ## Infraestructura (tu casa)
 - **Codespace**: rust 1.100.1, node 24, NDK r29 en `~/android-sdk` (con

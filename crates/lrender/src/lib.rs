@@ -96,8 +96,8 @@ pub mod mesh_upload;
 pub use camera::{transform_point, Camera, Mat4};
 pub use culling::{chunk_aabb, Aabb, Frustum, Plane};
 pub use gpu::{
-    uniform_bytes, ChunkGpu, ChunkMeshes, Error, RenderSettings, Renderer, SHADER_WGSL,
-    UNIFORM_BYTES,
+    uniform_bytes, ChunkGpu, ChunkMeshes, Error, OverlayMesh, OverlayVertex, RenderSettings,
+    Renderer, SHADER_WGSL, UNIFORM_BYTES,
 };
 pub use mesh_upload::{chunk_offset, pack_indices, pack_vertices, VERTEX_STRIDE};
 

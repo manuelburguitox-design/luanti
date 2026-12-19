@@ -291,6 +291,9 @@ pub fn mesh_block(
         let x = (index % SIZE) as i16;
         let y = ((index / SIZE) % SIZE) as i16;
         let z = (index / (SIZE * SIZE)) as i16;
+        // Color plano del contenido (sustituto v1 de texturas): se hornea en
+        // cada vértice del nodo (fase 7a — el propietario pidió colores).
+        let color = definition.color;
 
         for &face in Face::ORDER.iter() {
             // Culling de la cara: el vecino opaco la oculta.
@@ -316,13 +319,15 @@ pub fn mesh_block(
                     opaque_at(x + side2[0], y + side2[1], z + side2[2]),
                     opaque_at(x + occluder[0], y + occluder[1], z + occluder[2]),
                 );
-                mesh.vertices.push(MeshVertex::new(
+                let mut vertex = MeshVertex::new(
                     [x + corner[0], y + corner[1], z + corner[2]].map(|value| value as f32),
                     face.normal(),
                     FACE_UVS[face.index()][corner_index],
                     ao,
                     light,
-                ));
+                );
+                vertex.color = color;
+                mesh.vertices.push(vertex);
             }
             mesh.indices
                 .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -372,7 +377,7 @@ mod tests {
     use std::cell::RefCell;
 
     use lcore::{NodeId, V3S};
-    use lmap::{ContentDefinitions, MapBlock, MapNode};
+    use lmap::{ContentDefinition, ContentDefinitions, DrawType, MapBlock, MapNode};
 
     use crate::vertex::VERTEX_BYTES;
 
@@ -863,6 +868,57 @@ mod tests {
             &block_light(&block),
         );
         assert!(mesh.vertices.iter().all(|vertex| vertex.light == LIGHT_MAX));
+    }
+
+    #[test]
+    fn face_color_comes_from_the_content_definition() {
+        // Fase 7a (colores por bloque): cada vértice hornea el color plano
+        // del contenido de su nodo (ContentDefinition::color), no el default
+        // blanco de MeshVertex::new.
+        let mut contents = defs();
+        contents
+            .register(
+                NodeId(50),
+                ContentDefinition {
+                    solid: true,
+                    walkable: true,
+                    pointable: true,
+                    diggable: true,
+                    color: [255, 0, 0],
+                    ..ContentDefinition::new("red", "Red", DrawType::Solid)
+                },
+            )
+            .unwrap();
+        let mut block = air_block();
+        set(&mut block, 8, 8, 8, NodeId(50));
+        let mesh = mesh_block(
+            &block,
+            &contents,
+            &|_x: i16, _y: i16, _z: i16| false,
+            &block_light(&block),
+        );
+        assert_eq!(mesh.vertex_count(), 24); // 6 caras × 4 vértices
+        assert!(
+            mesh.vertices
+                .iter()
+                .all(|vertex| vertex.color == [255, 0, 0]),
+            "todos los vértices del bloque rojo llevan su color"
+        );
+
+        // Los contenidos sin color propio conservan el default del registro
+        // (gris neutro de with_test_contents, no el blanco del vértice).
+        let mut block = air_block();
+        set(&mut block, 8, 8, 8, STONE);
+        let mesh = mesh_block(
+            &block,
+            &contents,
+            &|_x: i16, _y: i16, _z: i16| false,
+            &block_light(&block),
+        );
+        assert!(mesh
+            .vertices
+            .iter()
+            .all(|vertex| vertex.color == contents.get(STONE).unwrap().color));
     }
 
     #[test]

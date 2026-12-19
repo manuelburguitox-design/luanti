@@ -66,6 +66,20 @@ pub const ID_WATER: NodeId = NodeId(14);
 /// Id de contenido del bedrock (plano inferior del mundo, `wy <= 3`).
 pub const ID_BEDROCK: NodeId = NodeId(15);
 
+/// Colores planos de los contenidos (rgb cuantizado 0..=255): el sustituto
+/// v1 de las texturas (fase 7a — el propietario pidió colores visibles;
+/// `lmesh` los hornea en el vértice). Paleta sobria y distinguible estilo
+/// voxel clásico; las texturas reales llegan con el texture pack (futuro).
+pub const STONE_COLOR: [u8; 3] = [130, 130, 130];
+/// Color plano de la tierra (marrón).
+pub const DIRT_COLOR: [u8; 3] = [134, 96, 67];
+/// Color plano del césped (verde).
+pub const GRASS_COLOR: [u8; 3] = [96, 170, 64];
+/// Color plano del agua (azul).
+pub const WATER_COLOR: [u8; 3] = [64, 112, 214];
+/// Color plano del bedrock (gris oscuro).
+pub const BEDROCK_COLOR: [u8; 3] = [70, 70, 70];
+
 /// Registra en `defs` los seis contenidos que genera [`TerrainGenerator`],
 /// con nombres `"air"`, `"stone"`, `"dirt"`, `"grass"`, `"water"` y
 /// `"bedrock"`.
@@ -84,6 +98,10 @@ pub const ID_BEDROCK: NodeId = NodeId(15);
 ///
 /// Ningún contenido emite luz (`light_source = 0`).
 ///
+/// Colores planos (sustituto v1 de texturas): [`GRASS_COLOR`],
+/// [`DIRT_COLOR`], [`STONE_COLOR`], [`WATER_COLOR`] y [`BEDROCK_COLOR`]
+/// (el aire no se dibuja: conserva el default del registro).
+///
 /// # Errores
 ///
 /// Devuelve [`lmap::Error::DuplicateContent`] si `defs` ya tiene registrado
@@ -97,6 +115,7 @@ pub fn register_contents(defs: &mut ContentDefinitions) -> lmap::Result<()> {
             walkable: true,
             pointable: true,
             diggable: true,
+            color: STONE_COLOR,
             ..ContentDefinition::new("stone", "Stone", DrawType::Solid)
         },
     )?;
@@ -107,6 +126,7 @@ pub fn register_contents(defs: &mut ContentDefinitions) -> lmap::Result<()> {
             walkable: true,
             pointable: true,
             diggable: true,
+            color: DIRT_COLOR,
             ..ContentDefinition::new("dirt", "Dirt", DrawType::Solid)
         },
     )?;
@@ -117,6 +137,7 @@ pub fn register_contents(defs: &mut ContentDefinitions) -> lmap::Result<()> {
             walkable: true,
             pointable: true,
             diggable: true,
+            color: GRASS_COLOR,
             ..ContentDefinition::new("grass", "Grass", DrawType::Solid)
         },
     )?;
@@ -124,6 +145,7 @@ pub fn register_contents(defs: &mut ContentDefinitions) -> lmap::Result<()> {
         ID_WATER,
         ContentDefinition {
             pointable: true,
+            color: WATER_COLOR,
             ..ContentDefinition::new("water", "Water", DrawType::Fluid)
         },
     )?;
@@ -134,6 +156,7 @@ pub fn register_contents(defs: &mut ContentDefinitions) -> lmap::Result<()> {
             walkable: true,
             pointable: true,
             diggable: false,
+            color: BEDROCK_COLOR,
             ..ContentDefinition::new("bedrock", "Bedrock", DrawType::Solid)
         },
     )?;

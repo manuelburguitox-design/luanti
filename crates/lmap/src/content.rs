@@ -110,11 +110,25 @@ pub struct ContentDefinition {
     /// Luz que emite el contenido, 0..=14 (campo `light_source`; el máximo
     /// de luz en Luanti es `LIGHT_MAX`).
     pub light_source: u8,
+    /// Color plano del contenido (rgb cuantizado 0..=255): el sustituto v1 de
+    /// las texturas (fase 7a, petición del propietario 2026-12-19: "colores,
+    /// notó que no hay colores"). [`lmesh`] lo hornea en el color de vértice
+    /// de cada cara; upstream el color vendría del texture pack
+    /// (`ContentFeatures` no tiene color: vive en `tiledef`/atlas).
+    /// Cuantizado a u8 (no f32) para conservar el `Eq` del struct y casar
+    /// exacto con el layout de vértice de la GPU.
+    pub color: [u8; 3],
 }
+
+/// Color por defecto de un contenido sin color propio: gris neutro
+/// `[153, 153, 153]` (≈ 0.6 por canal, el mismo gris del `base_color` viejo
+/// del renderizador: los contenidos no registrados conservan el aspecto
+/// anterior).
+pub const DEFAULT_COLOR: [u8; 3] = [153, 153, 153];
 
 impl Default for ContentDefinition {
     /// Definición vacía: sin nombre ni descripción, banderas a `false`,
-    /// [`DrawType::Solid`] y sin luz.
+    /// [`DrawType::Solid`], sin luz y [`DEFAULT_COLOR`].
     fn default() -> Self {
         Self {
             name: String::new(),
@@ -125,6 +139,7 @@ impl Default for ContentDefinition {
             diggable: false,
             drawtype: DrawType::Solid,
             light_source: 0,
+            color: DEFAULT_COLOR,
         }
     }
 }
@@ -287,6 +302,7 @@ mod tests {
             diggable: true,
             drawtype: DrawType::Solid,
             light_source: 0,
+            color: DEFAULT_COLOR,
         };
         defs.register(NodeId(2), stone.clone()).unwrap();
         assert_eq!(defs.get(NodeId(2)).unwrap(), &stone);

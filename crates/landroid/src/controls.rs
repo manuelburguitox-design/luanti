@@ -4,16 +4,26 @@
 //! # Mapeo elegido (propuesta Minecraft-mobile, documentada en el README)
 //!
 //! La pantalla se divide en dos mitades por el ancho **en el instante del
-//! toque** (`TouchZone`):
+//! toque** (`TouchZone`), CON prioridad a los botones visibles del HUD (fase
+//! 7a — petición del Gate 3 del propietario: controles invisibles e
+//! indescubribles):
 //!
-//! * **Mitad izquierda = zona de movimiento (`Move`)**: joystick virtual. El
-//!   punto inicial del dedo es el ancla; el desplazamiento actual se normaliza
-//!   por [`JOYSTICK_RADIUS_PX`] y se clampa al disco unitario. El eje vertical
-//!   (arriba = adelante) y el horizontal (derecha = strafe) alimentan
-//!   [`TouchControls::move_axis`] como `(adelante, strafe)` en `[-1, 1]`.
-//!   **v1 = vuelo libre**: el frontend aplica el eje a lo largo del vector
-//!   `forward` de la cámara (incluida su componente vertical) y su vector
-//!   `right` — sin gravedad ni colisiones (diferido, documentado).
+//! * **Botones del HUD (ROMPER/PONER, abajo-derecha)**: un toque que nace
+//!   dentro de su rect ([`crate::hud::HudLayout`]) lo pisa: no mira, no mueve
+//!   y no cava por tap. Al soltarlo DENTRO se encola [`TapAction::Dig`] /
+//!   [`TapAction::Place`] (el frontend los resuelve con raycast, igual que los
+//!   gestos). Estado pisado: [`TouchControls::button_pressed`] (feedback
+//!   visual del HUD).
+//! * **Mitad izquierda = zona de movimiento (`Move`)**: joystick virtual
+//!   (AHORA VISIBLE: [`TouchControls::joystick_visual`] aporta base + knob al
+//!   HUD). El punto inicial del dedo es el ancla; el desplazamiento se
+//!   normaliza por el radio del joystick del layout (proporcional a la
+//!   pantalla) y se clampa al disco unitario. El eje alimenta
+//!   [`TouchControls::move_axis`] como `(adelante, strafe)` en `[-1, 1]`
+//!   (orden corregido en el Gate 3: antes venía invertido). **v1 = vuelo
+//!   libre**: el frontend aplica el eje a lo largo del vector `forward` de la
+//!   cámara (incluida su componente vertical) y su vector `right` — sin
+//!   gravedad ni colisiones (diferido, documentado).
 //! * **Mitad derecha = zona de mirada (`Look`)**: swipe. Cada evento
 //!   `Moved` acumula delta de yaw/pitch en grados en
 //!   [`TouchControls::take_look_delta`] (se consume cada frame). Convención de
@@ -23,11 +33,12 @@
 //! * **Tap en la zona de mirada** (se suelta con movimiento total <
 //!   [`TAP_SLOP_PX`] y duración < [`TAP_MAX_DURATION_MS`]): **cavar** el
 //!   bloque objetivo (el frontend lo resuelve con raycast DDA +
-//!   `send_edit(pos, "air")`).
+//!   `send_edit(pos, "air")`). Complementa al botón ROMPER (gesto rápido para
+//!   quien ya lo conoce).
 //! * **Segundo dedo que aterriza en la zona de mirada** mientras ya hay otro
 //!   toque de mirada activo: **colocar** (el frontend lo resuelve con raycast
 //!   + cara adyacente). El segundo dedo queda "consumido": no controla la
-//!   mirada mientras esté activo.
+//!   mirada mientras esté activo. Complementa al botón PONER.
 //!
 //! Todo el estado es propio de este módulo: el frontend solo le alimenta
 //! eventos de toque con coordenadas físicas y consume los resultados. El
@@ -36,10 +47,7 @@
 
 use std::collections::BTreeMap;
 
-/// Radio del joystick virtual en píxeles físicos: un desplazamiento del dedo
-/// de este tamaño (o mayor) desde el ancla produce el eje de movimiento
-/// completo (`±1`).
-pub const JOYSTICK_RADIUS_PX: f64 = 140.0;
+use crate::hud::{HudButton, HudLayout, JoystickVisual};
 
 /// Movimiento máximo (px) para que un toque de la zona de mirada cuente como
 /// tap (cavar) al soltarse.
@@ -86,6 +94,10 @@ struct TrackedTouch {
     /// Un toque de mirada "consumido" (segundo dedo = colocar) no controla la
     /// mirada ni cuenta como tap.
     consumed: bool,
+    /// Toque de botón del HUD (ROMPER/PONER): no mira, no mueve, no cava por
+    /// tap; la acción se encola al soltarlo DENTRO de su botón (fase 7a —
+    /// botones visibles, petición del Gate 3 del propietario).
+    button: Option<HudButton>,
 }
 
 /// Máquina de estados de los controles táctiles.
@@ -114,6 +126,10 @@ pub struct TouchControls {
     move_axis: [f32; 2],
     /// Acciones de tap encoladas (se drenan con `take_actions`).
     pending: Vec<TapAction>,
+    /// Geometría del HUD visible (botones + joystick) para el tamaño de
+    /// pantalla actual (fase 7a): hit-test de botones en `on_start`/`on_end`
+    /// y visualización en el frontend.
+    layout: HudLayout,
 }
 
 impl Default for TouchControls {
@@ -135,11 +151,13 @@ impl TouchControls {
             look_delta_deg: [0.0; 2],
             move_axis: [0.0; 2],
             pending: Vec::new(),
+            layout: HudLayout::new(0.0, 0.0),
         }
     }
 
     /// Fija el tamaño de pantalla (píxeles físicos) usado para dividir las
-    /// zonas de toque. Con ancho ≤ 0, todo toque cae en [`TouchZone::Look`].
+    /// zonas de toque y para la geometría del HUD. Con ancho ≤ 0, todo toque
+    /// cae en [`TouchZone::Look`] y el HUD no se dibuja.
     pub fn set_screen_size(&mut self, width: f64, height: f64) {
         self.screen_width = if width.is_finite() {
             width.max(0.0)
@@ -151,6 +169,70 @@ impl TouchControls {
         } else {
             0.0
         };
+        self.layout = HudLayout::new(self.screen_width, self.screen_height);
+    }
+
+    /// Geometría del HUD del tamaño de pantalla actual (botones + joystick).
+    #[must_use]
+    pub fn hud_layout(&self) -> &HudLayout {
+        &self.layout
+    }
+
+    /// ¿Qué botón del HUD (si hay) contiene el punto `(x, y)`? (hit-test de
+    /// `on_start`: un toque que nace en un botón lo pisa —no mira ni cava—).
+    #[must_use]
+    pub fn button_at(&self, x: f64, y: f64) -> Option<HudButton> {
+        self.layout.button_at(x, y)
+    }
+
+    /// Estado de los botones del HUD pisados: `[break, place]` (true mientras
+    /// hay un toque activo sobre el botón). Lo consume el frontend para el
+    /// feedback visual del HUD.
+    #[must_use]
+    pub fn button_pressed(&self) -> [bool; 2] {
+        let mut pressed = [false, false];
+        for touch in self.touches.values() {
+            if let Some(button) = touch.button {
+                let idx = match button {
+                    HudButton::Break => 0,
+                    HudButton::Place => 1,
+                };
+                pressed[idx] = true;
+            }
+        }
+        pressed
+    }
+
+    /// Estado visual del joystick activo (toque de movimiento más viejo):
+    /// centro = ancla, knob = dedo clamped al disco de [`JOYSTICK_RADIUS_PX`].
+    /// `None` si no hay toque de movimiento (el frontend dibuja el joystick de
+    /// reposo: [`crate::hud::HudLayout::home_joystick`]).
+    #[must_use]
+    pub fn joystick_visual(&self) -> Option<JoystickVisual> {
+        let oldest = self
+            .touches
+            .iter()
+            .filter(|(_, t)| t.zone == TouchZone::Move && t.button.is_none())
+            .min_by_key(|&(id, _)| id)
+            .map(|(_, t)| *t)?;
+        let radius = self.layout.joystick_radius;
+        let dx = oldest.last.0 - oldest.anchor.0;
+        let dy = oldest.last.1 - oldest.anchor.1;
+        let length = (dx * dx + dy * dy).sqrt();
+        let (kx, ky) = if length > radius && length > 0.0 {
+            (
+                oldest.anchor.0 + dx * radius / length,
+                oldest.anchor.1 + dy * radius / length,
+            )
+        } else {
+            oldest.last
+        };
+        Some(JoystickVisual {
+            center: oldest.anchor,
+            knob: (kx, ky),
+            radius,
+            active: true,
+        })
     }
 
     /// Ancho de pantalla conocido (px físicos).
@@ -174,12 +256,31 @@ impl TouchControls {
     /// Registra el inicio del toque `id` en `(x, y)` (px físicos) al instante
     /// `now_ms`.
     ///
+    /// * **Botón del HUD** (ROMPER/PONER, fase 7a): el toque lo pisa —no es
+    ///   mirada, ni movimiento, ni tap—; la acción se encola al soltarlo
+    ///   dentro de su botón ([`TouchControls::on_end`]).
     /// * Mitad izquierda de la pantalla → [`TouchZone::Move`] (nuevo ancla de
     ///   joystick).
     /// * Mitad derecha → [`TouchZone::Look`]; si ya hay otro toque de mirada
     ///   activo no consumido, el nuevo dedo encola [`TapAction::Place`] y
     ///   queda consumido (no mira ni cava).
     pub fn on_start(&mut self, id: u64, x: f64, y: f64, now_ms: u128) {
+        if let Some(button) = self.layout.button_at(x, y) {
+            self.touches.insert(
+                id,
+                TrackedTouch {
+                    // zone irrelevante para un toque de botón: `button` manda.
+                    zone: TouchZone::Look,
+                    anchor: (x, y),
+                    last: (x, y),
+                    started_ms: now_ms,
+                    max_move: 0.0,
+                    consumed: false,
+                    button: Some(button),
+                },
+            );
+            return;
+        }
         let zone = self.zone_of(x);
         let consumed = zone == TouchZone::Look && self.has_active_look();
         if consumed {
@@ -194,6 +295,7 @@ impl TouchControls {
                 started_ms: now_ms,
                 max_move: 0.0,
                 consumed,
+                button: None,
             },
         );
         if zone == TouchZone::Move {
@@ -221,9 +323,13 @@ impl TouchControls {
         touch.max_move = touch.max_move.max(from_anchor);
         match touch.zone {
             TouchZone::Move => {
-                let axis = joystick_axis(touch.anchor, (x, y));
+                let radius = self.layout.joystick_radius;
+                let axis = joystick_axis(touch.anchor, (x, y), radius);
                 self.move_axis = axis;
             }
+            // Toque de botón del HUD: solo actualiza `last` (check de
+            // "soltar dentro" en on_end); ni mira ni cava.
+            TouchZone::Look if touch.button.is_some() => {}
             TouchZone::Look if !touch.consumed => {
                 // Arrastrar a la derecha → girar a la derecha (yaw
                 // disminuye: el yaw positivo de lrender gira a la izquierda);
@@ -237,14 +343,28 @@ impl TouchControls {
 
     /// Registra el fin (o la cancelación) del toque `id`.
     ///
-    /// Un toque de mirada no consumido que se soltó con movimiento total <
-    /// [`TAP_SLOP_PX`] y duración < [`TAP_MAX_DURATION_MS`] encola
-    /// [`TapAction::Dig`]. Al irse el último toque de movimiento, el eje
-    /// vuelve a cero.
+    /// * Toque de **botón del HUD**: encola [`TapAction::Dig`] (ROMPER) o
+    ///   [`TapAction::Place`] (PONER) SOLO si se suelta dentro del mismo
+    ///   botón (on_end no trae coordenadas: se usa la última posición).
+    /// * Toque de mirada no consumido que se soltó con movimiento total <
+    ///   [`TAP_SLOP_PX`] y duración < [`TAP_MAX_DURATION_MS`]: encola
+    ///   [`TapAction::Dig`].
+    ///
+    /// Al irse el último toque de movimiento, el eje vuelve a cero.
     pub fn on_end(&mut self, id: u64, now_ms: u128) {
         let Some(touch) = self.touches.remove(&id) else {
             return;
         };
+        if let Some(button) = touch.button {
+            let rect = self.layout.button_rect(button);
+            if rect.contains(touch.last.0, touch.last.1) {
+                self.pending.push(match button {
+                    HudButton::Break => TapAction::Dig,
+                    HudButton::Place => TapAction::Place,
+                });
+            }
+            return;
+        }
         let is_tap = touch.zone == TouchZone::Look
             && !touch.consumed
             && touch.max_move < TAP_SLOP_PX
@@ -304,13 +424,14 @@ impl TouchControls {
     /// Recalcula el eje de movimiento desde el toque de movimiento más viejo
     /// activo (cero si no queda ninguno).
     fn recompute_move_axis(&mut self) {
+        let radius = self.layout.joystick_radius;
         let oldest = self
             .touches
             .iter()
             .filter(|(_, t)| t.zone == TouchZone::Move)
             .min_by_key(|&(id, _)| id);
         self.move_axis = match oldest {
-            Some((_, touch)) => joystick_axis(touch.anchor, touch.last),
+            Some((_, touch)) => joystick_axis(touch.anchor, touch.last, radius),
             None => [0.0; 2],
         };
     }
@@ -324,19 +445,36 @@ fn distance_from_anchor(touch: &TrackedTouch, x: f64, y: f64) -> f64 {
 }
 
 /// Eje del joystick `(adelante, strafe)` desde el ancla hacia `(x, y)`:
-/// desplazamiento normalizado por [`JOYSTICK_RADIUS_PX`] y clamped al disco
-/// unitario (arriba = adelante = `+1`, derecha = strafe = `+1`).
-fn joystick_axis(anchor: (f64, f64), pos: (f64, f64)) -> [f32; 2] {
-    let dx = (pos.0 - anchor.0) / JOYSTICK_RADIUS_PX;
-    let dy = (pos.1 - anchor.1) / JOYSTICK_RADIUS_PX;
-    let mut axis = [dx as f32, dy as f32];
+/// desplazamiento normalizado por `radius` (el radio del joystick del HUD,
+/// proporcional a la pantalla — [`HudLayout::joystick_radius`]) y clamped al
+/// disco unitario (arriba = adelante = `+1`, derecha = strafe = `+1`).
+///
+/// Bug corregido (Gate 3 del propietario, 2026-12-19): la versión vieja
+/// devolvía `[dx, -dy]` = `(strafe, adelante)` — INVERTIDO respecto al
+/// contrato documentado de [`TouchControls::move_axis`] `(adelante, strafe)`
+/// que consume `app.rs`. Empujar el joystick hacia adelante movía hacia el
+/// lado y viceversa. Ahora: `[-dy, dx]` = `(adelante, strafe)` (la pantalla
+/// mide `dy` hacia ABAJO, así que arriba es `dy < 0` = adelante `+1`).
+fn joystick_axis(anchor: (f64, f64), pos: (f64, f64), radius: f64) -> [f32; 2] {
+    let radius = if radius.is_finite() && radius > 0.0 {
+        radius
+    } else {
+        // Pantalla desconocida (layout degenerado): radio de referencia para
+        // no dividir por cero (el toque de movimiento no existe sin tamaño de
+        // pantalla, pero la fn es total).
+        140.0
+    };
+    let dx = (pos.0 - anchor.0) / radius;
+    let dy = (pos.1 - anchor.1) / radius;
+    // (adelante, strafe): arriba (dy < 0) = adelante (+1); derecha (dx > 0)
+    // = strafe (+1). La normalización es una rotación: da igual aplicarla
+    // antes o después del intercambio de ejes.
+    let mut axis = [-dy as f32, dx as f32];
     let length = (axis[0] * axis[0] + axis[1] * axis[1]).sqrt();
     if length > 1.0 {
         axis[0] /= length;
         axis[1] /= length;
     }
-    // Arriba (dy < 0) = adelante (+1).
-    axis[1] = -axis[1];
     axis
 }
 
@@ -370,14 +508,30 @@ mod tests {
     fn left_touch_moves_joystick_up_is_forward() {
         let mut c = controls();
         c.on_start(1, 100.0, 400.0, 0);
-        // Dedo hacia arriba: adelante (+1 en el eje vertical del eje).
+        // Dedo hacia arriba: adelante (+1 en el PRIMER eje — contrato
+        // (adelante, strafe) de move_axis; bug del orden invertido corregido
+        // en el Gate 3, 2026-12-19).
         c.on_move(1, 100.0, 260.0);
         let axis = c.move_axis();
-        assert!((axis[0]).abs() < 1e-6, "sin componente lateral: {axis:?}");
+        assert!(
+            (axis[0] - 1.0).abs() < 1e-6,
+            "arriba = adelante completo (eje 0): {axis:?}"
+        );
+        assert!((axis[1]).abs() < 1e-6, "sin componente lateral: {axis:?}");
+    }
+
+    #[test]
+    fn left_touch_moves_joystick_right_is_strafe() {
+        let mut c = controls();
+        c.on_start(1, 100.0, 250.0, 0);
+        // Dedo hacia la derecha: strafe (+1 en el SEGUNDO eje).
+        c.on_move(1, 240.0, 250.0);
+        let axis = c.move_axis();
         assert!(
             (axis[1] - 1.0).abs() < 1e-6,
-            "arriba = adelante completo: {axis:?}"
+            "derecha = strafe (eje 1): {axis:?}"
         );
+        assert!((axis[0]).abs() < 1e-6, "sin componente de avance: {axis:?}");
     }
 
     #[test]
@@ -389,9 +543,10 @@ mod tests {
         let axis = c.move_axis();
         let length = (axis[0] * axis[0] + axis[1] * axis[1]).sqrt();
         assert!((length - 1.0).abs() < 1e-5, "longitud {length}");
-        // Diagonal abajo-derecha: strafe +1, adelante -1 (abajo = atrás).
-        assert!(axis[0] > 0.7, "strafe derecha: {axis:?}");
-        assert!(axis[1] < -0.7, "abajo = atrás: {axis:?}");
+        // Diagonal abajo-derecha: strafe +1 (eje 1), adelante -1 (eje 0:
+        // abajo = atrás).
+        assert!(axis[1] > 0.7, "strafe derecha: {axis:?}");
+        assert!(axis[0] < -0.7, "abajo = atrás: {axis:?}");
     }
 
     #[test]
@@ -539,12 +694,95 @@ mod tests {
         let mut c = controls();
         c.on_start(1, 100.0, 100.0, 0);
         c.on_start(2, 200.0, 100.0, 1);
-        c.on_move(1, 240.0, 100.0); // dedo 1 a strafe completo
-        assert!(c.move_axis()[0] > 0.99);
+        c.on_move(1, 240.0, 100.0); // dedo 1 a strafe completo (eje 1)
+        assert!(c.move_axis()[1] > 0.99);
         c.on_end(1, 10);
         // El dedo 2 pasa a gobernar: sin movimiento propio → eje cero.
         assert_eq!(c.move_axis(), [0.0; 2]);
         c.on_move(2, 340.0, 100.0);
-        assert!(c.move_axis()[0] > 0.99);
+        assert!(c.move_axis()[1] > 0.99);
+    }
+
+    // --- Botones del HUD (fase 7a) ---
+    // Pantalla de test 1000×500 → layout: minor 500, margen 30, botón 110,
+    // radio joystick 80. place_button = (860,360)-(970,470);
+    // break_button = (720,360)-(830,470).
+
+    #[test]
+    fn break_button_press_queues_dig_on_release_inside() {
+        let mut c = controls();
+        c.on_start(1, 775.0, 415.0, 0); // centro de ROMPER
+        assert_eq!(c.button_pressed(), [true, false]);
+        assert!(c.take_actions().is_empty(), "la acción es al soltar");
+        c.on_end(1, 100);
+        assert_eq!(c.take_actions(), vec![TapAction::Dig]);
+        assert_eq!(c.button_pressed(), [false, false]);
+    }
+
+    #[test]
+    fn place_button_press_queues_place_on_release_inside() {
+        let mut c = controls();
+        c.on_start(2, 915.0, 415.0, 0); // centro de PONER
+        assert_eq!(c.button_pressed(), [false, true]);
+        c.on_end(2, 100);
+        assert_eq!(c.take_actions(), vec![TapAction::Place]);
+    }
+
+    #[test]
+    fn button_release_outside_queues_nothing() {
+        let mut c = controls();
+        c.on_start(1, 775.0, 415.0, 0); // nace en ROMPER
+        c.on_move(1, 400.0, 250.0); // el dedo se va (fuera del botón)
+        c.on_end(1, 100);
+        assert!(
+            c.take_actions().is_empty(),
+            "soltar fuera del botón no encola acción"
+        );
+    }
+
+    #[test]
+    fn button_touch_does_not_look_nor_dig_as_tap() {
+        let mut c = controls();
+        // Arrastre DENTRO del botón: ni mirada (no es swipe) ni tap-cavar.
+        c.on_start(1, 775.0, 415.0, 0);
+        c.on_move(1, 800.0, 430.0); // sigue dentro de ROMPER (720..830, 360..470)
+        assert_eq!(c.take_look_delta(), [0.0; 2], "el botón no mira");
+        c.on_end(1, 50); // 50ms < duración máx: NO es tap (es botón)
+        assert_eq!(c.take_actions(), vec![TapAction::Dig], "acción del botón");
+        // Y el mismo toque NO encola además un Dig de tap (un solo evento).
+        assert!(c.take_actions().is_empty());
+    }
+
+    #[test]
+    fn look_touch_next_to_buttons_still_works() {
+        let mut c = controls();
+        // Tap lejos de los botones (arriba-derecha): sigue cavando por tap.
+        c.on_start(1, 800.0, 100.0, 0);
+        c.on_end(1, 100);
+        assert_eq!(c.take_actions(), vec![TapAction::Dig]);
+        // Swipe lejos de los botones: sigue mirando.
+        c.on_start(2, 800.0, 100.0, 0);
+        c.on_move(2, 850.0, 100.0);
+        assert!(c.take_look_delta()[0] != 0.0);
+    }
+
+    #[test]
+    fn joystick_visual_tracks_finger_clamped_to_radius() {
+        let mut c = controls();
+        assert!(c.joystick_visual().is_none(), "sin toque: reposo (None)");
+        // Pantalla 1000×500 → radio del layout = 80.
+        c.on_start(1, 100.0, 250.0, 0); // zona Move (mitad izquierda)
+        c.on_move(1, 150.0, 250.0); // +50 px (< radio 80): knob = dedo
+        let vis = c.joystick_visual().expect("toque activo");
+        assert_eq!(vis.center, (100.0, 250.0));
+        assert_eq!(vis.knob, (150.0, 250.0));
+        assert!((vis.radius - 80.0).abs() < 1e-9, "radio del layout");
+        assert!(vis.active);
+        // Dedo MUY lejos: el knob se clampa al disco (radio 80).
+        c.on_move(1, 1000.0, 250.0);
+        let vis = c.joystick_visual().expect("toque activo");
+        assert_eq!(vis.knob, (180.0, 250.0), "knob clampado a center+radius");
+        c.on_end(1, 10);
+        assert!(c.joystick_visual().is_none());
     }
 }

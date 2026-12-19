@@ -1070,6 +1070,82 @@ emulador cazan lo que la revisión no; (3) la luz de las caras en voxel engines
 vive en el nodo VECINO mirado, no en el sólido — portar el modelo de luz
 completo, no solo su almacenamiento.
 
+## 2026-12-19 — Fase 7b: HUD visible + ejes corregidos + colores por bloque (Gate 3 del propietario)
+
+El propietario probó el APK verificado (md5 fcec8e10) en su LAVA LZX407:
+**el mundo carga y se dibuja con luz** (los 4 fixes de la sesión anterior
+funcionan en el dispositivo real) pero pidió tres cosas: los controles táctiles
+NO se ven en pantalla y la respuesta está invertida (empujar el joystick
+"adelante" va hacia el lado), botones visibles para PONER/ROMPER, y colores
+("notó que no hay colores"). Diagnóstico verificado en código + esta ola:
+
+1. **Bug de ejes** (`controls.rs`): `joystick_axis` devolvía `[dx, -dy]` =
+   `(strafe, adelante)` — INVERTIDO respecto al contrato `(adelante, strafe)`
+   de `move_axis` que consume `app.rs`. Empujar adelante movía hacia el lado.
+   Corregido a `[-dy, dx]` + tests reescritos (el orden viejo estaba
+   codificado en 3 tests) + test nuevo `left_touch_moves_joystick_right_is_strafe`.
+2. **HUD visible** (petición explícita): antes los controles eran invisibles
+   (joystick por arrastre sin dibujar; cavar = tap, colocar = segundo dedo —
+   "invisible e indescubrible"). Nuevo:
+   - `landroid::hud` (pura, testeable en host): geometría del layout
+     (botones proporcionales al lado menor de la pantalla, joystick), fuente
+     bitmap 5×7 con los 6 glifos de "ROMPER"/"PONER" (R O M P E N), y
+     `build_overlay` → malla 2D en clip space (quads + abanicos de 12
+     segmentos para base/knob del joystick).
+   - Pipeline **overlay 2D** en `lrender` (`OverlayMesh`/`OverlayVertex`,
+     shader propio sin uniforms, blending alfa, sin depth, pass posterior con
+     `LoadOp::Load` que conserva el frame 3D; buffers desechables por frame —
+     wgpu difiere su destrucción).
+   - `controls`: hit-test de botones (un toque que nace dentro de
+     ROMPER/PONER lo pisa —no mira ni cava por tap—; la acción se encola al
+     soltarlo dentro), `button_pressed` (feedback visual), `joystick_visual`
+     (base + knob clampados al disco). Los gestos viejos (tap = cavar,
+     segundo dedo = colocar) QUEDAN como complemento.
+   - `app.rs`: `hud_overlay()` convierte la malla a `lrender::OverlayMesh` y
+     `render` la dibuja cada frame (calculada ANTES del préstamo mutable del
+     renderer — E0502).
+3. **Colores por bloque** (sustituto v1 de texturas): `ContentDefinition`
+   (lmap) gana `color: [u8; 3]` (default gris neutro; u8 por el `Eq` del
+   struct y el layout de vértice); `lworldgen::register_contents` fija los
+   colores del juego (hierba verde, tierra marrón, piedra gris, agua azul,
+   bedrock gris oscuro); `lmesh::MeshVertex` gana `color` (default blanco,
+   el mallador lo hornea desde la definición); el layout de vértice GPU pasa
+   de 34→37 bytes (lmesh) con stride 40 (posición..light 0..34, padding
+   34..36, **color Uint8x4 en 36..40** — rgb + alpha 255); shader:
+   `lit = base_color × vertex_color × shaded` y `base_color` default pasa a
+   BLANCO (el tinte lo aporta el vértice).
+   - **Bug cazado en el smoke del emulador**: el primer intento puso el color
+     en el offset 34 → wgpu rechazó el pipeline ("Vertex attribute at
+     location 5 has invalid offset 34": los offsets de atributo deben ser
+     múltiplos de `VERTEX_ALIGNMENT`=4, y wgpu 31 NO tiene `Uint8x3` —solo
+     Uint8/Uint8x2/Uint8x4, naga-types 31.0.1). 987 Validation Errors por
+     frame en logcat — pero el handler no-fatal de la sesión anterior los
+     LOGUEÓ en vez de paniquear: la app siguió viva (el fix A trabajó).
+     Corregido: color en offset 36 (alínea 4). Tests del empaquetado
+     reescritos al layout GPU explícito.
+4. **Radio del joystick unificado**: el viejo `JOYSTICK_RADIUS_PX` fijo (140)
+   convive mal con el radio visual proporcional; ahora la fuente única es
+   `HudLayout::joystick_radius` (proporcional al lado menor, mín 40) — eje y
+   visual casan en cualquier pantalla.
+
+**Verificación (emulador del Codespace, APK md5 0a2147f8)**: app viva +
+enfocada, `first frame rendered`, **0 errores wgpu en logcat**, terreno
+COLOREADO (histograma: hierba verde iluminada 46%, tierra marrón, sombras
+AO, cielo celeste, colinas asomando sobre el horizonte), botones visibles
+(ROMPER rojizo / PONER verde / knob del joystick) y **funcionales**: tap en
+ROMPER → `tap: edit V3S { x: 8, y: 39, z: 5 } content=10` (cavó), tap en
+PONER → `content=11` (colocó piedra). Quirk del emulador: System UI entra en
+ANR bajo carga SwiftShader (diálogo encima de la app) — no es de nuestra app;
+se cierra el diálogo para la captura.
+
+**Lecciones**: (1) los offsets de atributo de vértice de wgpu exigen
+alineación a 4 (y no existe Uint8x3) — el layout de GPU no es el de lmesh;
+(2) el handler no-fatal de wgpu hizo su trabajo: el bug de offset degradó a
+"errores logueados" en vez de crash — la inversión de la sesión anterior
+(pánico→log) se pagó el mismo día; (3) un smoke con histograma de píxeles +
+test funcional de botones (tap → edición en el log) verifica HUD y render sin
+necesitar ver la imagen.
+
 ## Flujo de compilación (decisión del propietario, 2026-12-17)
 
 Modo elegido para los agentes de implementación (a partir de la ola 2 de la

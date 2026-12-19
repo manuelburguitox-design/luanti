@@ -95,6 +95,7 @@ use winit::window::{Window, WindowAttributes, WindowId};
 use crate::boot;
 use crate::controls::{TapAction, TouchControls};
 use crate::diag;
+use crate::hud;
 use crate::net::{self, AppEvent, EventSink, NetCommand};
 use crate::ray::MAX_REACH;
 use crate::solo::{self, LocalClock};
@@ -653,6 +654,36 @@ impl App {
         }
     }
 
+    /// Malla del HUD visible (fase 7a): joystick (activo o en reposo) +
+    /// botones ROMPER/PONER con su estado pisado, construida desde el estado
+    /// de los controles ([`crate::hud::build_overlay`], pura). Se convierte a
+    /// [`lrender::OverlayMesh`] (tipos GPU, solo-Android) y
+    /// [`Renderer::render`](lrender::Renderer) la dibuja encima de los
+    /// chunks. `None` si la pantalla no tiene tamaño conocido (layout
+    /// degenerado: sin HUD, sin NaN).
+    fn hud_overlay(&self) -> Option<lrender::OverlayMesh> {
+        let layout = self.controls.hud_layout();
+        let joystick = self
+            .controls
+            .joystick_visual()
+            .unwrap_or_else(|| layout.home_joystick());
+        let mesh = hud::build_overlay(layout, &joystick, self.controls.button_pressed());
+        if mesh.vertices.is_empty() {
+            return None;
+        }
+        Some(lrender::OverlayMesh {
+            vertices: mesh
+                .vertices
+                .iter()
+                .map(|v| lrender::OverlayVertex {
+                    pos: v.pos,
+                    color: v.color,
+                })
+                .collect(),
+            indices: mesh.indices.clone(),
+        })
+    }
+
     /// Update del frame: dt + día/noche local + cámara desde los controles
     /// (mirada + vuelo) + flush periódico del log de diagnóstico (sin
     /// timers externos: este update lo dispara el vsync/`request_redraw`).
@@ -800,6 +831,11 @@ impl App {
             return;
         };
 
+        // HUD del frame (fase 7a): construido ANTES del préstamo mutable del
+        // renderer (`hud_overlay` presta `&self` y `renderer.as_mut()` lo
+        // reclama mutable — E0502 si se calcula dentro del `match`).
+        let overlay = self.hud_overlay();
+
         let Some(renderer) = self.renderer.as_mut() else {
             // Bootstrap fallido (o renderer descartado por un error de
             // render): reintento con backoff REAL por tiempo (la ventana
@@ -839,7 +875,7 @@ impl App {
             return;
         };
 
-        match renderer.render(&self.camera) {
+        match renderer.render(&self.camera, overlay.as_ref()) {
             Ok(()) => {
                 // Hito de diagnóstico: la ruta GPU completa (bootstrap +
                 // render) funciona, aunque la pantalla se vea negra por

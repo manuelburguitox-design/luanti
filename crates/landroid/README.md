@@ -1,10 +1,12 @@
 # landroid — frontend Android jugable del motor Luanti en Rust
 
 La app COMPLETA (fase 7): **modo solo** — mundo local instantáneo SIN
-servidor — con controles táctiles, día/noche local y ediciones locales,
-empaquetada como APK arm64. Al abrirla ya hay mundo: volar, mirar, cavar y
-colocar sin dependencia alguna (el cliente de red `lclient`/`net` queda en el
-crate, testeado, para el switch futuro cuando exista infra de servidor).
+servidor — con **HUD táctil visible** (joystick + botones ROMPER/PONER),
+**colores por bloque** (sustituto v1 de texturas), día/noche local y
+ediciones locales, empaquetada como APK arm64. Al abrirla ya hay mundo:
+volar, mirar, cavar y colocar sin dependencia alguna (el cliente de red
+`lclient`/`net` queda en el crate, testeado, para el switch futuro cuando
+exista infra de servidor).
 
 - **Stack**: GameActivity (AGDK, `androidx.games:games-activity:4.4.0`) +
   winit 0.30 (feature `android-game-activity`) + wgpu 31 (**GLES primero**,
@@ -69,7 +71,8 @@ Módulos (los puros se testean en host; la ruta GPU se prueba en dispositivo):
 
 | Módulo | Rol |
 |---|---|
-| `controls` | Máquina de estados táctil (joystick/swipe/tap). Pura. |
+| `controls` | Máquina de estados táctil (joystick/swipe/tap + botones del HUD). Pura. |
+| `hud` | HUD visible (fase 7a): geometría del joystick + botones ROMPER/PONER, fuente bitmap 5×7 (glifos R/O/M/P/E/N) y malla 2D en clip space (pura, testeable en host; `app` la convierte a `lrender::OverlayMesh`). |
 | `ray` | Raycast voxel DDA (Amanatides & Woo). Pura. |
 | `solo` | Mundo local instantáneo (generación + mallado + reloj día/noche). Pura. |
 | `sky` | `sun_ratio` (curva upstream `daynightratio.h`, port de `llight`) + cielo interpolado. Pura. |
@@ -88,15 +91,29 @@ Propuesta Minecraft-mobile, adaptada a vuelo libre v1:
 
 | Gesto | Zona | Acción |
 |---|---|---|
-| Dedo + arrastre | Mitad **izquierda** | Joystick virtual: vuelo libre. Arriba = volar hacia donde miras (el eje se aplica a `forward` de la cámara, incluida su componente vertical; strafe a `right`). |
+| Botón **ROMPER** (visible, abajo-derecha) | Mitad **derecha** | **Cavar**: raycast DDA (alcance 6 bloques) → edición local `apply_local_edit(pos, air)`. La acción se encola al soltar el dedo dentro del botón. |
+| Botón **PONER** (visible, abajo-derecha) | Mitad **derecha** | **Colocar**: raycast → cara adyacente → edición local `apply_local_edit(adj, stone)` (v1 sin inventario). |
+| Dedo + arrastre | Mitad **izquierda** | Joystick virtual **visible** (base + knob que siguen el dedo; en reposo se marca la posición sugerida abajo-izquierda): vuelo libre. Arriba = volar hacia donde miras (el eje `(adelante, strafe)` se aplica a `forward` de la cámara, incluida su componente vertical; strafe a `right`). |
 | Dedo + swipe | Mitad **derecha** | Mirar: yaw/pitch (0.22 °/px; pitch clamp ±90° en `lrender::Camera`). |
-| Tap rápido | Mitad **derecha** | **Cavar**: raycast DDA (alcance 6 bloques) → edición local `apply_local_edit(pos, air)`. |
-| Segundo dedo | Mitad **derecha** | **Colocar**: raycast → cara adyacente → edición local `apply_local_edit(adj, stone)` (v1 sin inventario). El segundo dedo queda "consumido" (no mira). |
+| Tap rápido | Mitad **derecha** | **Cavar** (complementa al botón ROMPER): raycast → edición local. |
+| Segundo dedo | Mitad **derecha** | **Colocar** (complementa al botón PONER): raycast → cara adyacente. El segundo dedo queda "consumido" (no mira). |
 
-Reglas: la zona se fija por la mitad del ancho **en el instante del toque**;
-tap = movimiento < 14 px y duración < 350 ms; el joystick se normaliza al
-disco unitario con radio 140 px. Todo el estado es `controls::TouchControls`
-(pura, testeable; el tiempo lo aporta el llamador).
+Reglas: los **botones del HUD tienen prioridad** sobre las zonas (un toque que
+nace dentro de ROMPER/PONER lo pisa: no mira, no cava por tap); la zona se
+fija por la mitad del ancho **en el instante del toque**; tap = movimiento
+< 14 px y duración < 350 ms; el joystick se normaliza al disco unitario con
+el radio del layout (`hud::HudLayout::joystick_radius`, proporcional al lado
+menor de la pantalla — bug de ejes invertidos corregido en el Gate 3: el eje
+es `(adelante, strafe)`, no al revés). Todo el estado es
+`controls::TouchControls` (pura, testeable; el tiempo lo aporta el llamador).
+
+El HUD se dibuja con el pipeline overlay 2D de `lrender` (quads con color en
+clip space, blending alfa, sin depth — `lrender::OverlayMesh`): botones
+semitransparentes con etiqueta en fuente bitmap 5×7 (ROMPER rojo / PONER
+verde, feedback al pisarlos) + joystick (abanicos de 12 segmentos). Los
+bloques se dibujan con **color plano por contenido** (`ContentDefinition::color`
+→ color de vértice; sustituto v1 de texturas: hierba verde, tierra marrón,
+piedra gris, agua azul, bedrock gris oscuro).
 
 Las ediciones locales hacen cumplir las reglas de `world::WorldState::
 apply_local_edit`: el bedrock y el agua **no se cavan** (como upstream);
@@ -272,12 +289,16 @@ el archivo de diagnóstico (`spawn: (x, y, z) = surface+3`).
 ## Tests
 
 `cargo test -p landroid` (CI): `controls` (estados del joystick/swipe/tap,
-deltas, límites), `ray` (DDA: acierto/fallo/bordes/coordenadas negativas,
+deltas, límites, **botones del HUD: press/release dentro-fuera, prioridad
+sobre las zonas, joystick visual clampado**), `hud` (geometría del layout,
+hit-test de botones, fuente bitmap, malla overlay con colores finitos y
+clip-space), `ray` (DDA: acierto/fallo/bordes/coordenadas negativas,
 contra un `Map` de prueba), `solo` (generación determinista por semilla,
 radio/bordes, mallado inicial completo, reloj día/noche inyectable con
-extremos y monotonía, spawn surface+offset con clamps y tap-al-suelo por
-raycast real), `world` (diffs Map→chunks, mallado con vecinos cruzados,
-registro CPU, ediciones locales → dirty → re-malla), `sky` (curva
+extremos y monotonía, spawn surface+offset con clamps, tap-al-suelo por
+raycast real y **luz solar horneada antes del mallado**), `world` (diffs
+Map→chunks, mallado con vecinos cruzados, registro CPU, ediciones locales →
+dirty → re-malla), `sky` (curva
 día/noche), `net` (backoff, config, spawn+shutdown del hilo), `diag`
 (formateo de líneas, rotación del previo, retención del buffer ante fallos
 de IO con ruta inyectable —nunca `/sdcard`—, tope de memoria y flush

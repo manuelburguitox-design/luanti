@@ -7,9 +7,9 @@
 //! del bloque (`16 · pos`, ver [`chunk_offset`] — se hornea en los vértices
 //! al subir, así no hace falta una matriz model por chunk).
 //!
-//! # Layout de vértice en GPU (stride 36, NO 34)
+//! # Layout de vértice en GPU (stride 40, NO 37)
 //!
-//! `lmesh` serializa cada vértice a [`lmesh::VERTEX_BYTES`] = **34** bytes
+//! `lmesh` serializa cada vértice a [`lmesh::VERTEX_BYTES`] = **37** bytes
 //! little-endian sin padding (layout documentado en `crates/lmesh/src/vertex.rs`):
 //!
 //! ```text
@@ -18,22 +18,34 @@
 //! offset 24..32 : uv       (2 × f32 LE)
 //! offset     32 : ao       (u8)
 //! offset     33 : light    (u8)
+//! offset 34..37 : color    (3 × u8, rgb del contenido)
 //! ```
 //!
-//! Pero wgpu exige que `VertexBufferLayout::array_stride` sea múltiplo de
-//! `wgpu::VERTEX_ALIGNMENT` = **4** (fuente: wgpu 31.0.1, `wgpu-types`
-//! `src/lib.rs`, `VERTEX_ALIGNMENT: BufferAddress = 4`; el doc de
-//! `VertexBufferLayout::array_stride` lo reitera). 34 NO es múltiplo de 4,
-//! así que [`pack_vertices`] empaqueta **36** bytes por vértice: los 34 de
-//! `lmesh` tal cual + 2 bytes de padding a cero. Los offsets de atributo se
-//! conservan (posición 0, normal 12, uv 24, ao 32, light 33); el padding no
-//! se pisa.
+//! Pero el layout de GPU difiere: wgpu exige que `array_stride` sea múltiplo
+//! de `wgpu::VERTEX_ALIGNMENT` = **4** (fuente: wgpu 31.0.1, `wgpu-types`
+//! `src/lib.rs`, `VERTEX_ALIGNMENT: BufferAddress = 4`) y que CADA offset de
+//! atributo también lo sea (wgpu-core 31.0.1 src/command/draw.rs: "Vertex
+//! attribute at location N has invalid offset O"). Además wgpu 31 NO tiene
+//! `VertexFormat::Uint8x3` (solo Uint8/Uint8x2/Uint8x4 — naga-types 31.0.1
+//! src/lib.rs:141-145, igual que WebGPU). Resultado: [`pack_vertices`]
+//! empaqueta **40** bytes por vértice así:
+//!
+//! ```text
+//! offset  0..34 : position, normal, uv, ao, light (tal cual lmesh)
+//! offset 34..36 : padding (2 bytes a cero)
+//! offset 36..40 : color Uint8x4 (rgb del contenido + alpha 255 fijo)
+//! ```
+//!
+//! El color vive en 36 (alínea 4: 34 no vale para un atributo de 4 bytes —
+//! bug del primer intento, Validation Error "invalid offset 34" en cada
+//! frame, smoke del emulador 2026-12-19). Los offsets de atributo: posición
+//! 0, normal 12, uv 24, ao 32, light 33, color 36.
 //!
 //! `MeshVertex` es un tipo foráneo (de `lmesh`): no puede implantar
 //! `bytemuck::Pod` aquí (orphan rule), así que el empaquetado usa
 //! [`lmesh::MeshVertex::to_bytes`] (la API pública de serialización de lmesh)
 //! y rellena a mano. *Reporte al orquestador*: convendría que `lmesh`
-//! expusiera un layout de GPU alineado (p. ej. `GPU_VERTEX_BYTES = 36` con
+//! expusiera un layout de GPU alineado (p. ej. `GPU_VERTEX_BYTES = 40` con
 //! padding documentado) o `repr(C)` + `bytemuck` en su propio crate.
 //!
 //! # Índices
@@ -45,10 +57,10 @@
 use lcore::{MAP_BLOCK_SIZE, V3S};
 use lmesh::BlockMesh;
 
-/// Stride del buffer de vértices en GPU: 36 bytes = [`lmesh::VERTEX_BYTES`] (34, el
-/// layout de `lmesh`) + 2 de padding, múltiplo de `wgpu::VERTEX_ALIGNMENT`
-/// (4). Ver la documentación del módulo.
-pub const VERTEX_STRIDE: u64 = 36;
+/// Stride del buffer de vértices en GPU: 40 bytes = posición..light (34,
+/// prefijo de [`lmesh::VERTEX_BYTES`]) + 2 de padding + color Uint8x4 (4),
+/// múltiplo de `wgpu::VERTEX_ALIGNMENT` (4). Ver la documentación del módulo.
+pub const VERTEX_STRIDE: u64 = 40;
 
 /// Offset del atributo `position` (3 × f32 LE) dentro del vértice empaquetado.
 pub const POSITION_OFFSET: u64 = 0;
@@ -60,6 +72,10 @@ pub const UV_OFFSET: u64 = 24;
 pub const AO_OFFSET: u64 = 32;
 /// Offset del atributo `light` (u8, 0..=[`lmesh::LIGHT_MAX`]).
 pub const LIGHT_OFFSET: u64 = 33;
+/// Offset del atributo `color` (Uint8x4: rgb cuantizado del contenido +
+/// alpha 255 fijo — wgpu 31 no tiene Uint8x3 y exige offset alínea a 4:
+/// 36, no 34; ver el módulo).
+pub const COLOR_OFFSET: u64 = 36;
 
 /// Offset de mundo (en unidades de bloque) del chunk en `pos`.
 ///
@@ -81,25 +97,31 @@ pub fn chunk_offset(pos: V3S) -> [f32; 3] {
 /// (de local a mundo).
 ///
 /// Devuelve `vertices.len() * VERTEX_STRIDE` bytes: por vértice, los
-/// [`lmesh::VERTEX_BYTES`] = 34 de [`lmesh::MeshVertex::to_bytes`] (posición con el
-/// offset ya aplicado, normal, uv, ao, light) + 2 bytes de padding a cero.
-/// Una malla vacía produce un `Vec` vacío (el llamador no sube buffers de
-/// tamaño cero; ver [`crate::gpu::ChunkMeshes::upload_chunk`]).
+/// [`lmesh::VERTEX_BYTES`] = 37 de [`lmesh::MeshVertex::to_bytes`] (posición con el
+/// offset ya aplicado, normal, uv, ao, light, color) + 3 bytes de padding a
+/// cero. Una malla vacía produce un `Vec` vacío (el llamador no sube buffers
+/// de tamaño cero; ver [`crate::gpu::ChunkMeshes::upload_chunk`]).
 #[must_use]
 pub fn pack_vertices(mesh: &BlockMesh, world_offset: [f32; 3]) -> Vec<u8> {
     let mut out = Vec::with_capacity(mesh.vertex_count() * VERTEX_STRIDE as usize);
     for vertex in &mesh.vertices {
-        // Layout de lmesh (34 bytes, LE, sin padding): posición, normal, uv,
-        // ao, light. Se reescribe la posición con el offset de mundo.
+        // Layout de lmesh (37 bytes, LE, sin padding): posición, normal, uv,
+        // ao, light, color(rgb). Se reescribe la posición con el offset de
+        // mundo y el color se expande a Uint8x4 (rgb + alpha 255: wgpu 31 no
+        // tiene Uint8x3).
         let mut bytes = vertex.to_bytes();
         for axis in 0..3 {
             let world = vertex.position[axis] + world_offset[axis];
             let start = axis * 4;
             bytes[start..start + 4].copy_from_slice(&world.to_le_bytes());
         }
-        out.extend_from_slice(&bytes);
-        // Padding a stride 36 (múltiplo de wgpu::VERTEX_ALIGNMENT = 4).
+        // Posición..light (34 bytes, prefijo exacto de to_bytes).
+        out.extend_from_slice(&bytes[..(LIGHT_OFFSET + 1) as usize]);
+        // Padding a alínea 4 (el color Uint8x4 exige offset múltiplo de 4).
         out.extend_from_slice(&[0, 0]);
+        // Color Uint8x4: rgb del vértice + alpha opaco (offset 36..40).
+        out.extend_from_slice(&vertex.color);
+        out.push(255);
     }
     out
 }
@@ -123,13 +145,9 @@ mod tests {
 
     fn sample_mesh() -> BlockMesh {
         let mut mesh = BlockMesh::default();
-        mesh.vertices.push(MeshVertex::new(
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [0.0, 0.0],
-            3,
-            14,
-        ));
+        let mut v0 = MeshVertex::new([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0], 3, 14);
+        v0.color = [96, 170, 64]; // verde césped: se verifica el empaquetado
+        mesh.vertices.push(v0);
         mesh.vertices.push(MeshVertex::new(
             [1.5, -2.25, 3.125],
             [0.0, 1.0, 0.0],
@@ -152,11 +170,11 @@ mod tests {
     #[test]
     fn stride_is_aligned_to_wgpu_vertex_alignment() {
         // wgpu 31 exige array_stride múltiplo de VERTEX_ALIGNMENT (= 4);
-        // VERTEX_BYTES de lmesh (34) NO lo cumple → stride 36 con padding.
+        // VERTEX_BYTES de lmesh (37) NO lo cumple → stride 40 con padding.
         assert_eq!(VERTEX_STRIDE % wgpu::VERTEX_ALIGNMENT, 0);
         assert_eq!(VERTEX_STRIDE as usize % 4, 0);
         assert!(VERTEX_STRIDE as usize > VERTEX_BYTES);
-        assert_eq!(VERTEX_STRIDE as usize - VERTEX_BYTES, 2);
+        assert_eq!(VERTEX_STRIDE as usize - VERTEX_BYTES, 3);
     }
 
     #[test]
@@ -164,30 +182,51 @@ mod tests {
         let mesh = sample_mesh();
         let bytes = pack_vertices(&mesh, [0.0; 3]);
         assert_eq!(bytes.len(), mesh.vertex_count() * VERTEX_STRIDE as usize);
-        assert_eq!(bytes.len(), 3 * 36);
+        assert_eq!(bytes.len(), 3 * 40);
         let indices = pack_indices(&mesh);
         assert_eq!(indices.len(), mesh.index_count() * 4);
         assert_eq!(indices.len(), 24);
     }
 
+    /// Lee un `f32` little-endian en `offset` (helper de tests del layout GPU).
+    fn gpu_f32(bytes: &[u8], offset: usize) -> f32 {
+        f32::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ])
+    }
+
     #[test]
-    fn field_order_matches_lmesh_layout() {
+    fn field_order_matches_the_gpu_layout() {
+        // Layout de GPU (documentado en el módulo): posición..light en
+        // 0..34 (prefijo exacto de to_bytes de lmesh), padding 34..36,
+        // color Uint8x4 (rgb + alpha 255) en 36..40. El color va en 36 (no
+        // 34) porque wgpu exige offsets de atributo múltiplos de 4.
         let mesh = sample_mesh();
         let bytes = pack_vertices(&mesh, [0.0; 3]);
-        // Cada vértice: los 34 primeros bytes == to_bytes() de lmesh.
         for (i, vertex) in mesh.vertices.iter().enumerate() {
             let start = i * VERTEX_STRIDE as usize;
+            // Prefijo posición..light == los 34 primeros bytes de to_bytes.
             assert_eq!(
-                &bytes[start..start + VERTEX_BYTES],
-                &vertex.to_bytes(),
-                "vértice {i}: layout lmesh"
+                &bytes[start..start + 34],
+                &vertex.to_bytes()[..34],
+                "vértice {i}: prefijo lmesh"
             );
-            // Padding a cero.
             assert_eq!(bytes[start + 32], vertex.ao);
             assert_eq!(bytes[start + 33], vertex.light);
+            // Padding a cero (34..36).
             assert_eq!(bytes[start + 34], 0, "padding 0");
             assert_eq!(bytes[start + 35], 0, "padding 1");
+            // Color Uint8x4 en 36..40: rgb + alpha 255 fijo.
+            assert_eq!(bytes[start + 36], vertex.color[0]);
+            assert_eq!(bytes[start + 37], vertex.color[1]);
+            assert_eq!(bytes[start + 38], vertex.color[2]);
+            assert_eq!(bytes[start + 39], 255, "alpha del color");
         }
+        // El color del vértice 0 (verde césped) viaja en 36..40.
+        assert_eq!(bytes[36..40], [96, 170, 64, 255]);
         // Orden de campos verificable a mano (vértice 1: posición 1.5, -2.25,
         // 3.125 LE en 0..12; normal 0,1,0 en 12..24; uv 0.25,0.75 en 24..32).
         let start = VERTEX_STRIDE as usize;
@@ -206,23 +245,28 @@ mod tests {
         let mesh = sample_mesh();
         let offset = [16.0, -32.0, 48.0];
         let bytes = pack_vertices(&mesh, offset);
-        // Round-trip por MeshVertex::from_bytes (los 34 primeros bytes de
-        // cada vértice): la posición es la original + offset.
+        // Parseo EXPLÍCITO del layout de GPU (el prefixo 0..34 coincide con
+        // to_bytes, pero el color se movió a 36: from_bytes de lmesh ya no
+        // sirve sobre el buffer empaquetado).
         for (i, vertex) in mesh.vertices.iter().enumerate() {
             let start = i * VERTEX_STRIDE as usize;
-            let parsed = MeshVertex::from_bytes(&bytes[start..start + VERTEX_BYTES])
-                .expect("chunk de 34 bytes");
-            for axis in 0..3 {
+            for ((axis, pos), off) in vertex.position.iter().enumerate().zip(offset) {
+                let parsed = gpu_f32(&bytes, start + axis * 4);
                 assert!(
-                    (parsed.position[axis] - (vertex.position[axis] + offset[axis])).abs() < 1e-6,
+                    (parsed - (pos + off)).abs() < 1e-6,
                     "vértice {i} eje {axis}"
                 );
             }
-            // El resto de campos intactos.
-            assert_eq!(parsed.normal, vertex.normal);
-            assert_eq!(parsed.uv, vertex.uv);
-            assert_eq!(parsed.ao, vertex.ao);
-            assert_eq!(parsed.light, vertex.light);
+            for (axis, &normal_component) in vertex.normal.iter().enumerate() {
+                assert_eq!(gpu_f32(&bytes, start + 12 + axis * 4), normal_component);
+            }
+            for (axis, &uv_component) in vertex.uv.iter().enumerate() {
+                assert!((gpu_f32(&bytes, start + 24 + axis * 4) - uv_component).abs() < 1e-6);
+            }
+            assert_eq!(bytes[start + 32], vertex.ao);
+            assert_eq!(bytes[start + 33], vertex.light);
+            assert_eq!(bytes[start + 36..start + 39], vertex.color);
+            assert_eq!(bytes[start + 39], 255);
         }
     }
 
@@ -296,18 +340,28 @@ mod tests {
         assert_eq!(vertices.len(), 24 * VERTEX_STRIDE as usize);
         assert_eq!(indices.len(), 36 * 4);
 
-        // El primer vértice round-tripea con su posición desplazada al mundo.
-        let parsed = MeshVertex::from_bytes(&vertices[..VERTEX_BYTES]).expect("chunk");
-        assert_eq!(parsed.normal, mesh.vertices[0].normal);
-        assert_eq!(parsed.ao, mesh.vertices[0].ao);
-        assert_eq!(parsed.light, mesh.vertices[0].light);
-        for axis in 0..3 {
+        // El primer vértice del layout de GPU: posición desplazada al mundo
+        // + campos intactos. Parseo EXPLÍCITO del stride 40 (el color vive en
+        // 36..39 con alpha, no en el prefijo de lmesh: from_bytes no aplica
+        // sobre el buffer empaquetado).
+        let v0 = &mesh.vertices[0];
+        for ((axis, pos), off) in v0.position.iter().enumerate().zip(offset) {
             assert!(
-                (parsed.position[axis] - (mesh.vertices[0].position[axis] + offset[axis])).abs()
-                    < 1e-6,
+                (gpu_f32(&vertices, axis * 4) - (pos + off)).abs() < 1e-6,
                 "eje {axis}"
             );
         }
+        for (axis, &normal_component) in v0.normal.iter().enumerate() {
+            assert_eq!(gpu_f32(&vertices, 12 + axis * 4), normal_component);
+        }
+        for (axis, &uv_component) in v0.uv.iter().enumerate() {
+            assert!((gpu_f32(&vertices, 24 + axis * 4) - uv_component).abs() < 1e-6);
+        }
+        assert_eq!(vertices[32], v0.ao);
+        assert_eq!(vertices[33], v0.light);
+        // El color horneado por mesh_block (color del contenido de prueba).
+        assert_eq!(vertices[36..39], v0.color);
+        assert_eq!(vertices[39], 255, "alpha del Uint8x4");
         // Los índices preservan el patrón de quad de lmesh
         // [b, b+1, b+2, b, b+2, b+3]: el quad 0 (base b = 0) y el quad 1
         // (base b = 4, el segundo quad de la primera cara).

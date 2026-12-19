@@ -133,8 +133,12 @@ pub enum Error {
 /// * `sun_ratio` (0..=1): intensidad del sol direccional. El llamador futuro
 ///   pasa `DayNightCycle::sun_ratio()` de `llight`/fase 6 (este crate NO
 ///   depende de `llight`: el valor entra por aquí).
-/// * `base_color`: color base sólido (rgb; alpha = alpha de salida). Sin
-///   atlas de texturas en esta ola (diferido, ver el módulo).
+/// * `base_color`: tinte global multiplicado por el color de vértice (rgb;
+///   alpha = alpha de salida). Por defecto BLANCO: desde la fase 7a el color
+///   lo aporta el vértice (color plano del contenido, sustituto v1 de
+///   texturas — `lmesh` lo hornea desde `ContentDefinition::color`); este
+///   tinte queda para efectos globales (p. ej. filtros cinematográficos de
+///   mods, NOTES.md capa visual).
 /// * `fog_color`/`fog_start`/`fog_end`: niebla lineal por profundidad de
 ///   vista. `fog_color` además es el color de limpieza del swapchain (el
 ///   "cielo"): la niebla se funde con el cielo a distancia.
@@ -165,7 +169,10 @@ impl Default for RenderSettings {
     fn default() -> Self {
         Self {
             sun_ratio: 1.0,
-            base_color: [0.6, 0.6, 0.6, 1.0],
+            // BLANCO (sin tinte): el color lo aporta el vértice desde la
+            // fase 7a (color plano por contenido). El gris 0.6 viejo era el
+            // color ÚNICO del terreno (bug de la petición "colores", Gate 3).
+            base_color: [1.0, 1.0, 1.0, 1.0],
             fog_color: [0.47, 0.65, 0.85, 1.0],
             fog_start: 96.0,
             fog_end: 320.0,
@@ -174,8 +181,8 @@ impl Default for RenderSettings {
 }
 
 impl RenderSettings {
-    /// Settings por defecto: sol a tope, gris neutral, niebla azul-cielo de
-    /// 96 a 320 unidades de bloque.
+    /// Settings por defecto: sol a tope, tinte blanco (color por vértice),
+    /// niebla azul-cielo de 96 a 320 unidades de bloque.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -339,19 +346,21 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 
-// Entradas: layout de vértice de lrender::mesh_upload (stride 36). ao y
-// light son u8 en el layout de lmesh (offsets 32 y 33); wgpu los declara
-// VertexFormat::Uint8, que la validación de wgpu-core mapea a u32 en el
-// shader (wgpu-core 31.0.1, src/validation.rs, NumericType::from_vertex_format:
-// Vf::Uint8 => Scalar::U32). WGSL NO tiene tipo u8 (naga 31.0.1,
+// Entradas: layout de vértice de lrender::mesh_upload (stride 40). ao y
+// light son u8 (offsets 32 y 33); el color es Uint8x4 en el offset 36 (rgb +
+// alpha 255 fijo: wgpu 31 no tiene Uint8x3 y exige offset alínea a 4). wgpu
+// mapea los formatos uint8 a u32/vec4<u32> en el shader (wgpu-core 31.0.1,
+// NumericType::from_vertex_format). WGSL NO tiene tipo u8 (naga 31.0.1,
 // src/front/wgsl/parse/conv.rs: solo bool/i32/u32/f32), de modo que la
-// entrada se declara u32 y recibe el valor exacto del byte.
+// entrada se declara u32/vec4<u32> y recibe el valor exacto del byte(s).
 struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) ao: u32,
     @location(4) light: u32,
+    // Uint8x4 (wgpu 31 no tiene Uint8x3): rgb + alpha (255 fijo, ignorado).
+    @location(5) color: vec4<u32>,
 };
 
 struct VertexOutput {
@@ -360,6 +369,7 @@ struct VertexOutput {
     @location(1) uv: vec2<f32>,
     @location(2) shaded: f32,
     @location(3) view_depth: f32,
+    @location(4) color: vec3<f32>,
 };
 
 // Replica lmesh::MAX_AO (3) y lmesh::LIGHT_MAX (14); el suelo ambiental
@@ -381,6 +391,14 @@ fn vs_main(input: VertexInput) -> VertexOutput {
     let ndotl = max(dot(normalize(input.normal), normalize(SUN_DIRECTION)), 0.0);
     let sun = uniforms.params.x * ndotl;
     out.shaded = max(sun, AMBIENT) * ao * light;
+    // Color plano del contenido (sustituto v1 de texturas, fase 7a): u8 →
+    // 0..1 (el alpha del Uint8x4 es 255 fijo: se ignora). base_color
+    // (uniform) pasa a BLANCO por defecto: el tinte lo aporta el vértice.
+    out.color = vec3<f32>(
+        f32(input.color.x) / 255.0,
+        f32(input.color.y) / 255.0,
+        f32(input.color.z) / 255.0,
+    );
     // w del clip = profundidad de vista (w_clip = -z_view en la proyección
     // derecha de lrender::camera); sirve de distancia para la niebla.
     out.view_depth = clip.w;
@@ -389,7 +407,7 @@ fn vs_main(input: VertexInput) -> VertexOutput {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let lit = uniforms.base_color.rgb * input.shaded;
+    let lit = uniforms.base_color.rgb * input.color * input.shaded;
     let span = max(uniforms.fog_range.y - uniforms.fog_range.x, 1e-4);
     let fog_amount = clamp((uniforms.fog_range.y - input.view_depth) / span, 0.0, 1.0);
     let color = mix(uniforms.fog_color.rgb, lit, fog_amount);
@@ -397,7 +415,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Tabla de atributos del vertex buffer (locations 0..4 del WGSL), con los
+/// Tabla de atributos del vertex buffer (locations 0..5 del WGSL), con los
 /// offsets de [`crate::mesh_upload`].
 const VERTEX_ATTRIBUTES: &[wgpu::VertexAttribute] = &[
     wgpu::VertexAttribute {
@@ -424,6 +442,12 @@ const VERTEX_ATTRIBUTES: &[wgpu::VertexAttribute] = &[
         format: wgpu::VertexFormat::Uint8,
         offset: crate::mesh_upload::LIGHT_OFFSET,
         shader_location: 4,
+    },
+    wgpu::VertexAttribute {
+        // Uint8x4 (wgpu 31 no tiene Uint8x3): rgb + alpha 255 fijo.
+        format: wgpu::VertexFormat::Uint8x4,
+        offset: crate::mesh_upload::COLOR_OFFSET,
+        shader_location: 5,
     },
 ];
 
@@ -575,10 +599,84 @@ impl ChunkMeshes {
     }
 }
 
-/// Renderizador completo: surface configurada, pipeline, uniform buffer y
-/// registro de chunks.
+/// Vértice del overlay 2D del HUD (fase 7a): posición en **clip space** +
+/// color rgba. La conversión px→clip la hace el frontend (`landroid::hud`);
+/// lrender solo dibuja (mecanismo vs política).
 ///
-/// # Flujo del frontend (Android, fase 6)
+/// Clip space 2D: `x, y ∈ [-1, 1]` con **y hacia ARRIBA** (convención de
+/// clip de wgpu/WebGPU); el llamador voltea la `y` de pantalla (que crece
+/// hacia abajo) al convertir.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverlayVertex {
+    /// Posición en clip space.
+    pub pos: [f32; 2],
+    /// Color rgba (el alpha se mezcla con `BlendState::ALPHA_BLENDING`).
+    pub color: [f32; 4],
+}
+
+/// Malla del overlay 2D del HUD: triángulos en clip space con color por
+/// vértice. La construye el frontend (quad por quad); [`Renderer::render`]
+/// la dibuja ENCAPSULADO encima de los chunks (pass propio sin depth,
+/// blending alfa). Malla vacía = no se dibuja nada (no-op).
+#[derive(Clone, Debug, Default)]
+pub struct OverlayMesh {
+    /// Vértices (cualquier orden; los índices deciden la topología).
+    pub vertices: Vec<OverlayVertex>,
+    /// Índices u32 (triángulos).
+    pub indices: Vec<u32>,
+}
+
+/// Stride del buffer de vértices del overlay: 2×f32 (pos) + 4×f32 (color) =
+/// 24 bytes (múltiplo de `wgpu::VERTEX_ALIGNMENT` = 4).
+const OVERLAY_VERTEX_STRIDE: u64 = 24;
+
+/// Shader del overlay 2D: re-expone la posición de clip tal cual (z=0, w=1)
+/// y pasa el color al fragment (sin luz, sin niebla: es UI).
+const OVERLAY_WGSL: &str = r#"
+// lrender — shader del overlay 2D del HUD (fase 7a). Sin uniforms: la
+// geometría llega ya en clip space (landroid::hud) y el color por vértice.
+struct OverlayInput {
+    @location(0) pos: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+struct OverlayOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn vs_main(input: OverlayInput) -> OverlayOutput {
+    var out: OverlayOutput;
+    out.clip_position = vec4<f32>(input.pos, 0.0, 1.0);
+    out.color = input.color;
+    return out;
+}
+
+@fragment
+fn fs_main(input: OverlayOutput) -> @location(0) vec4<f32> {
+    return input.color;
+}
+"#;
+
+/// Atributos del vertex buffer del overlay (locations 0..1 del WGSL).
+const OVERLAY_VERTEX_ATTRIBUTES: &[wgpu::VertexAttribute] = &[
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x2,
+        offset: 0,
+        shader_location: 0,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 8,
+        shader_location: 1,
+    },
+];
+
+/// Renderizador completo: surface configurada, pipelines (chunks + overlay
+/// 2D), uniform buffer y registro de chunks.
+///
+/// # Flujo del frontend (Android, fase 6-7)
 ///
 /// ```no_run
 /// # use lrender::Renderer;
@@ -588,8 +686,9 @@ impl ChunkMeshes {
 /// // 2. Por cada chunk recepcionado/mallado (lmesh::mesh_block):
 /// //    renderer.upload_chunk(pos, &mesh);
 /// // 3. Loop de frame: mover la cámara (pública, hooks de mods) y dibujar.
+/// //    El overlay 2D del HUD (None = sin HUD) se dibuja encima (fase 7a).
 /// let camera = lrender::Camera::new(lcore::V3F::ZERO, 90.0, 0.0);
-/// renderer.render(&camera)?;
+/// renderer.render(&camera, None)?;
 /// # Ok(())
 /// # }
 /// ```
@@ -603,6 +702,8 @@ pub struct Renderer<'s> {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
+    /// Pipeline del overlay 2D del HUD (sin depth, blending alfa).
+    overlay_pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     depth_texture: wgpu::Texture,
@@ -822,6 +923,57 @@ impl<'s> Renderer<'s> {
             cache: None,
         });
 
+        // Pipeline del overlay 2D del HUD (fase 7a): SIN depth (se dibuja
+        // encima de los chunks en un pass posterior) y con blending alfa
+        // (el joystick semi-transparente lo necesita). Sin bind groups: la
+        // geometría llega en clip space y el color por vértice.
+        let overlay_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("overlay-shader"),
+            source: wgpu::ShaderSource::Wgsl(OVERLAY_WGSL.into()),
+        });
+        let overlay_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("overlay-pipeline"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &overlay_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: OVERLAY_VERTEX_STRIDE,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: OVERLAY_VERTEX_ATTRIBUTES,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                // UI: sin culling (los quads del HUD miran a cámara).
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: u64::MAX,
+                alpha_to_coverage_enabled: false,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &overlay_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("uniforms"),
             size: UNIFORM_BYTES as u64,
@@ -856,6 +1008,7 @@ impl<'s> Renderer<'s> {
             queue,
             config,
             pipeline,
+            overlay_pipeline,
             uniform_buffer,
             bind_group,
             depth_texture,
@@ -957,7 +1110,7 @@ impl<'s> Renderer<'s> {
     /// devuelven `Ok(())` (logueo `debug`); `Outdated`/`Lost`/`Validation`
     /// son [`Error`]. El color de limpieza es el `fog_color` de los settings
     /// (niebla fusionada con el cielo).
-    pub fn render(&mut self, camera: &Camera) -> Result<(), Error> {
+    pub fn render(&mut self, camera: &Camera, overlay: Option<&OverlayMesh>) -> Result<(), Error> {
         let aspect = self.config.width as f32 / self.config.height as f32;
 
         // Uniforms del frame: view-projection + settings.
@@ -1046,6 +1199,65 @@ impl<'s> Renderer<'s> {
                 pass.set_vertex_buffer(0, Some(chunk.vertex_buffer.slice(..)));
                 pass.set_index_buffer(chunk.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..chunk.index_count(), 0, 0..1);
+            }
+            drop(pass);
+
+            // Overlay 2D del HUD (fase 7a): pass POSTERIOR sin depth
+            // (LoadOp::Load conserva el frame 3D; no hay adjunto de depth)
+            // con blending alfa. Buffers desechables por frame (el HUD es
+            // barato: decenas de quads); wgpu difiere la destrucción de los
+            // buffers hasta que el trabajo GPU termine (drop seguro).
+            if let Some(mesh) = overlay {
+                if !mesh.vertices.is_empty() && !mesh.indices.is_empty() {
+                    let mut vertex_bytes =
+                        Vec::with_capacity(mesh.vertices.len() * OVERLAY_VERTEX_STRIDE as usize);
+                    for vertex in &mesh.vertices {
+                        for value in vertex.pos.iter().chain(vertex.color.iter()) {
+                            vertex_bytes.extend_from_slice(&value.to_le_bytes());
+                        }
+                    }
+                    let vertex_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("overlay-vertices"),
+                        size: vertex_bytes.len() as u64,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    self.queue.write_buffer(&vertex_buffer, 0, &vertex_bytes);
+
+                    let mut index_bytes = Vec::with_capacity(mesh.indices.len() * 4);
+                    for &index in &mesh.indices {
+                        index_bytes.extend_from_slice(&index.to_le_bytes());
+                    }
+                    let index_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("overlay-indices"),
+                        size: index_bytes.len() as u64,
+                        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    self.queue.write_buffer(&index_buffer, 0, &index_bytes);
+
+                    let mut overlay_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("overlay"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    overlay_pass.set_pipeline(&self.overlay_pipeline);
+                    overlay_pass.set_vertex_buffer(0, Some(vertex_buffer.slice(..)));
+                    overlay_pass
+                        .set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    overlay_pass.draw_indexed(0..mesh.indices.len() as u32, 0, 0..1);
+                }
             }
         }
 
@@ -1171,7 +1383,10 @@ mod tests {
     fn render_settings_defaults_and_builders() {
         let settings = RenderSettings::new();
         assert_eq!(settings.sun_ratio(), 1.0);
-        assert_eq!(settings.base_color(), [0.6, 0.6, 0.6, 1.0]);
+        // Fase 7a: base_color BLANCO por defecto (el color lo aporta el
+        // vértice — color plano por contenido; el gris 0.6 viejo era el color
+        // único del terreno, pedido del Gate 3 del propietario).
+        assert_eq!(settings.base_color(), [1.0, 1.0, 1.0, 1.0]);
         assert_eq!(settings.fog_color(), [0.47, 0.65, 0.85, 1.0]);
         assert_eq!(settings.fog_start(), 96.0);
         assert_eq!(settings.fog_end(), 320.0);
