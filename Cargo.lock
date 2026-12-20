@@ -1403,6 +1403,7 @@ dependencies = [
  "lmesh",
  "lmods",
  "lnet",
+ "lphys",
  "lrender",
  "lworldgen",
  "paranoid-android",

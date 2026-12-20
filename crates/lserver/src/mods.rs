@@ -201,6 +201,17 @@ pub(crate) enum ModTask {
         /// Vida restante.
         health: u16,
     },
+    /// Hook de motor (ola A3): despacha [`ModEvent::EngineHook`] a los mods
+    /// con capacidad `engine_hooks`. El mod puede responder con comandos
+    /// (p. ej. `set_physics`) para controlar el subsistema.
+    EngineHook {
+        /// Subsistema del motor: "physics", "movement", "ai", "render", …
+        subsystem: String,
+        /// Nombre del hook dentro del subsistema.
+        hook: String,
+        /// Entidad objetivo del hook (None para hooks globales).
+        target: Option<String>,
+    },
     /// Apagado: despachar [`ModEvent::Shutdown`] a los mods y terminar.
     Shutdown,
 }
@@ -619,6 +630,20 @@ impl ModHostAccess for ServerHost {
                     send_entity_damage(&self.inner, &name, amount, health);
                 }
             }
+            // Ola A3: `register_engine_hook` declara que el mod quiere recibir
+            // eventos `ModEvent::EngineHook` del subsistema indicado. No tiene
+            // efecto en el mundo por sí solo (es una suscripción): el host
+            // dispara los eventos y el mod responde con comandos válidos.
+            // Capability: EngineHooks (peligrosa, ya validada por el VM y la
+            // segunda barrera aquí).
+            ModCommand::RegisterEngineHook { subsystem, hook } => {
+                debug!(
+                    mod = mod_name,
+                    %subsystem,
+                    %hook,
+                    "engine hook registrado (ola A3)"
+                );
+            }
         }
         Ok(())
     }
@@ -892,6 +917,22 @@ fn mod_thread_loop(
                     health,
                 }) {
                     warn!(%err, "errores despachando ModEvent::EntityDamage");
+                }
+                drain_and_execute(&mut registry, &host);
+            }
+            // Ola A3: eventos de engine hook a los mods con capacidad
+            // `engine_hooks` (peligrosa, gated por consentimiento).
+            Ok(ModTask::EngineHook {
+                subsystem,
+                hook,
+                target,
+            }) => {
+                if let Err(err) = registry.dispatch_event(&ModEvent::EngineHook {
+                    subsystem,
+                    hook,
+                    target,
+                }) {
+                    warn!(%err, "errores despachando ModEvent::EngineHook");
                 }
                 drain_and_execute(&mut registry, &host);
             }

@@ -134,6 +134,17 @@ pub(crate) fn simulate_entities(inner: &Inner, dtime: f32, mod_tx: Option<&Sende
             warn!(%err, "el hilo de mods ya no acepta eventos EntityTick");
             return;
         }
+        // Ola A3: disparar el hook de motor "physics/on_step" para esta
+        // entidad (mods con capacidad `engine_hooks` pueden sobrescribir la
+        // física en la próxima iteración mediante comandos válidos).
+        if let Err(err) = tx.send(ModTask::EngineHook {
+            subsystem: "physics".into(),
+            hook: "on_step".into(),
+            target: Some(info.name.clone()),
+        }) {
+            warn!(%err, "el hilo de mods ya no acepta eventos EngineHook");
+            return;
+        }
         if info.damage > 0 {
             if let Err(err) = tx.send(ModTask::EntityDamage {
                 name: info.name,

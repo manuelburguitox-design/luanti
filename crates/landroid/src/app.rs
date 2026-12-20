@@ -85,6 +85,7 @@ use std::time::{Duration, Instant};
 
 use lcore::{V3F, V3S};
 use lmesh::BlockMesh;
+use lphys::{Body, MoveInput, PhysicsConfig};
 use lrender::{Camera, RenderSettings, Renderer};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
@@ -209,6 +210,14 @@ pub struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer<'static>>,
     camera: Camera,
+    /// Cuerpo físico del jugador (ola A3): gravedad, colisión, salto y daño
+    /// por caída simulados con `lphys` contra el mapa del mundo solo. La
+    /// cámara sigue al cuerpo (posición + `eye_height`).
+    player_body: Body,
+    /// Config de física del jugador (defaults de `lphys`; los mods pueden
+    /// sobrescribirla vía `set_physics` con target `LOCAL_PLAYER` en una
+    /// versión posterior).
+    player_physics: PhysicsConfig,
     controls: TouchControls,
     /// Ajuste por datos de los controles (ola A2c): `controls.toml` opcional
     /// en [`MODS_DIR`]; defaults = constantes históricas de `controls`.
@@ -318,12 +327,18 @@ impl App {
         }
         let mut controls = TouchControls::default();
         controls.apply_config(&controls_config);
+        let spawn = initial_spawn_position();
+        let mut player_body = Body::new(V3F::new(spawn.x, spawn.y + 1.62, spawn.z));
+        player_body.health = PhysicsConfig::default().max_health;
+        let player_physics = PhysicsConfig::default();
         Self {
             instance: primary_instance(),
             backend_label: BACKENDS_PRIMARY_LABEL,
             window: None,
             renderer: None,
-            camera: Camera::new(initial_spawn_position(), SPAWN_YAW_DEG, SPAWN_PITCH_DEG),
+            camera: Camera::new(spawn, SPAWN_YAW_DEG, SPAWN_PITCH_DEG),
+            player_body,
+            player_physics,
             controls,
             controls_config,
             world,
@@ -753,26 +768,34 @@ impl App {
         let pitch = self.camera.pitch_deg() + d_pitch;
         self.camera.set_yaw_pitch(yaw, pitch);
 
-        // Vuelo libre (v1, sin gravedad/colisiones — documentado): el eje del
-        // joystick se aplica a `forward` (con su componente vertical: empujar
-        // el joystick hacia arriba vuela hacia donde se mira) y `right`. La
-        // velocidad es configurable por datos (ola A2c: `controls.toml`).
+        // Física del jugador (ola A3): gravedad, colisión, salto y daño por
+        // caída con `lphys` contra el mapa del mundo solo. El eje del joystick
+        // se convierte en un vector de deseo en espacio mundial; el cuerpo se
+        // simula y la cámara lo sigue (posición + eye_height).
         let [forward_axis, strafe_axis] = self.controls.move_axis();
-        if forward_axis != 0.0 || strafe_axis != 0.0 {
-            let forward = self.camera.forward();
-            let right = self.camera.right();
-            let speed = self.controls_config.move_speed * dt.as_secs_f32();
-            let position = self.camera.position();
-            let move_vec = [
-                (forward[0] * forward_axis + right[0] * strafe_axis) * speed,
-                (forward[1] * forward_axis + right[1] * strafe_axis) * speed,
-                (forward[2] * forward_axis + right[2] * strafe_axis) * speed,
-            ];
-            self.camera.set_position(V3F::new(
-                position.x + move_vec[0],
-                position.y + move_vec[1],
-                position.z + move_vec[2],
-            ));
+        let forward = self.camera.forward();
+        let right = self.camera.right();
+        let wish = V3F::new(
+            forward[0] * forward_axis + right[0] * strafe_axis,
+            0.0,
+            forward[2] * forward_axis + right[2] * strafe_axis,
+        );
+        let input = MoveInput::walk(wish);
+        let solid = crate::solo_mods::WorldSolid { world: &self.world };
+        let result =
+            self.player_body
+                .simulate(&input, &self.player_physics, &solid, dt.as_secs_f32());
+        let eye = V3F::new(0.0, self.player_physics.eye_height, 0.0);
+        self.camera.set_position(self.player_body.position + eye);
+
+        // Daño por caída del jugador: se loguea (el HUD de vida llega con el
+        // juego por defecto).
+        if result.damage > 0 {
+            tracing::warn!(
+                damage = result.damage,
+                health = self.player_body.health,
+                "landroid: jugador sufrió daño por caída"
+            );
         }
 
         // Ola A2c: tick de mods — hot reload del watcher, reloj de los node

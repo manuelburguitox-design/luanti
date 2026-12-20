@@ -272,6 +272,9 @@ struct ScriptHandlers {
     on_node_change: Option<RegistryKey>,
     on_entity_tick: Option<RegistryKey>,
     on_damage: Option<RegistryKey>,
+    /// Handler de engine hook (ola A3): el motor dispara `ModEvent::EngineHook`
+    /// y este handler lo recibe con `(subsystem, hook, target)`.
+    on_engine_hook: Option<RegistryKey>,
 }
 
 impl ScriptHandlers {
@@ -294,6 +297,7 @@ impl ScriptHandlers {
             ("on_node_change", &mut self.on_node_change),
             ("on_entity_tick", &mut self.on_entity_tick),
             ("on_damage", &mut self.on_damage),
+            ("on_engine_hook", &mut self.on_engine_hook),
         ];
         for (field, slot) in fields {
             let context = format!("script '{script}' handler '{field}'");
@@ -324,6 +328,7 @@ impl ScriptHandlers {
             ModEvent::NodeChange { .. } => self.on_node_change.as_ref(),
             ModEvent::EntityTick { .. } => self.on_entity_tick.as_ref(),
             ModEvent::EntityDamage { .. } => self.on_damage.as_ref(),
+            ModEvent::EngineHook { .. } => self.on_engine_hook.as_ref(),
         }
     }
 }
@@ -639,6 +644,12 @@ impl LuauInstance {
                 amount,
                 health,
             } => thread.resume::<()>((name, amount as f64, health as f64)),
+            // Ola A3: on_engine_hook(subsystem, hook, target).
+            HandlerArgs::EngineHook {
+                subsystem,
+                hook,
+                target,
+            } => thread.resume::<()>((subsystem, hook, target)),
         };
         result.map_err(|error| map_luau_error(&self.mod_name, &context, error))
     }
@@ -672,6 +683,12 @@ enum HandlerArgs {
         name: String,
         amount: u16,
         health: u16,
+    },
+    /// Ola A3: engine hook (subsystem, hook, target).
+    EngineHook {
+        subsystem: String,
+        hook: String,
+        target: Option<String>,
     },
 }
 
@@ -725,6 +742,18 @@ impl ModInstance for LuauInstance {
                     name: name.clone(),
                     amount: *amount,
                     health: *health,
+                },
+            ),
+            ModEvent::EngineHook {
+                subsystem,
+                hook,
+                target,
+            } => self.call_handler(
+                event,
+                HandlerArgs::EngineHook {
+                    subsystem: subsystem.clone(),
+                    hook: hook.clone(),
+                    target: target.clone(),
                 },
             ),
             _ => self.call_handler(event, HandlerArgs::None),
@@ -877,6 +906,12 @@ fn parse_command(name: &str, args: &[Value<'_>]) -> std::result::Result<ModComma
             let name = parse_string(args, 0, "damage_entity")?;
             let amount = parse_count(args, 1, "damage_entity")?;
             Ok(ModCommand::DamageEntity { name, amount })
+        }
+        // Ola A3: engine hooks (peligrosas, gated por consentimiento).
+        "register_engine_hook" => {
+            let subsystem = parse_string(args, 0, "register_engine_hook")?;
+            let hook = parse_string(args, 1, "register_engine_hook")?;
+            Ok(ModCommand::RegisterEngineHook { subsystem, hook })
         }
         other => Err(format!("unknown command '{other}'")),
     }

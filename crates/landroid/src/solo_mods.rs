@@ -71,12 +71,13 @@
 //! El modo solo es efímero (sin guardado; `lpersist` es de `lserver`): las
 //! ediciones de mods/jugador se pierden al cerrar la app. Subset documentado.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use lcore::{NodeId, V3S};
+use lcore::{NodeId, V3F, V3S};
 use lmap::timers::NodeTimers;
 use lmods::api::{ModCommand, ModEvent, ModQuery, ModQueryResult};
 use lmods::luau::LuauRuntime;
@@ -84,6 +85,7 @@ use lmods::manifest::ModManifest;
 use lmods::registry::ModRegistry;
 use lmods::runtime::ModHostAccess;
 use lmods::watcher::{ModWatcher, DEFAULT_POLL_INTERVAL};
+use lphys::{Body, MoveInput, PhysicsConfig, SolidProvider};
 
 use crate::world::WorldState;
 
@@ -95,6 +97,71 @@ pub const MODS_DIR: &str = "/sdcard/Download/luanti-mods";
 /// Nombre del jugador local para [`ModEvent::NodeChange`] en modo solo (no
 /// hay identidades autenticadas: el jugador ES la app).
 pub const LOCAL_PLAYER: &str = "local";
+
+/// Adaptador de [`SolidProvider`] sobre el [`WorldState`] del modo solo:
+/// un vóxel es sólido si su bloque existe, su contenido está registrado y su
+/// definición es `solid` ([`WorldState::solid_at`]).
+struct WorldSolid<'a> {
+    world: &'a WorldState,
+}
+
+impl SolidProvider for WorldSolid<'_> {
+    fn is_solid(&self, pos: V3S) -> bool {
+        WorldState::solid_at(self.world.map(), self.world.contents(), pos)
+    }
+}
+
+/// Override de física por entidad del modo solo (ola A3): los valores son el
+/// estado completo del override (gravedad, salto, velocidad, vuelo).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhysicsOverride {
+    /// Gravedad (bloques/seg², + hacia abajo; 0 = flotante).
+    pub gravity: f32,
+    /// Velocidad de salto (bloques/segundo).
+    pub jump: f32,
+    /// Velocidad de movimiento (bloques/segundo).
+    pub speed: f32,
+    /// ¿Vuelo (sin gravedad, 3D directo)?
+    pub flying: bool,
+}
+
+impl Default for PhysicsOverride {
+    fn default() -> Self {
+        let cfg = PhysicsConfig::default();
+        Self {
+            gravity: cfg.gravity,
+            jump: cfg.jump_velocity,
+            speed: cfg.walk_speed,
+            flying: false,
+        }
+    }
+}
+
+impl PhysicsOverride {
+    /// Proyecta el override sobre un [`PhysicsConfig`] base.
+    #[must_use]
+    pub fn apply_to(&self, base: PhysicsConfig) -> PhysicsConfig {
+        PhysicsConfig {
+            gravity: self.gravity,
+            jump_velocity: self.jump,
+            walk_speed: self.speed,
+            ..base
+        }
+        .sanitized()
+    }
+}
+
+/// Cuerpo físico de una entidad del modo solo (ola A3): wrapea [`Body`] de
+/// `lphys` con tipo y override de física.
+struct SoloEntity {
+    /// Etiqueta de tipo (p. ej. `"mobs:stone_golem"`).
+    #[allow(dead_code)]
+    kind: String,
+    /// Cuerpo físico (posición, velocidad, vida, vuelo).
+    body: Body,
+    /// Override de física efectivo.
+    physics: PhysicsOverride,
+}
 
 /// Host de mods del modo solo (ver la cabecera del módulo para el subset).
 ///
@@ -146,6 +213,20 @@ impl ModHostAccess for SoloModHost {
             ModQuery::GetTime => {
                 ModQueryResult::Time(f32::from_bits(self.time_bits.load(Ordering::Relaxed)))
             }
+            // Ola A3: snapshot de una entidad del modo solo.
+            ModQuery::GetEntity { name } => {
+                // `SoloModHost` no tiene acceso a `self.entities` (es un
+                // valor compartido sin el registro): devuelve NotFound; el
+                // registro de entidades vive en `SoloMods` y las consultas
+                // de entidad se resuelven contra él en una versión posterior.
+                // Por ahora, `GetEntity` en modo solo responde NotFound.
+                tracing::warn!(
+                    mod = mod_name,
+                    %name,
+                    "landroid: host.query(GetEntity) no disponible en el modo solo (subset A3)"
+                );
+                ModQueryResult::NotFound
+            }
             // Subset A2c (ver la cabecera): el host no ve el `WorldState`.
             other => {
                 tracing::warn!(
@@ -169,6 +250,9 @@ pub struct SoloMods {
     time_bits: Arc<AtomicU32>,
     /// Hot reload best effort (`None` sin watcher: directorio ausente).
     watcher: Option<ModWatcher>,
+    /// Registro de entidades del modo solo (ola A3): el tick de mundo las
+    /// simula con `lphys` y los mods las controlan por comandos validados.
+    entities: BTreeMap<String, SoloEntity>,
 }
 
 impl SoloMods {
@@ -196,6 +280,7 @@ impl SoloMods {
             timers: NodeTimers::new(),
             time_bits,
             watcher: None,
+            entities: BTreeMap::new(),
         };
         // El contenido declarado por los mods entra en el registro del mundo
         // ANTES del Init (los handlers pueden colocar su propio contenido) y
@@ -299,6 +384,50 @@ impl SoloMods {
             }
             self.drain(world);
         }
+        // Ola A3: simula las entidades con `lphys` contra el mapa del mundo
+        // solo y despacha eventos de IA / daño a los mods.
+        if !self.entities.is_empty() {
+            let solid = WorldSolid { world };
+            let mut entity_ticks = Vec::new();
+            let mut entity_damages = Vec::new();
+            for (name, entity) in &mut self.entities {
+                let cfg = entity.physics.apply_to(PhysicsConfig::default());
+                let result = entity.body.simulate(&MoveInput::NONE, &cfg, &solid, dtime);
+                entity_ticks.push((
+                    name.clone(),
+                    V3S::new(
+                        entity.body.position.x.floor() as i16,
+                        entity.body.position.y.floor() as i16,
+                        entity.body.position.z.floor() as i16,
+                    ),
+                    entity.body.on_ground,
+                    entity.body.health,
+                ));
+                if result.damage > 0 {
+                    entity_damages.push((name.clone(), result.damage, entity.body.health));
+                }
+            }
+            for (name, pos, on_ground, health) in entity_ticks {
+                if let Err(err) = self.registry.dispatch_event(&ModEvent::EntityTick {
+                    name,
+                    pos,
+                    on_ground,
+                    health,
+                }) {
+                    tracing::warn!(%err, "landroid: errores despachando on_entity_tick");
+                }
+            }
+            for (name, amount, health) in entity_damages {
+                if let Err(err) = self.registry.dispatch_event(&ModEvent::EntityDamage {
+                    name,
+                    amount,
+                    health,
+                }) {
+                    tracing::warn!(%err, "landroid: errores despachando on_damage");
+                }
+            }
+            self.drain(world);
+        }
         // Reloj compartido para las consultas `GetTime` de los scripts.
         self.time_bits
             .store(self.timers.time().to_bits(), Ordering::Relaxed);
@@ -398,20 +527,168 @@ impl SoloMods {
                         "landroid: comandos de gameplay (inventario/crafteo) no disponibles en el modo solo (todavía)"
                     );
                 }
-                // Ola A3 (pieza B pendiente): física/entidades del modo solo.
-                // La segunda barrera de capacidades ya se validó arriba; el
-                // jugador físico + registro de entidades del modo solo se
-                // cablean en la siguiente pieza (lphys ya está listo). Mientras,
-                // se deniega con log (aislamiento: la app sigue viva).
-                ModCommand::SetPhysics { .. }
-                | ModCommand::SpawnEntity { .. }
-                | ModCommand::RemoveEntity { .. }
-                | ModCommand::TeleportEntity { .. }
-                | ModCommand::SetEntityVelocity { .. }
-                | ModCommand::DamageEntity { .. } => {
-                    tracing::warn!(
+                // Ola A3: física y entidades del modo solo. La segunda
+                // barrera de capacidades ya se validó arriba. Las entidades
+                // viven en el registro local y se simulan con `lphys` en
+                // cada tick.
+                ModCommand::SetPhysics {
+                    target,
+                    gravity,
+                    jump,
+                    speed,
+                    flying,
+                } => {
+                    let physics = PhysicsOverride {
+                        gravity,
+                        jump,
+                        speed,
+                        flying,
+                    };
+                    if let Some(entity) = self.entities.get_mut(&target) {
+                        entity.body.flying = physics.flying;
+                        entity.physics = physics;
+                        tracing::debug!(
+                            mod = %mod_name,
+                            %target,
+                            gravity,
+                            jump,
+                            speed,
+                            flying,
+                            "landroid: física de entidad ajustada"
+                        );
+                    } else if target == LOCAL_PLAYER {
+                        // El jugador local no está en el registro de entidades
+                        // (su cuerpo lo lleva `App`): se aplica al jugador en
+                        // el siguiente tick vía `App::set_player_physics`.
+                        tracing::warn!(
+                            mod = %mod_name,
+                            %target,
+                            "landroid: set_physics sobre el jugador local aún no soportado (física del jugador en app.rs)"
+                        );
+                    } else {
+                        tracing::warn!(
+                            mod = mod_name,
+                            %target,
+                            "landroid: set_physics: la entidad no existe"
+                        );
+                    }
+                }
+                ModCommand::SpawnEntity { name, kind, pos } => {
+                    if self.entities.contains_key(&name) {
+                        tracing::warn!(
+                            mod = %mod_name,
+                            %name,
+                            "landroid: spawn_entity: la entidad ya existe"
+                        );
+                        continue;
+                    }
+                    let mut body = Body::new(V3F::new(
+                        pos.x as f32 + 0.5,
+                        pos.y as f32,
+                        pos.z as f32 + 0.5,
+                    ));
+                    body.health = PhysicsConfig::default().max_health;
+                    self.entities.insert(
+                        name.clone(),
+                        SoloEntity {
+                            kind: kind.clone(),
+                            body,
+                            physics: PhysicsOverride::default(),
+                        },
+                    );
+                    tracing::info!(
                         mod = %mod_name,
-                        "landroid: comandos de física/entidades aún no cableados en el modo solo (ola A3)"
+                        %name,
+                        %kind,
+                        ?pos,
+                        "landroid: entidad spawnneada"
+                    );
+                }
+                ModCommand::RemoveEntity { name } => {
+                    if self.entities.remove(&name).is_some() {
+                        tracing::info!(mod = %mod_name, %name, "landroid: entidad eliminada");
+                    } else {
+                        tracing::warn!(
+                            mod = mod_name,
+                            %name,
+                            "landroid: remove_entity: la entidad no existe"
+                        );
+                    }
+                }
+                ModCommand::TeleportEntity { name, pos } => {
+                    if let Some(entity) = self.entities.get_mut(&name) {
+                        entity.body.position =
+                            V3F::new(pos.x as f32 + 0.5, pos.y as f32, pos.z as f32 + 0.5);
+                        entity.body.velocity = V3F::ZERO;
+                        entity.body.on_ground = false;
+                        tracing::debug!(
+                            mod = %mod_name,
+                            %name,
+                            ?pos,
+                            "landroid: entidad teletransportada"
+                        );
+                    } else {
+                        tracing::warn!(
+                            mod = mod_name,
+                            %name,
+                            "landroid: teleport_entity: la entidad no existe"
+                        );
+                    }
+                }
+                ModCommand::SetEntityVelocity { name, vx, vy, vz } => {
+                    if let Some(entity) = self.entities.get_mut(&name) {
+                        entity.body.velocity = V3F::new(
+                            if vx.is_finite() { vx } else { 0.0 },
+                            if vy.is_finite() { vy } else { 0.0 },
+                            if vz.is_finite() { vz } else { 0.0 },
+                        );
+                        tracing::debug!(
+                            mod = %mod_name,
+                            %name,
+                            vx,
+                            vy,
+                            vz,
+                            "landroid: velocidad de entidad fijada"
+                        );
+                    } else {
+                        tracing::warn!(
+                            mod = mod_name,
+                            %name,
+                            "landroid: set_entity_velocity: la entidad no existe"
+                        );
+                    }
+                }
+                ModCommand::DamageEntity { name, amount } => {
+                    if let Some(entity) = self.entities.get_mut(&name) {
+                        let before = entity.body.health;
+                        entity.body.hurt(amount);
+                        let after = entity.body.health;
+                        tracing::warn!(
+                            mod = %mod_name,
+                            %name,
+                            amount,
+                            before,
+                            after,
+                            "landroid: entidad dañada"
+                        );
+                    } else {
+                        tracing::warn!(
+                            mod = mod_name,
+                            %name,
+                            "landroid: damage_entity: la entidad no existe"
+                        );
+                    }
+                }
+                // Ola A3: `register_engine_hook` en el modo solo es una
+                // suscripción a eventos de motor (no tiene efecto directo
+                // sobre el mundo solo). Se valida la capacidad (ya hecha por
+                // el VM y la segunda barrera) y se loguea.
+                ModCommand::RegisterEngineHook { subsystem, hook } => {
+                    tracing::debug!(
+                        mod = %mod_name,
+                        %subsystem,
+                        %hook,
+                        "landroid: engine hook registrado (modo solo)"
                     );
                 }
             }

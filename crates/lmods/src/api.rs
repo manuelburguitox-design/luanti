@@ -168,8 +168,24 @@ pub enum ModCommand {
         /// host decide si la elimina o la deja inertes, subset documentado).
         amount: u16,
     },
+    // -- Ola A3: engine hooks (capacidad peligrosa, gated por consentimiento) --
+    /// Registra un hook de motor: el host invocará al mod en el punto de
+    /// integración del subsistema dado (ola A3). El mod responde encolando
+    /// comandos (p. ej. `set_physics`, `set_entity_velocity`) para controlar
+    /// o sustituir el comportamiento del motor. Capability:
+    /// [`Capability::EngineHooks`] (peligrosa: requiere consentimiento
+    /// explícito del usuario/servidor).
+    RegisterEngineHook {
+        /// Subsistema del motor: "physics", "movement", "ai", "render",
+        /// "camera", "particles", "audio", "input".
+        subsystem: String,
+        /// Nombre del hook dentro del subsistema (p. ej. "on_step" para
+        /// física, "on_frame" para render).
+        hook: String,
+    },
 }
 
+/// Consulta síncrona de solo lectura sobre el mundo.
 impl ModCommand {
     /// Capacidad que el mod necesita para ejecutar este comando.
     ///
@@ -190,6 +206,7 @@ impl ModCommand {
             | Self::TeleportEntity { .. }
             | Self::SetEntityVelocity { .. }
             | Self::DamageEntity { .. } => Capability::Entities,
+            Self::RegisterEngineHook { .. } => Capability::EngineHooks,
         }
     }
 }
@@ -353,6 +370,22 @@ pub enum ModEvent {
         /// Vida restante tras el daño.
         health: u16,
     },
+    /// Hook de motor (ola A3): el host lo dispara en el punto de integración
+    /// de un subsistema (física, movimiento, IA, render…). El mod lo recibe
+    /// si declara `engine_hooks` (capacidad peligrosa, gated por
+    /// consentimiento) y puede responder encolando comandos
+    /// (`set_physics`, `set_entity_velocity`, …) para controlar o sustituir
+    /// el comportamiento del motor. Handler Luau:
+    /// `on_engine_hook(subsystem, hook, target)`. Capability: `engine_hooks`.
+    EngineHook {
+        /// Subsistema del motor: "physics", "movement", "ai", "render",
+        /// "camera", "particles", "audio", "input".
+        subsystem: String,
+        /// Nombre del hook dentro del subsistema (p. ej. "on_step").
+        hook: String,
+        /// Entidad objetivo del hook (None para hooks globales del subsistema).
+        target: Option<String>,
+    },
 }
 
 impl ModEvent {
@@ -367,6 +400,7 @@ impl ModEvent {
             Self::NodeChange { .. } => "NodeChange",
             Self::EntityTick { .. } => "EntityTick",
             Self::EntityDamage { .. } => "EntityDamage",
+            Self::EngineHook { .. } => "EngineHook",
         }
     }
 
@@ -386,6 +420,7 @@ impl ModEvent {
             Self::Generate { .. } => Some(Capability::Generation),
             Self::NodeChange { .. } => Some(Capability::NodeEvents),
             Self::EntityTick { .. } | Self::EntityDamage { .. } => Some(Capability::Entities),
+            Self::EngineHook { .. } => Some(Capability::EngineHooks),
             Self::Init | Self::Shutdown | Self::Reload | Self::Timer { .. } => None,
         }
     }
@@ -511,6 +546,15 @@ mod tests {
             .capability(),
             Capability::Entities
         );
+        // Ola A3: register_engine_hook exige `engine_hooks` (peligrosa).
+        assert_eq!(
+            ModCommand::RegisterEngineHook {
+                subsystem: "physics".into(),
+                hook: "on_step".into()
+            }
+            .capability(),
+            Capability::EngineHooks
+        );
     }
 
     #[test]
@@ -574,6 +618,16 @@ mod tests {
             .name(),
             "EntityDamage"
         );
+        // Ola A3: engine hook.
+        assert_eq!(
+            ModEvent::EngineHook {
+                subsystem: "physics".into(),
+                hook: "on_step".into(),
+                target: Some("golem".into()),
+            }
+            .name(),
+            "EngineHook"
+        );
     }
 
     #[test]
@@ -613,6 +667,16 @@ mod tests {
             }
             .required_capability(),
             Some(Capability::Entities)
+        );
+        // Ola A3: EngineHook exige `engine_hooks`.
+        assert_eq!(
+            ModEvent::EngineHook {
+                subsystem: "physics".into(),
+                hook: "on_step".into(),
+                target: None,
+            }
+            .required_capability(),
+            Some(Capability::EngineHooks)
         );
         assert_eq!(ModEvent::Init.required_capability(), None);
         assert_eq!(ModEvent::Shutdown.required_capability(), None);

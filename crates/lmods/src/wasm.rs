@@ -687,6 +687,10 @@ impl ModInstance for WasmInstance {
             // entidad/sonido tampoco están en el ABI binario, ver la doc del
             // módulo). No-op seguro.
             ModEvent::EntityTick { .. } | ModEvent::EntityDamage { .. } => Ok(()),
+            // Ola A3: engine hooks tampoco tienen ABI WASM todavía (el
+            // backend Luau las soporta). No-op seguro: el módulo WASM sigue
+            // vivo y el resto de eventos funcionan igual.
+            ModEvent::EngineHook { .. } => Ok(()),
         }
     }
 
