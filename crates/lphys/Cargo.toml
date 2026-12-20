@@ -1,0 +1,12 @@
+[package]
+name = "lphys"
+description = "Física de vóxeles determinista del motor Luanti en Rust: gravedad, colisión AABB contra el mapa, fricción, salto y daño por caída (ola A3 de la API de mods)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lcore = { path = "../lcore" }
+lmap = { path = "../lmap" }
+serde = { workspace = true }
