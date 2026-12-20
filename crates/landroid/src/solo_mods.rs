@@ -79,11 +79,12 @@ use std::sync::Arc;
 
 use lcore::{NodeId, V3F, V3S};
 use lmap::timers::NodeTimers;
-use lmods::api::{ModCommand, ModEvent, ModQuery, ModQueryResult};
+use lmods::api::{FormDef, FormId, ModCommand, ModEvent, ModQuery, ModQueryResult, UiElementId};
 use lmods::luau::LuauRuntime;
 use lmods::manifest::ModManifest;
 use lmods::registry::ModRegistry;
 use lmods::runtime::ModHostAccess;
+use lmods::visual::{CameraView, LiveParticle, VisualState};
 use lmods::watcher::{ModWatcher, DEFAULT_POLL_INTERVAL};
 use lphys::{Body, MoveInput, PhysicsConfig, SolidProvider};
 
@@ -261,7 +262,21 @@ pub struct SoloMods {
     /// un mod vía `SetPhysics`; lo aplica [`crate::app::App`] antes de
     /// simular al jugador cada frame.
     player_physics_override: Option<PhysicsOverride>,
+    /// Estado visual de los mods (ola A4, capa visual 2): los cinco registros
+    /// (texturas, modelos, partículas, UI y cámaras) + simulación. Lo avanza
+    /// [`SoloMods::tick`] y lo leen `App` (cámara activa, partículas,
+    /// formularios) y los handlers Luau (eventos visuales).
+    visual: VisualState,
+    /// Posición de los pies del jugador local en el mundo (la actualiza
+    /// [`crate::app::App`] antes del tick) para que las cámaras vinculadas y
+    /// los emisores anclados a `LOCAL_PLAYER` lo sigan.
+    local_player_feet: [f32; 3],
 }
+
+/// Tope de rondas de drenaje por evento (los comandos visuales generan
+/// eventos cuyos handlers pueden encolar más comandos; mismo tope que
+/// `lserver`).
+const MAX_DRAIN_ROUNDS: usize = 8;
 
 impl SoloMods {
     /// Carga los mods de `mods_dir` sobre `world` (ver la cabecera: carga →
@@ -291,6 +306,8 @@ impl SoloMods {
             entities: BTreeMap::new(),
             engine_hooks: BTreeMap::new(),
             player_physics_override: None,
+            visual: VisualState::new(),
+            local_player_feet: [0.0; 3],
         };
         // El contenido declarado por los mods entra en el registro del mundo
         // ANTES del Init (los handlers pueden colocar su propio contenido) y
@@ -438,6 +455,29 @@ impl SoloMods {
             }
             self.drain(world);
         }
+        // Ola A4: simulación visual (secuencias de cámara, cámaras vinculadas
+        // a entidades/jugador local, partículas) y despacho de sus eventos
+        // (`ParticleEmitted`, `CameraMoved`) a los handlers Luau. El drenaje
+        // final del tick aplica los comandos que encolen.
+        let mut visual_entities: Vec<(String, [f32; 3])> = self
+            .entities
+            .iter()
+            .map(|(name, entity)| {
+                (
+                    name.clone(),
+                    [
+                        entity.body.position.x,
+                        entity.body.position.y,
+                        entity.body.position.z,
+                    ],
+                )
+            })
+            .collect();
+        visual_entities.push((LOCAL_PLAYER.to_string(), self.local_player_feet));
+        let visual_events = self.visual.tick(dtime, &visual_entities);
+        for event in &visual_events {
+            self.dispatch_visual_event(event);
+        }
         // Ola A3: despacha los hooks de motor registrados (física, movimiento,
         // IA, render, cámara, partículas, audio, input) a los mods con
         // capacidad `engine_hooks`. Cada mod recibe un `ModEvent::EngineHook`
@@ -477,6 +517,54 @@ impl SoloMods {
         &self.engine_hooks
     }
 
+    /// Actualiza la posición de los pies del jugador local (ola A4): la usa
+    /// la simulación visual para cámaras vinculadas y emisores anclados a
+    /// `LOCAL_PLAYER`. `App` la llama cada frame antes de [`SoloMods::tick`].
+    pub fn set_local_player_feet(&mut self, feet: [f32; 3]) {
+        if feet.iter().all(|value| value.is_finite()) {
+            self.local_player_feet = feet;
+        }
+    }
+
+    /// Cámara de mod activa (la primera creada con `create_camera`), si hay
+    /// alguna (ola A4). `App` la aplica a la vista del jugador.
+    #[must_use]
+    pub fn active_camera_view(&self) -> Option<CameraView> {
+        self.visual.active_camera_view()
+    }
+
+    /// Partículas vivas de los mods para el overlay 2D (ola A4).
+    #[must_use]
+    pub fn live_particles(&self) -> Vec<LiveParticle> {
+        self.visual.live_particles()
+    }
+
+    /// Formularios abiertos del jugador local (ola A4), en orden de apertura.
+    #[must_use]
+    pub fn active_forms(&self) -> Vec<&FormDef> {
+        self.visual.active_forms(LOCAL_PLAYER)
+    }
+
+    /// Estado visual completo (registros + simulación) para diagnóstico y
+    /// render (solo lectura; ola A4).
+    #[must_use]
+    pub fn visual(&self) -> &VisualState {
+        &self.visual
+    }
+
+    /// Encola un [`ModEvent::FormEvent`] (el jugador local pulsó el elemento
+    /// interactivo `element` del formulario `form_id`; ola A4) y drena los
+    /// comandos que encole el handler `on_form_event`.
+    pub fn on_form_event(&mut self, world: &mut WorldState, form_id: &str, element: &str) {
+        if let Err(err) = self.registry.dispatch_event(&ModEvent::FormEvent {
+            form_id: FormId(form_id.to_string()),
+            element: UiElementId(element.to_string()),
+        }) {
+            tracing::warn!(%form_id, %element, %err, "landroid: errores despachando on_form_event");
+        }
+        self.drain(world);
+    }
+
     /// Recarga un mod (hot reload) y despacha [`ModEvent::Reload`] a la
     /// instancia nueva; si el reload falla, se conserva la anterior (garantía
     /// de [`ModRegistry::reload`]). El contenido de mods NO se re-registra
@@ -498,10 +586,38 @@ impl SoloMods {
         self.drain(world);
     }
 
+    /// Despacha un evento visual a los handlers de los mods (logueando el
+    /// fallo sin tumbar el frame; ola A4).
+    fn dispatch_visual_event(&mut self, event: &ModEvent) {
+        if let Err(err) = self.registry.dispatch_event(event) {
+            if matches!(event, ModEvent::ParticleEmitted { .. }) {
+                tracing::debug!(%err, "landroid: errores despachando on_particle_emitted");
+            } else {
+                tracing::warn!(?event, %err, "landroid: errores despachando evento visual");
+            }
+        }
+    }
+
     /// Drena la cola de comandos de todos los mods y los aplica al mundo
     /// solo con la segunda barrera de capacidades (espejo de `lserver`; el
-    /// VM ya filtró al encolar). Ver la cabecera para el subset de comandos.
+    /// VM ya filtró al encolar). Ola A4: tras aplicar los comandos despacha
+    /// los eventos visuales pendientes en [`VisualState`] y vuelve a drenar
+    /// lo que encolen sus handlers (hasta [`MAX_DRAIN_ROUNDS`] rondas).
     fn drain(&mut self, world: &mut WorldState) {
+        for _ in 0..MAX_DRAIN_ROUNDS {
+            self.drain_commands(world);
+            let events = self.visual.take_events();
+            if events.is_empty() {
+                break;
+            }
+            for event in &events {
+                self.dispatch_visual_event(event);
+            }
+        }
+    }
+
+    /// Una pasada de drenaje de comandos (ver [`SoloMods::drain`]).
+    fn drain_commands(&mut self, world: &mut WorldState) {
         for (mod_name, cmd, capability) in self.registry.drain_all_commands() {
             // Segunda barrera: la capacidad debe estar declarada en el
             // manifiesto del mod (defensa en profundidad, como en lserver).
@@ -515,6 +631,22 @@ impl SoloMods {
                     %capability,
                     "landroid: comando de mod denegado (capacidad no declarada)"
                 );
+                continue;
+            }
+            // Ola A4: comandos visuales (capa visual 2) → `VisualState`
+            // (validación + registro + evento). `None` = no es visual y sigue
+            // el match normal.
+            if let Some(result) = self.visual.apply(&cmd) {
+                match result {
+                    Ok(()) => {
+                        tracing::debug!(mod = %mod_name, "landroid: comando visual aplicado (ola A4)")
+                    }
+                    Err(err) => tracing::warn!(
+                        mod = %mod_name,
+                        %err,
+                        "landroid: comando visual rechazado (ola A4; el mod sigue)"
+                    ),
+                }
                 continue;
             }
             match cmd {
@@ -747,108 +879,22 @@ impl SoloMods {
                         "landroid: engine hook registrado (modo solo)"
                     );
                 }
-                // Ola A4: Capa visual 2. En el modo solo (landroid) estas
-                // órdenes aún no tienen implementación de render/UI/cámara,
-                // pero se aceptan y se loguean para que el mod no falle.
-                // La capacidad ya se validó en la segunda barrera (arriba).
-                ModCommand::SetTexturePack { pack } => {
-                    tracing::info!(
-                        mod = %mod_name,
-                        pack = %pack.id.0,
-                        texturas = pack.entries.len(),
-                        "landroid: set_texture_pack: aceptado (sin render aún)"
-                    );
-                }
-                ModCommand::SetModel { model } => {
-                    tracing::info!(
-                        mod = %mod_name,
-                        modelo = %model.id.0,
-                        formato = ?model.format,
-                        "landroid: set_model: aceptado (sin render aún)"
-                    );
-                }
-                ModCommand::SetParticlePack { pack } => {
-                    tracing::info!(
-                        mod = %mod_name,
-                        pack = %pack.id.0,
-                        emisores = pack.emitters.len(),
-                        "landroid: set_particle_pack: aceptado (sin partículas aún)"
-                    );
-                }
-                ModCommand::SetUiForm { form } => {
-                    tracing::info!(
-                        mod = %mod_name,
-                        form = %form.id.0,
-                        elementos = form.elements.len(),
-                        "landroid: set_ui_form: aceptado (sin UI aún)"
-                    );
-                }
-                ModCommand::CreateCamera { id, mode, projection } => {
-                    tracing::info!(
-                        mod = %mod_name,
-                        camara = %id.0,
-                        modo = ?mode,
-                        fov = projection.fov_deg,
-                        "landroid: create_camera: aceptado (sin cámara aún)"
-                    );
-                }
-                ModCommand::UpdateCamera { id, position, rotation } => {
-                    tracing::debug!(
-                        mod = %mod_name,
-                        camara = %id.0,
-                        ?position,
-                        ?rotation,
-                        "landroid: update_camera: aceptado (sin cámara aún)"
-                    );
-                }
-                ModCommand::BindCameraToEntity { id, entity, distance } => {
-                    tracing::info!(
-                        mod = %mod_name,
-                        camara = %id.0,
-                        entidad = %entity,
-                        distancia = distance,
-                        "landroid: bind_camera_to_entity: aceptado (sin cámara aún)"
-                    );
-                }
-                ModCommand::StartCameraSequence { id, sequence_name } => {
-                    tracing::info!(
-                        mod = %mod_name,
-                        camara = %id.0,
-                        secuencia = %sequence_name,
-                        "landroid: start_camera_sequence: aceptado (sin cámara aún)"
-                    );
-                }
-                ModCommand::SpawnEmitter { def } => {
-                    tracing::info!(
-                        mod = %mod_name,
-                        emisor = ?def.id,
-                        tipo = ?def.emitter_type,
-                        "landroid: spawn_emitter: aceptado (sin partículas aún)"
-                    );
-                }
-                ModCommand::RemoveEmitter { id } => {
-                    tracing::debug!(
-                        mod = %mod_name,
-                        emisor = ?id,
-                        "landroid: remove_emitter: aceptado (sin partículas aún)"
-                    );
-                }
-                ModCommand::OpenForm { form_id, player } => {
-                    tracing::info!(
-                        mod = %mod_name,
-                        form = %form_id.0,
-                        jugador = %player,
-                        "landroid: open_form: aceptado (sin UI aún)"
-                    );
-                }
-                ModCommand::CloseForm { form_id, player } => {
-                    tracing::debug!(
-                        mod = %mod_name,
-                        form = %form_id.0,
-                        jugador = %player,
-                        "landroid: close_form: aceptado (sin UI aún)"
-                    );
-                }
+                // Ola A4: Capa visual 2. Todos los comandos visuales ya se
+                // aplicaron arriba con `VisualState::apply`; estas variantes
+                // existen aquí solo para que el match sea exhaustivo.
+                ModCommand::SetTexturePack { .. }
+                | ModCommand::SetModel { .. }
+                | ModCommand::SetParticlePack { .. }
+                | ModCommand::SetUiForm { .. }
+                | ModCommand::CreateCamera { .. }
+                | ModCommand::UpdateCamera { .. }
+                | ModCommand::BindCameraToEntity { .. }
+                | ModCommand::RegisterCameraSequence { .. }
+                | ModCommand::StartCameraSequence { .. }
+                | ModCommand::SpawnEmitter { .. }
+                | ModCommand::RemoveEmitter { .. }
+                | ModCommand::OpenForm { .. }
+                | ModCommand::CloseForm { .. } => {}
             }
         }
     }

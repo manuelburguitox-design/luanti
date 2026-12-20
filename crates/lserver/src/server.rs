@@ -141,6 +141,14 @@ pub(crate) fn lock_entities(entities: &Mutex<EntityRegistry>) -> MutexGuard<'_, 
     lock_shared("registro de entidades", entities)
 }
 
+/// Bloquea el estado visual de los mods (ola A4: texturas, modelos,
+/// partículas, formularios y cámaras), recuperándose de un veneno.
+pub(crate) fn lock_visual(
+    visual: &Mutex<lmods::visual::VisualState>,
+) -> MutexGuard<'_, lmods::visual::VisualState> {
+    lock_shared("estado visual", visual)
+}
+
 /// Bloquea el registro de máscaras de luz solar, recuperándose de un veneno.
 pub(crate) fn lock_sunlight(
     sunlight: &Mutex<HashMap<V3S, SunlightMask>>,
@@ -282,6 +290,12 @@ pub(crate) struct Inner {
     /// los mods lo controlan por comandos/consultas validados, nunca tocan
     /// los `Body` directamente.
     pub(crate) entities: Mutex<EntityRegistry>,
+    /// Estado visual de los mods (ola A4, capa visual 2): los cinco
+    /// registros (texturas, modelos, partículas, UI y cámaras) más la
+    /// simulación de partículas/secuencias. Lo mutan los comandos visuales
+    /// de los mods (hilo de mods) y lo avanza el tick de mundo; detrás de
+    /// `Mutex` con veneno recuperado ([`lock_visual`]).
+    pub(crate) visual: Mutex<lmods::visual::VisualState>,
     /// Registro conexión↔jugador para el push de inventario (ola 3):
     /// identidad de la conexión → canales DIRECTOS de sus conexiones
     /// activas. Lo llena [`serve_client`] tras conocer la identidad (login
@@ -399,6 +413,9 @@ impl Inner {
             // Ola A3: registro de entidades vacío (lo pueblan los mods por
             // comandos; el tick de mundo lo simula con lphys).
             entities: Mutex::new(EntityRegistry::default()),
+            // Ola A4: estado visual de mods vacío (los comandos visuales lo
+            // pueblan; el tick de mundo avanza partículas y cámaras).
+            visual: Mutex::new(lmods::visual::VisualState::new()),
             // Ola 3 (cable de inventario): registro conexión↔jugador vacío
             // (las conexiones se registran en serve_client tras el login /
             // INIT) y contador de identificadores de conexión en cero.

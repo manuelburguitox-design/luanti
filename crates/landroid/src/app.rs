@@ -256,6 +256,10 @@ pub struct App {
     first_frame_logged: bool,
     /// Si la info del adapter ya se logueó (best-effort, una vez).
     adapter_info_logged: bool,
+    /// ¿La cámara del jugador tiene aplicada una cámara de mods (ola A4)?
+    /// Al desaparecer la cámara del mod se restauran los planos/fov por
+    /// defecto de la vista del jugador.
+    mod_camera_active: bool,
 }
 
 /// Instance con los backends PRIMARIOS: SOLO GLES. Decisión documentada
@@ -352,6 +356,7 @@ impl App {
             connected: false,
             first_frame_logged: false,
             adapter_info_logged: false,
+            mod_camera_active: false,
         }
     }
 
@@ -721,7 +726,28 @@ impl App {
             .controls
             .joystick_visual()
             .unwrap_or_else(|| layout.home_joystick());
-        let mesh = hud::build_overlay(layout, &joystick, self.controls.button_pressed());
+        let mut mesh = hud::build_overlay(layout, &joystick, self.controls.button_pressed());
+        // Ola A4: partículas de mods (detrás de formularios y controles) +
+        // formularios abiertos del jugador local (encima de todo).
+        let particles = self.mods.live_particles();
+        if !particles.is_empty() && layout.screen_w > 0.0 && layout.screen_h > 0.0 {
+            let position = self.camera.position();
+            let particle_camera = hud::ParticleCamera {
+                position: [position.x, position.y, position.z],
+                yaw_deg: self.camera.yaw_deg(),
+                pitch_deg: self.camera.pitch_deg(),
+                fov_y_deg: self.camera.fov_y_deg(),
+                aspect: (layout.screen_w / layout.screen_h) as f32,
+            };
+            hud::append_mesh(
+                &mut mesh,
+                hud::build_particles_overlay(layout, &particles, &particle_camera),
+            );
+        }
+        let forms = self.mods.active_forms();
+        if !forms.is_empty() {
+            hud::append_mesh(&mut mesh, hud::build_forms_overlay(layout, &forms));
+        }
         if mesh.vertices.is_empty() {
             return None;
         }
@@ -793,6 +819,14 @@ impl App {
                 .simulate(&input, &self.player_physics, &solid, dt.as_secs_f32());
         let eye = V3F::new(0.0, self.player_physics.eye_height, 0.0);
         self.camera.set_position(self.player_body.position + eye);
+        // Ola A4: posición de los pies del jugador local para que la
+        // simulación visual de mods (cámaras vinculadas, emisores anclados)
+        // lo siga antes del tick.
+        self.mods.set_local_player_feet([
+            self.player_body.position.x,
+            self.player_body.position.y,
+            self.player_body.position.z,
+        ]);
 
         // Daño por caída del jugador: se loguea (el HUD de vida llega con el
         // juego por defecto).
@@ -810,6 +844,54 @@ impl App {
         // en el acto (flush sin sucios = no-op barato).
         self.mods.tick(&mut self.world, dt.as_secs_f32());
         self.flush_dirty_meshes();
+        // Ola A4: la cámara activa de mods (si hay) manda sobre la vista del
+        // jugador en este frame; al desaparecer se restauran los valores por
+        // defecto de la cámara del jugador.
+        self.apply_mod_camera();
+    }
+
+    /// Aplica la cámara activa de mods (ola A4) sobre `self.camera`:
+    /// posición, rotación (cuaternión → yaw/pitch con la convención de
+    /// `lrender`), fov vertical y planos near/far. Sin cámara de mod
+    /// activa restaura los valores por defecto si antes había una aplicada.
+    fn apply_mod_camera(&mut self) {
+        if let Some(view) = self.mods.active_camera_view() {
+            if !view.position.iter().all(|value| value.is_finite()) {
+                return;
+            }
+            let [mut qx, mut qy, mut qz, mut qw] = view.rotation;
+            let length = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt();
+            if !length.is_finite() || length <= 1e-6 {
+                return;
+            }
+            qx /= length;
+            qy /= length;
+            qz /= length;
+            qw /= length;
+            // Vector `forward = rotation * (0, 0, -1)` (misma convención que
+            // `lrender::Camera::forward`).
+            let fx = -2.0 * (qw * qy + qx * qz);
+            let fy = 2.0 * (qw * qx - qy * qz);
+            let fz = 2.0 * (qx * qx + qy * qy) - 1.0;
+            let pitch = fy.clamp(-1.0, 1.0).asin().to_degrees();
+            let yaw = (-fx).atan2(-fz).to_degrees();
+            self.camera.set_position(V3F::new(
+                view.position[0],
+                view.position[1],
+                view.position[2],
+            ));
+            self.camera.set_yaw_pitch(yaw, pitch);
+            self.camera.set_fov_y_deg(view.fov_deg);
+            self.camera.set_near(view.near);
+            self.camera.set_far(view.far);
+            self.mod_camera_active = true;
+        } else if self.mod_camera_active {
+            self.camera
+                .set_fov_y_deg(lrender::camera::DEFAULT_FOV_Y_DEG);
+            self.camera.set_near(lrender::camera::DEFAULT_NEAR);
+            self.camera.set_far(lrender::camera::DEFAULT_FAR);
+            self.mod_camera_active = false;
+        }
     }
 
     /// Resuelve las acciones de tap (cavar/colocar) con raycast DDA contra
@@ -825,7 +907,32 @@ impl App {
     /// que el input llega aunque la pantalla esté negra.
     fn handle_tap_actions(&mut self) {
         let mut edited = false;
-        for action in self.controls.take_actions() {
+        let layout = *self.controls.hud_layout();
+        for (action, tap_position) in self.controls.take_action_hits() {
+            // Ola A4: si el tap cae sobre un formulario abierto del jugador
+            // local, se consume: elemento interactivo → `FormEvent` a los
+            // handlers del mod; panel → nada (no cava/coloca detrás).
+            if let Some((x, y)) = tap_position {
+                let form_hit = {
+                    let forms = self.mods.active_forms();
+                    hud::hit_test_forms(&layout, &forms, x, y)
+                };
+                match form_hit {
+                    Some(hud::FormHit::Element { form_id, element }) => {
+                        diag::log(format!("tap: form {} element {}", form_id.0, element.0));
+                        self.mods
+                            .on_form_event(&mut self.world, &form_id.0, &element.0);
+                        // El handler pudo encolar SetNode: re-mallar al final.
+                        edited = true;
+                        continue;
+                    }
+                    Some(hud::FormHit::Panel) => {
+                        diag::log("tap: form panel (consumed)");
+                        continue;
+                    }
+                    None => {}
+                }
+            }
             let hit = self
                 .world
                 .raycast(self.camera.position(), self.camera.forward(), MAX_REACH);

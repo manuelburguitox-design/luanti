@@ -6,7 +6,7 @@ edition = "2021"
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
-glam = { version = "0.24", features = ["serde"] }
+glam = { workspace = true }
 
 [lib]
 path = "src/lib.rs"

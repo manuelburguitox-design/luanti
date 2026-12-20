@@ -45,7 +45,7 @@ use tracing::{debug, info, warn};
 use crate::config::DEFAULT_WORLD_TICK_INTERVAL;
 use crate::mods::ModTask;
 use crate::server::{
-    broadcast_time_of_day, lock_daynight, lock_entities, lock_map, lock_timers, Inner,
+    broadcast_time_of_day, lock_daynight, lock_entities, lock_map, lock_timers, lock_visual, Inner,
     TIME_OF_DAY_BROADCAST_INTERVAL,
 };
 
@@ -158,6 +158,32 @@ pub(crate) fn simulate_entities(inner: &Inner, dtime: f32, mod_tx: Option<&Sende
     }
 }
 
+/// Avanza la simulación visual de los mods (ola A4) un paso de `dtime` y
+/// despacha los eventos generados al hilo de mods.
+///
+/// [`lmods::visual::VisualState::tick`] avanza las secuencias de cámara,
+/// recoloca las cámaras vinculadas a entidades y simula las partículas
+/// (emisión + integración); devuelve los eventos [`lmods::ModEvent::ParticleEmitted`]
+/// y [`lmods::ModEvent::CameraMoved`] del tick, que se envían como
+/// [`ModTask::VisualEvents`]. Las cámaras vinculadas y emisores anclados
+/// consultan las posiciones actuales del registro de entidades (el jugador
+/// local no tiene cuerpo server-side en este subset: una cámara vinculada a
+/// un jugador no se recoloca en el servidor). `mod_tx = None` (tests sin
+/// mods) descarta los eventos: la simulación avanza igual.
+pub(crate) fn tick_visual(inner: &Inner, dtime: f32, mod_tx: Option<&Sender<ModTask>>) {
+    let entities = lock_entities(&inner.entities).visual_positions();
+    let events = lock_visual(&inner.visual).tick(dtime, &entities);
+    let Some(tx) = mod_tx else {
+        return;
+    };
+    if events.is_empty() {
+        return;
+    }
+    if let Err(err) = tx.send(ModTask::VisualEvents { events }) {
+        warn!(%err, "el hilo de mods ya no acepta eventos visuales");
+    }
+}
+
 /// Loop de tick de mundo: avanza el reloj de node timers a
 /// [`DEFAULT_WORLD_TICK_INTERVAL`] (10 Hz), loguea las posiciones expiradas
 /// y (fase 4) las despacha como [`ModTask::Timer`] al hilo dedicado de mods.
@@ -233,6 +259,9 @@ pub(crate) async fn world_tick_loop(inner: Arc<Inner>, mod_tx: Option<Sender<Mod
                 // eventos de IA al hilo de mods. `mod_tx = None` (tests sin
                 // mods) desactiva el despacho.
                 simulate_entities(&inner, dtime, mod_tx.as_ref());
+                // Ola A4: avanzar la simulación visual (partículas, cámaras
+                // y secuencias) y despachar sus eventos al hilo de mods.
+                tick_visual(&inner, dtime, mod_tx.as_ref());
                 // Fase 6 (gate daynight_enabled): difusión periódica de la
                 // hora del día (constante documentada
                 // TIME_OF_DAY_BROADCAST_INTERVAL).

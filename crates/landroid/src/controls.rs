@@ -230,6 +230,10 @@ pub struct TouchControls {
     move_axis: [f32; 2],
     /// Acciones de tap encoladas (se drenan con `take_actions`).
     pending: Vec<TapAction>,
+    /// Posición final (px físicos) de cada acción de `pending`, en el mismo
+    /// orden (ola A4: hit-test de formularios de mods sobre el tap). `None`
+    /// para acciones sin coordenada asociada.
+    pending_tap_positions: Vec<Option<(f64, f64)>>,
     /// Geometría del HUD visible (botones + joystick) para el tamaño de
     /// pantalla actual (fase 7a): hit-test de botones en `on_start`/`on_end`
     /// y visualización en el frontend.
@@ -261,6 +265,7 @@ impl TouchControls {
             look_delta_deg: [0.0; 2],
             move_axis: [0.0; 2],
             pending: Vec::new(),
+            pending_tap_positions: Vec::new(),
             layout: HudLayout::new(0.0, 0.0),
             look_sensitivity_deg_per_px: LOOK_SENSITIVITY_DEG_PER_PX,
             tap_slop_px: TAP_SLOP_PX,
@@ -416,6 +421,7 @@ impl TouchControls {
         let consumed = zone == TouchZone::Look && self.has_active_look();
         if consumed {
             self.pending.push(TapAction::Place);
+            self.pending_tap_positions.push(Some((x, y)));
         }
         self.touches.insert(
             id,
@@ -494,6 +500,8 @@ impl TouchControls {
                     HudButton::Break => TapAction::Dig,
                     HudButton::Place => TapAction::Place,
                 });
+                self.pending_tap_positions
+                    .push(Some((touch.last.0, touch.last.1)));
             }
             return;
         }
@@ -504,6 +512,8 @@ impl TouchControls {
             && now_ms.saturating_sub(touch.started_ms) < self.tap_max_duration_ms;
         if is_tap {
             self.pending.push(TapAction::Dig);
+            self.pending_tap_positions
+                .push(Some((touch.last.0, touch.last.1)));
         }
         if touch.zone == TouchZone::Move {
             self.recompute_move_axis();
@@ -533,7 +543,20 @@ impl TouchControls {
 
     /// Consume y devuelve las acciones de tap encoladas (en orden).
     pub fn take_actions(&mut self) -> Vec<TapAction> {
+        self.pending_tap_positions.clear();
         std::mem::take(&mut self.pending)
+    }
+
+    /// Consume y devuelve las acciones de tap encoladas junto a la posición
+    /// final del toque en px físicos (ola A4: hit-test de formularios de
+    /// mods en el frontend). Mismo orden que [`TouchControls::take_actions`].
+    pub fn take_action_hits(&mut self) -> Vec<(TapAction, Option<(f64, f64)>)> {
+        let positions = std::mem::take(&mut self.pending_tap_positions);
+        std::mem::take(&mut self.pending)
+            .into_iter()
+            .enumerate()
+            .map(|(index, action)| (action, positions.get(index).copied().flatten()))
+            .collect()
     }
 
     /// Zona de la pantalla a la que pertenece una abscisa `x` (px físicos).
@@ -1041,5 +1064,37 @@ mod tests {
             "la sensibilidad NaN no debe aplicarse: {:?}",
             delta
         );
+    }
+
+    #[test]
+    fn take_action_hits_carries_tap_positions() {
+        // Ola A4: cada acción de tap trae la posición final del toque
+        // (hit-test de formularios de mods en el frontend).
+        let mut c = controls();
+        c.on_start(1, 750.0, 250.0, 0); // zona Look
+        c.on_end(1, 10);
+        assert_eq!(
+            c.take_action_hits(),
+            vec![(TapAction::Dig, Some((750.0, 250.0)))]
+        );
+        // take_action_hits drena la cola: la segunda llamada viene vacía.
+        assert!(c.take_action_hits().is_empty());
+
+        // Segundo dedo (colocar) también trae su posición.
+        let mut c = controls();
+        c.on_start(1, 750.0, 250.0, 0);
+        c.on_start(2, 800.0, 300.0, 5); // consumed = Place
+        assert_eq!(
+            c.take_action_hits(),
+            vec![(TapAction::Place, Some((800.0, 300.0)))]
+        );
+
+        // take_actions (el camino viejo) también drena las posiciones: no se
+        // desincronizan entre sí.
+        let mut c = controls();
+        c.on_start(1, 750.0, 250.0, 0);
+        c.on_end(1, 10);
+        assert_eq!(c.take_actions(), vec![TapAction::Dig]);
+        assert!(c.take_action_hits().is_empty());
     }
 }

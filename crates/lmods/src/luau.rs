@@ -80,14 +80,22 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use lcore::V3S;
+use glam::{Quat, Vec3};
+use lcore::{V3F, V3S};
 use luau::function::Function;
 use luau::hooks::{InterruptAction, InterruptHandle, InterruptHooks, InterruptMode};
 use luau::lua::{Lua, RegistryKey};
 use luau::table::Table;
 use luau::{StdLib, Value};
 
-use crate::api::{ModCommand, ModEvent, ModQuery, ModQueryResult};
+use crate::api::{
+    AnimId, AnimSequence, BoneDef, BoneFrame, CameraKeyframe, CameraMode, CameraSequence,
+    EmitterDef, EmitterId, EmitterType, FilterMode, FormDef, FormId, MaterialDef, ModCommand,
+    ModEvent, ModQuery, ModQueryResult, ModelDef, ModelFormat, ModelId, ParticlePack,
+    ParticlePackId, ParticleProps, ParticleVariance, PixelFormat, ProjectionDef, TextureEntry,
+    TextureId, TexturePack, TexturePackId, TextureSize, UiColor, UiElementDef, UiElementId,
+    UiElementType, UiRect, WrapMode,
+};
 use crate::error::{Error, Result};
 use crate::manifest::{Capability, ModManifest};
 use crate::runtime::{ModHostAccess, ModInstance, ModRuntime, ScriptSource};
@@ -275,6 +283,12 @@ struct ScriptHandlers {
     /// Handler de engine hook (ola A3): el motor dispara `ModEvent::EngineHook`
     /// y este handler lo recibe con `(subsystem, hook, target)`.
     on_engine_hook: Option<RegistryKey>,
+    /// Handlers de la capa visual 2 (ola A4).
+    on_texture_loaded: Option<RegistryKey>,
+    on_model_loaded: Option<RegistryKey>,
+    on_particle_emitted: Option<RegistryKey>,
+    on_form_event: Option<RegistryKey>,
+    on_camera_moved: Option<RegistryKey>,
 }
 
 impl ScriptHandlers {
@@ -298,6 +312,11 @@ impl ScriptHandlers {
             ("on_entity_tick", &mut self.on_entity_tick),
             ("on_damage", &mut self.on_damage),
             ("on_engine_hook", &mut self.on_engine_hook),
+            ("on_texture_loaded", &mut self.on_texture_loaded),
+            ("on_model_loaded", &mut self.on_model_loaded),
+            ("on_particle_emitted", &mut self.on_particle_emitted),
+            ("on_form_event", &mut self.on_form_event),
+            ("on_camera_moved", &mut self.on_camera_moved),
         ];
         for (field, slot) in fields {
             let context = format!("script '{script}' handler '{field}'");
@@ -329,12 +348,12 @@ impl ScriptHandlers {
             ModEvent::EntityTick { .. } => self.on_entity_tick.as_ref(),
             ModEvent::EntityDamage { .. } => self.on_damage.as_ref(),
             ModEvent::EngineHook { .. } => self.on_engine_hook.as_ref(),
-            // Ola A4: capa visual 2 (sin handler específico aún, no-op)
-            ModEvent::TextureLoaded { .. } => None,
-            ModEvent::ModelLoaded { .. } => None,
-            ModEvent::ParticleEmitted { .. } => None,
-            ModEvent::FormEvent { .. } => None,
-            ModEvent::CameraMoved { .. } => None,
+            // Ola A4: capa visual 2.
+            ModEvent::TextureLoaded { .. } => self.on_texture_loaded.as_ref(),
+            ModEvent::ModelLoaded { .. } => self.on_model_loaded.as_ref(),
+            ModEvent::ParticleEmitted { .. } => self.on_particle_emitted.as_ref(),
+            ModEvent::FormEvent { .. } => self.on_form_event.as_ref(),
+            ModEvent::CameraMoved { .. } => self.on_camera_moved.as_ref(),
         }
     }
 }
@@ -656,6 +675,12 @@ impl LuauInstance {
                 hook,
                 target,
             } => thread.resume::<()>((subsystem, hook, target)),
+            // Ola A4: handlers de capa visual 2.
+            HandlerArgs::TextureLoaded { pack } => thread.resume::<()>((pack,)),
+            HandlerArgs::ModelLoaded { id } => thread.resume::<()>((id,)),
+            HandlerArgs::ParticleEmitted { id } => thread.resume::<()>((id as f64,)),
+            HandlerArgs::FormEvent { form_id, element } => thread.resume::<()>((form_id, element)),
+            HandlerArgs::CameraMoved { id } => thread.resume::<()>((id,)),
         };
         result.map_err(|error| map_luau_error(&self.mod_name, &context, error))
     }
@@ -695,6 +720,23 @@ enum HandlerArgs {
         subsystem: String,
         hook: String,
         target: Option<String>,
+    },
+    /// Ola A4: capa visual 2.
+    TextureLoaded {
+        pack: String,
+    },
+    ModelLoaded {
+        id: String,
+    },
+    ParticleEmitted {
+        id: u64,
+    },
+    FormEvent {
+        form_id: String,
+        element: String,
+    },
+    CameraMoved {
+        id: String,
     },
 }
 
@@ -762,6 +804,29 @@ impl ModInstance for LuauInstance {
                     target: target.clone(),
                 },
             ),
+            // Ola A4: capa visual 2.
+            ModEvent::TextureLoaded { pack } => self.call_handler(
+                event,
+                HandlerArgs::TextureLoaded {
+                    pack: pack.0.clone(),
+                },
+            ),
+            ModEvent::ModelLoaded { id } => {
+                self.call_handler(event, HandlerArgs::ModelLoaded { id: id.0.clone() })
+            }
+            ModEvent::ParticleEmitted { id } => {
+                self.call_handler(event, HandlerArgs::ParticleEmitted { id: id.0 })
+            }
+            ModEvent::FormEvent { form_id, element } => self.call_handler(
+                event,
+                HandlerArgs::FormEvent {
+                    form_id: form_id.0.clone(),
+                    element: element.0.clone(),
+                },
+            ),
+            ModEvent::CameraMoved { id } => {
+                self.call_handler(event, HandlerArgs::CameraMoved { id: id.0.clone() })
+            }
             _ => self.call_handler(event, HandlerArgs::None),
         }
     }
@@ -919,6 +984,152 @@ fn parse_command(name: &str, args: &[Value<'_>]) -> std::result::Result<ModComma
             let hook = parse_string(args, 1, "register_engine_hook")?;
             Ok(ModCommand::RegisterEngineHook { subsystem, hook })
         }
+        // Ola A4: capa visual 2. Las estructuras anidadas viajan como tablas
+        // Luau con campos por nombre (ver la doc de cada `parse_*`).
+        "set_texture_pack" => {
+            let value = args
+                .first()
+                .ok_or("set_texture_pack expects a pack table argument")?;
+            Ok(ModCommand::SetTexturePack {
+                pack: parse_texture_pack(value)?,
+            })
+        }
+        "set_model" => {
+            let value = args
+                .first()
+                .ok_or("set_model expects a model table argument")?;
+            Ok(ModCommand::SetModel {
+                model: parse_model_def(value)?,
+            })
+        }
+        "set_particle_pack" => {
+            let value = args
+                .first()
+                .ok_or("set_particle_pack expects a pack table argument")?;
+            Ok(ModCommand::SetParticlePack {
+                pack: parse_particle_pack(value)?,
+            })
+        }
+        "set_ui_form" => {
+            let value = args
+                .first()
+                .ok_or("set_ui_form expects a form table argument")?;
+            Ok(ModCommand::SetUiForm {
+                form: parse_form_def(value)?,
+            })
+        }
+        "create_camera" => {
+            let id = crate::api::CameraId(parse_string(args, 0, "create_camera")?);
+            let mode_value = args
+                .get(1)
+                .ok_or("create_camera expects (id, mode[, projection_table])")?;
+            let mode = parse_camera_mode(mode_value, "create_camera.mode")?;
+            let projection = match args.get(2) {
+                Some(value) if !matches!(value, Value::Nil) => parse_projection(value)?,
+                _ => ProjectionDef {
+                    fov_deg: 70.0,
+                    near: 0.1,
+                    far: 500.0,
+                    aspect_ratio: 16.0 / 9.0,
+                },
+            };
+            Ok(ModCommand::CreateCamera {
+                id,
+                mode,
+                projection,
+            })
+        }
+        "update_camera" => {
+            let id = crate::api::CameraId(parse_string(args, 0, "update_camera")?);
+            // Dos formas: tablas `(id, {x,y,z}, {x,y,z,w})` o números
+            // `(id, x, y, z[, qx, qy, qz, qw])`.
+            let (position, rotation) = match args.get(1) {
+                Some(Value::Table(_)) => {
+                    let value = &args[1];
+                    let pos = vec3_from_value(value, "update_camera.position", [0.0; 3])?;
+                    // La rotación es opcional (identidad por defecto).
+                    let rot = match args.get(2) {
+                        Some(v) if !matches!(v, Value::Nil) => {
+                            quat_from_value(v, "update_camera.rotation", [0.0, 0.0, 0.0, 1.0])?
+                        }
+                        _ => [0.0, 0.0, 0.0, 1.0],
+                    };
+                    (pos, rot)
+                }
+                Some(_) => {
+                    let x = parse_f32(args, 1, "update_camera")?;
+                    let y = parse_f32(args, 2, "update_camera")?;
+                    let z = parse_f32(args, 3, "update_camera")?;
+                    let rotation = if args.len() > 4 {
+                        [
+                            parse_f32(args, 4, "update_camera")?,
+                            parse_f32(args, 5, "update_camera")?,
+                            parse_f32(args, 6, "update_camera")?,
+                            parse_f32(args, 7, "update_camera")?,
+                        ]
+                    } else {
+                        [0.0, 0.0, 0.0, 1.0]
+                    };
+                    ([x, y, z], rotation)
+                }
+                None => return Err("update_camera expects (id, position, rotation)".into()),
+            };
+            Ok(ModCommand::UpdateCamera {
+                id,
+                position: V3F::new(position[0], position[1], position[2]),
+                rotation,
+            })
+        }
+        "bind_camera_to_entity" => {
+            let id = crate::api::CameraId(parse_string(args, 0, "bind_camera_to_entity")?);
+            let entity = parse_string(args, 1, "bind_camera_to_entity")?;
+            let distance = parse_f32(args, 2, "bind_camera_to_entity")?;
+            Ok(ModCommand::BindCameraToEntity {
+                id,
+                entity,
+                distance,
+            })
+        }
+        "register_camera_sequence" => {
+            let value = args
+                .first()
+                .ok_or("register_camera_sequence expects a sequence table argument")?;
+            Ok(ModCommand::RegisterCameraSequence {
+                sequence: parse_camera_sequence(value)?,
+            })
+        }
+        "start_camera_sequence" => {
+            let id = crate::api::CameraId(parse_string(args, 0, "start_camera_sequence")?);
+            let sequence_name = parse_string(args, 1, "start_camera_sequence")?;
+            Ok(ModCommand::StartCameraSequence { id, sequence_name })
+        }
+        "spawn_emitter" => {
+            let value = args
+                .first()
+                .ok_or("spawn_emitter expects an emitter table argument")?;
+            let table = table_from_value(value, "spawn_emitter")?;
+            Ok(ModCommand::SpawnEmitter {
+                def: parse_emitter_def(table, "spawn_emitter", EmitterId(0))?,
+            })
+        }
+        "remove_emitter" => {
+            let raw = args
+                .first()
+                .and_then(value_to_i64)
+                .filter(|id| *id >= 0)
+                .ok_or("remove_emitter expects a non-negative integer emitter id")?;
+            Ok(ModCommand::RemoveEmitter {
+                id: EmitterId(raw as u64),
+            })
+        }
+        "open_form" => Ok(ModCommand::OpenForm {
+            form_id: crate::api::FormId(parse_string(args, 0, "open_form")?),
+            player: parse_string(args, 1, "open_form")?,
+        }),
+        "close_form" => Ok(ModCommand::CloseForm {
+            form_id: crate::api::FormId(parse_string(args, 0, "close_form")?),
+            player: parse_string(args, 1, "close_form")?,
+        }),
         other => Err(format!("unknown command '{other}'")),
     }
 }
@@ -1046,6 +1257,1027 @@ fn value_to_i64(value: &Value<'_>) -> Option<i64> {
         Value::Number(float) if float.is_finite() && float.fract() == 0.0 => Some(*float as i64),
         _ => None,
     }
+}
+
+// -- Ola A4: lectores de tablas Luau para los comandos visuales ------------
+
+/// Extrae la tabla de un `Value` con un error claro si no lo es.
+fn table_from_value<'a, 'lua>(
+    value: &'a Value<'lua>,
+    what: &str,
+) -> std::result::Result<&'a Table<'lua>, String> {
+    value
+        .as_table()
+        .ok_or_else(|| format!("{what} expects a table (got {})", value.type_name()))
+}
+
+/// Lee un campo de tabla; `Ok(None)` si está ausente o es `nil`.
+fn field_value_opt<'lua>(
+    table: &Table<'lua>,
+    key: &str,
+    what: &str,
+) -> std::result::Result<Option<Value<'lua>>, String> {
+    let value = table
+        .get::<Value>(key)
+        .map_err(|error| format!("{what}.{key}: {error}"))?;
+    if matches!(value, Value::Nil) {
+        Ok(None)
+    } else {
+        Ok(Some(value))
+    }
+}
+
+/// Lee un campo de tabla que debe ser una tabla (o `nil`/ausente).
+fn field_table<'lua>(
+    table: &Table<'lua>,
+    key: &str,
+    what: &str,
+) -> std::result::Result<Option<Table<'lua>>, String> {
+    match field_value_opt(table, key, what)? {
+        None => Ok(None),
+        Some(Value::Table(inner)) => Ok(Some(inner)),
+        Some(other) => Err(format!(
+            "{what}.{key} must be a table (got {})",
+            other.type_name()
+        )),
+    }
+}
+
+/// Lee un campo de tabla como array Luau (índices 1..n). Ausente → vacío.
+fn field_values<'lua>(
+    table: &Table<'lua>,
+    key: &str,
+    what: &str,
+) -> std::result::Result<Vec<Value<'lua>>, String> {
+    match field_value_opt(table, key, what)? {
+        None => Ok(Vec::new()),
+        Some(Value::Table(array)) => {
+            let mut values = Vec::new();
+            for item in array.sequence_values::<Value>() {
+                values.push(item.map_err(|error| format!("{what}.{key}: {error}"))?);
+            }
+            Ok(values)
+        }
+        Some(other) => Err(format!(
+            "{what}.{key} must be an array table (got {})",
+            other.type_name()
+        )),
+    }
+}
+
+fn field_string_opt(
+    table: &Table<'_>,
+    key: &str,
+    what: &str,
+) -> std::result::Result<Option<String>, String> {
+    match field_value_opt(table, key, what)? {
+        None => Ok(None),
+        Some(Value::String(text)) => match text.to_str() {
+            Ok(text) => Ok(Some(text.to_string())),
+            Err(error) => Err(format!("{what}.{key}: {error}")),
+        },
+        Some(other) => Err(format!(
+            "{what}.{key} must be a string (got {})",
+            other.type_name()
+        )),
+    }
+}
+
+fn field_string(table: &Table<'_>, key: &str, what: &str) -> std::result::Result<String, String> {
+    field_string_opt(table, key, what)?.ok_or_else(|| format!("{what}.{key} is required"))
+}
+
+fn number_value(value: &Value<'_>, what: &str) -> std::result::Result<f32, String> {
+    match value {
+        Value::Integer(integer) => Ok(*integer as f32),
+        Value::Number(number) if number.is_finite() => Ok(*number as f32),
+        Value::Number(_) => Err(format!("{what} must be a finite number")),
+        other => Err(format!(
+            "{what} must be a number (got {})",
+            other.type_name()
+        )),
+    }
+}
+
+fn field_f32_opt(
+    table: &Table<'_>,
+    key: &str,
+    what: &str,
+) -> std::result::Result<Option<f32>, String> {
+    match field_value_opt(table, key, what)? {
+        None => Ok(None),
+        Some(value) => number_value(&value, &format!("{what}.{key}")).map(Some),
+    }
+}
+
+fn field_f32(
+    table: &Table<'_>,
+    key: &str,
+    what: &str,
+    default: f32,
+) -> std::result::Result<f32, String> {
+    Ok(field_f32_opt(table, key, what)?.unwrap_or(default))
+}
+
+fn field_f32_required(
+    table: &Table<'_>,
+    key: &str,
+    what: &str,
+) -> std::result::Result<f32, String> {
+    field_f32_opt(table, key, what)?.ok_or_else(|| format!("{what}.{key} is required"))
+}
+
+fn field_i64_opt(
+    table: &Table<'_>,
+    key: &str,
+    what: &str,
+) -> std::result::Result<Option<i64>, String> {
+    match field_value_opt(table, key, what)? {
+        None => Ok(None),
+        Some(value) => value_to_i64(&value)
+            .map(Some)
+            .ok_or_else(|| format!("{what}.{key} must be an integer")),
+    }
+}
+
+fn field_u32_opt(
+    table: &Table<'_>,
+    key: &str,
+    what: &str,
+) -> std::result::Result<Option<u32>, String> {
+    match field_i64_opt(table, key, what)? {
+        None => Ok(None),
+        Some(value) => u32::try_from(value)
+            .map(Some)
+            .map_err(|_| format!("{what}.{key} must be a non-negative 32-bit integer")),
+    }
+}
+
+fn field_u32(table: &Table<'_>, key: &str, what: &str) -> std::result::Result<u32, String> {
+    field_u32_opt(table, key, what)?.ok_or_else(|| format!("{what}.{key} is required"))
+}
+
+fn field_u64_opt(
+    table: &Table<'_>,
+    key: &str,
+    what: &str,
+) -> std::result::Result<Option<u64>, String> {
+    match field_i64_opt(table, key, what)? {
+        None => Ok(None),
+        Some(value) => u64::try_from(value)
+            .map(Some)
+            .map_err(|_| format!("{what}.{key} must be a non-negative integer")),
+    }
+}
+
+fn field_i32(table: &Table<'_>, key: &str, what: &str) -> std::result::Result<i32, String> {
+    let value =
+        field_i64_opt(table, key, what)?.ok_or_else(|| format!("{what}.{key} is required"))?;
+    i32::try_from(value).map_err(|_| format!("{what}.{key} must be a 32-bit integer"))
+}
+
+fn field_bool(
+    table: &Table<'_>,
+    key: &str,
+    what: &str,
+    default: bool,
+) -> std::result::Result<bool, String> {
+    match field_value_opt(table, key, what)? {
+        None => Ok(default),
+        Some(Value::Boolean(flag)) => Ok(flag),
+        Some(other) => Err(format!(
+            "{what}.{key} must be a boolean (got {})",
+            other.type_name()
+        )),
+    }
+}
+
+/// Vector de 3 números: tabla array `{x, y, z}` o tabla con campos `x/y/z`.
+fn vec3_from_value(
+    value: &Value<'_>,
+    what: &str,
+    default: [f32; 3],
+) -> std::result::Result<[f32; 3], String> {
+    if matches!(value, Value::Nil) {
+        return Ok(default);
+    }
+    let table = table_from_value(value, what)?;
+    let first = table
+        .get::<Value>(1)
+        .map_err(|error| format!("{what}: {error}"))?;
+    if !matches!(first, Value::Nil) {
+        let x = number_value(&first, &format!("{what}[1]"))?;
+        let y_value = table
+            .get::<Value>(2)
+            .map_err(|error| format!("{what}: {error}"))?;
+        let z_value = table
+            .get::<Value>(3)
+            .map_err(|error| format!("{what}: {error}"))?;
+        let y = number_value(&y_value, &format!("{what}[2]"))?;
+        let z = number_value(&z_value, &format!("{what}[3]"))?;
+        return Ok([x, y, z]);
+    }
+    let missing = || format!("{what} needs an array of 3 numbers or fields x, y, z");
+    let x = field_f32_opt(table, "x", what)?.ok_or_else(missing)?;
+    let y = field_f32_opt(table, "y", what)?.ok_or_else(missing)?;
+    let z = field_f32_opt(table, "z", what)?.ok_or_else(missing)?;
+    Ok([x, y, z])
+}
+
+/// Cuaternión `[x, y, z, w]`: tabla array `{x, y, z, w}` o campos `x/y/z/w`.
+fn quat_from_value(
+    value: &Value<'_>,
+    what: &str,
+    default: [f32; 4],
+) -> std::result::Result<[f32; 4], String> {
+    if matches!(value, Value::Nil) {
+        return Ok(default);
+    }
+    let table = table_from_value(value, what)?;
+    let first = table
+        .get::<Value>(1)
+        .map_err(|error| format!("{what}: {error}"))?;
+    if !matches!(first, Value::Nil) {
+        let x = number_value(&first, &format!("{what}[1]"))?;
+        let y_value = table
+            .get::<Value>(2)
+            .map_err(|error| format!("{what}: {error}"))?;
+        let z_value = table
+            .get::<Value>(3)
+            .map_err(|error| format!("{what}: {error}"))?;
+        let w_value = table
+            .get::<Value>(4)
+            .map_err(|error| format!("{what}: {error}"))?;
+        let y = number_value(&y_value, &format!("{what}[2]"))?;
+        let z = number_value(&z_value, &format!("{what}[3]"))?;
+        let w = number_value(&w_value, &format!("{what}[4]"))?;
+        return Ok([x, y, z, w]);
+    }
+    let missing = || format!("{what} needs an array of 4 numbers or fields x, y, z, w");
+    let x = field_f32_opt(table, "x", what)?.ok_or_else(missing)?;
+    let y = field_f32_opt(table, "y", what)?.ok_or_else(missing)?;
+    let z = field_f32_opt(table, "z", what)?.ok_or_else(missing)?;
+    let w = field_f32_opt(table, "w", what)?.ok_or_else(missing)?;
+    Ok([x, y, z, w])
+}
+
+/// Color RGBA: array de 3/4 números o campos `r/g/b/a` (alfa por defecto el
+/// del `default`).
+fn color_from_value(
+    value: &Value<'_>,
+    what: &str,
+    default: [f32; 4],
+) -> std::result::Result<[f32; 4], String> {
+    if matches!(value, Value::Nil) {
+        return Ok(default);
+    }
+    let table = table_from_value(value, what)?;
+    let first = table
+        .get::<Value>(1)
+        .map_err(|error| format!("{what}: {error}"))?;
+    if !matches!(first, Value::Nil) {
+        let r = number_value(&first, &format!("{what}[1]"))?;
+        let g_value = table
+            .get::<Value>(2)
+            .map_err(|error| format!("{what}: {error}"))?;
+        let b_value = table
+            .get::<Value>(3)
+            .map_err(|error| format!("{what}: {error}"))?;
+        let a_value = table
+            .get::<Value>(4)
+            .map_err(|error| format!("{what}: {error}"))?;
+        let g = number_value(&g_value, &format!("{what}[2]"))?;
+        let b = number_value(&b_value, &format!("{what}[3]"))?;
+        let a = if matches!(a_value, Value::Nil) {
+            default[3]
+        } else {
+            number_value(&a_value, &format!("{what}[4]"))?
+        };
+        return Ok([r, g, b, a]);
+    }
+    let missing = || format!("{what} needs an array [r, g, b] or fields r, g, b, a");
+    let r = field_f32_opt(table, "r", what)?.ok_or_else(missing)?;
+    let g = field_f32_opt(table, "g", what)?.ok_or_else(missing)?;
+    let b = field_f32_opt(table, "b", what)?.ok_or_else(missing)?;
+    let a = field_f32(table, "a", what, default[3])?;
+    Ok([r, g, b, a])
+}
+
+/// Bytes de un asset: string Lua (bytes crudos) o array de enteros 0..=255.
+fn bytes_from_value(value: &Value<'_>, what: &str) -> std::result::Result<Vec<u8>, String> {
+    match value {
+        Value::String(text) => Ok(text.as_bytes().to_vec()),
+        Value::Table(table) => {
+            let mut bytes = Vec::new();
+            for item in table.sequence_values::<Value>() {
+                let item = item.map_err(|error| format!("{what}: {error}"))?;
+                let byte = value_to_i64(&item)
+                    .filter(|byte| (0..=255).contains(byte))
+                    .ok_or_else(|| {
+                        format!("{what}: byte array elements must be integers in 0..=255")
+                    })?;
+                bytes.push(byte as u8);
+            }
+            Ok(bytes)
+        }
+        other => Err(format!(
+            "{what} must be a string of bytes or an array of integers (got {})",
+            other.type_name()
+        )),
+    }
+}
+
+fn opt_f32(
+    table: Option<&Table<'_>>,
+    key: &str,
+    what: &str,
+    default: f32,
+) -> std::result::Result<f32, String> {
+    match table {
+        Some(table) => field_f32(table, key, what, default),
+        None => Ok(default),
+    }
+}
+
+fn opt_vec3(
+    table: Option<&Table<'_>>,
+    key: &str,
+    what: &str,
+    default: [f32; 3],
+) -> std::result::Result<[f32; 3], String> {
+    let Some(table) = table else {
+        return Ok(default);
+    };
+    match field_value_opt(table, key, what)? {
+        Some(raw) => vec3_from_value(&raw, &format!("{what}.{key}"), default),
+        None => Ok(default),
+    }
+}
+
+fn opt_quat(
+    table: Option<&Table<'_>>,
+    key: &str,
+    what: &str,
+    default: [f32; 4],
+) -> std::result::Result<[f32; 4], String> {
+    let Some(table) = table else {
+        return Ok(default);
+    };
+    match field_value_opt(table, key, what)? {
+        Some(raw) => quat_from_value(&raw, &format!("{what}.{key}"), default),
+        None => Ok(default),
+    }
+}
+
+fn opt_color(
+    table: Option<&Table<'_>>,
+    key: &str,
+    what: &str,
+    default: [f32; 4],
+) -> std::result::Result<[f32; 4], String> {
+    let Some(table) = table else {
+        return Ok(default);
+    };
+    match field_value_opt(table, key, what)? {
+        Some(raw) => color_from_value(&raw, &format!("{what}.{key}"), default),
+        None => Ok(default),
+    }
+}
+
+fn parse_rect_from_table(table: &Table<'_>, what: &str) -> std::result::Result<UiRect, String> {
+    let x = field_f32(table, "x", what, 0.0)?;
+    let y = field_f32(table, "y", what, 0.0)?;
+    let width = field_f32_required(table, "width", what)?;
+    let height = field_f32_required(table, "height", what)?;
+    let relative = field_bool(table, "relative", what, true)?;
+    Ok(UiRect {
+        x,
+        y,
+        width,
+        height,
+        relative,
+    })
+}
+
+fn opt_rect(
+    table: Option<&Table<'_>>,
+    key: &str,
+    what: &str,
+    default: UiRect,
+) -> std::result::Result<UiRect, String> {
+    let Some(table) = table else {
+        return Ok(default);
+    };
+    match field_value_opt(table, key, what)? {
+        Some(raw) => {
+            let rect_what = format!("{what}.{key}");
+            let rect_table = table_from_value(&raw, &rect_what)?;
+            parse_rect_from_table(rect_table, &rect_what)
+        }
+        None => Ok(default),
+    }
+}
+
+fn normalize_enum_name(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, '_' | '-' | ' '))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Índice de un enum por nombre (snake_case/kebab-case, insensible a
+/// mayúsculas) o por número entero `0..names.len()`.
+fn enum_index(value: &Value<'_>, what: &str, names: &[&str]) -> std::result::Result<usize, String> {
+    match value {
+        Value::String(text) => {
+            let raw = text.to_str().map_err(|error| format!("{what}: {error}"))?;
+            let normalized = normalize_enum_name(raw);
+            names
+                .iter()
+                .position(|name| *name == normalized.as_str())
+                .ok_or_else(|| {
+                    format!(
+                        "{what}: unknown value '{raw}' (expected one of: {})",
+                        names.join(", ")
+                    )
+                })
+        }
+        other => {
+            let index = value_to_i64(other)
+                .ok_or_else(|| format!("{what} expects a string name or integer index"))?;
+            if index < 0 || index as usize >= names.len() {
+                return Err(format!(
+                    "{what}: index {index} out of range 0..={}",
+                    names.len().saturating_sub(1)
+                ));
+            }
+            Ok(index as usize)
+        }
+    }
+}
+
+fn parse_pixel_format(value: &Value<'_>, what: &str) -> std::result::Result<PixelFormat, String> {
+    Ok(
+        match enum_index(value, what, &["rgba8", "rgba16f", "rgba32f"])? {
+            0 => PixelFormat::Rgba8,
+            1 => PixelFormat::Rgba16F,
+            _ => PixelFormat::Rgba32F,
+        },
+    )
+}
+
+fn parse_wrap_mode(value: &Value<'_>, what: &str) -> std::result::Result<WrapMode, String> {
+    Ok(
+        match enum_index(value, what, &["repeat", "clamptoedge", "mirroredrepeat"])? {
+            0 => WrapMode::Repeat,
+            1 => WrapMode::ClampToEdge,
+            _ => WrapMode::MirroredRepeat,
+        },
+    )
+}
+
+fn parse_filter_mode(value: &Value<'_>, what: &str) -> std::result::Result<FilterMode, String> {
+    Ok(match enum_index(value, what, &["nearest", "linear"])? {
+        0 => FilterMode::Nearest,
+        _ => FilterMode::Linear,
+    })
+}
+
+fn parse_model_format(value: &Value<'_>, what: &str) -> std::result::Result<ModelFormat, String> {
+    Ok(match enum_index(value, what, &["gltf", "obj", "dsl"])? {
+        0 => ModelFormat::Gltf,
+        1 => ModelFormat::Obj,
+        _ => ModelFormat::Dsl,
+    })
+}
+
+fn parse_camera_mode(value: &Value<'_>, what: &str) -> std::result::Result<CameraMode, String> {
+    Ok(
+        match enum_index(
+            value,
+            what,
+            &["firstperson", "thirdperson", "free", "cinematic"],
+        )? {
+            0 => CameraMode::FirstPerson,
+            1 => CameraMode::ThirdPerson,
+            2 => CameraMode::Free,
+            _ => CameraMode::Cinematic,
+        },
+    )
+}
+
+fn parse_emitter_type(value: &Value<'_>, what: &str) -> std::result::Result<EmitterType, String> {
+    Ok(
+        match enum_index(value, what, &["point", "sphere", "box", "trail"])? {
+            0 => EmitterType::Point,
+            1 => EmitterType::Sphere,
+            2 => EmitterType::Box,
+            _ => EmitterType::Trail,
+        },
+    )
+}
+
+fn parse_ui_element_type(
+    value: &Value<'_>,
+    what: &str,
+) -> std::result::Result<UiElementType, String> {
+    Ok(
+        match enum_index(
+            value,
+            what,
+            &[
+                "text", "image", "button", "slider", "input", "list", "tab", "grid", "tooltip",
+            ],
+        )? {
+            0 => UiElementType::Text,
+            1 => UiElementType::Image,
+            2 => UiElementType::Button,
+            3 => UiElementType::Slider,
+            4 => UiElementType::Input,
+            5 => UiElementType::List,
+            6 => UiElementType::Tab,
+            7 => UiElementType::Grid,
+            _ => UiElementType::Tooltip,
+        },
+    )
+}
+
+fn parse_texture_pack(value: &Value<'_>) -> std::result::Result<TexturePack, String> {
+    let what = "set_texture_pack";
+    let table = table_from_value(value, what)?;
+    let id = TexturePackId(field_string(table, "id", what)?);
+    let mut entries = Vec::new();
+    for (index, item) in field_values(table, "entries", what)?.iter().enumerate() {
+        let item_what = format!("{what}.entries[{index}]");
+        let entry = table_from_value(item, &item_what)?;
+        let entry_id = TextureId(field_string(entry, "id", &item_what)?);
+        let (width, height) = match field_table(entry, "size", &item_what)? {
+            Some(size) => {
+                let size_what = format!("{item_what}.size");
+                (
+                    field_u32(&size, "width", &size_what)?,
+                    field_u32(&size, "height", &size_what)?,
+                )
+            }
+            None => (
+                field_u32(entry, "width", &item_what)?,
+                field_u32(entry, "height", &item_what)?,
+            ),
+        };
+        let format = match field_value_opt(entry, "format", &item_what)? {
+            Some(raw) => parse_pixel_format(&raw, &format!("{item_what}.format"))?,
+            None => PixelFormat::Rgba8,
+        };
+        let data_value = field_value_opt(entry, "data", &item_what)?.ok_or_else(|| {
+            format!("{item_what}.data is required (string of bytes or array of integers)")
+        })?;
+        let data = bytes_from_value(&data_value, &format!("{item_what}.data"))?;
+        entries.push(TextureEntry {
+            id: entry_id,
+            size: TextureSize { width, height },
+            format,
+            data,
+        });
+    }
+    let mut materials = Vec::new();
+    for (index, item) in field_values(table, "materials", what)?.iter().enumerate() {
+        let item_what = format!("{what}.materials[{index}]");
+        let entry = table_from_value(item, &item_what)?;
+        let name = field_string(entry, "name", &item_what)?;
+        let base_texture = field_string_opt(entry, "base_texture", &item_what)?.map(TextureId);
+        let normal_texture = field_string_opt(entry, "normal_texture", &item_what)?.map(TextureId);
+        let emissive_texture =
+            field_string_opt(entry, "emissive_texture", &item_what)?.map(TextureId);
+        let base_color = opt_color(Some(entry), "base_color", &item_what, [1.0, 1.0, 1.0, 1.0])?;
+        let alpha = field_f32(entry, "alpha", &item_what, 1.0)?;
+        let wrap_mode = match field_value_opt(entry, "wrap_mode", &item_what)? {
+            Some(raw) => parse_wrap_mode(&raw, &format!("{item_what}.wrap_mode"))?,
+            None => WrapMode::Repeat,
+        };
+        let filter_mode = match field_value_opt(entry, "filter_mode", &item_what)? {
+            Some(raw) => parse_filter_mode(&raw, &format!("{item_what}.filter_mode"))?,
+            None => FilterMode::Nearest,
+        };
+        let animated = field_bool(entry, "animated", &item_what, false)?;
+        let anim_fps = field_f32(entry, "anim_fps", &item_what, 0.0)?;
+        materials.push((
+            name,
+            MaterialDef {
+                base_texture,
+                normal_texture,
+                emissive_texture,
+                base_color,
+                alpha,
+                wrap_mode,
+                filter_mode,
+                animated,
+                anim_fps,
+            },
+        ));
+    }
+    Ok(TexturePack {
+        id,
+        entries,
+        materials,
+    })
+}
+
+fn parse_model_def(value: &Value<'_>) -> std::result::Result<ModelDef, String> {
+    let what = "set_model";
+    let table = table_from_value(value, what)?;
+    let id = ModelId(field_string(table, "id", what)?);
+    let format = match field_value_opt(table, "format", what)? {
+        Some(raw) => parse_model_format(&raw, &format!("{what}.format"))?,
+        None => ModelFormat::Dsl,
+    };
+    let data_value = field_value_opt(table, "data", what)?
+        .ok_or_else(|| format!("{what}.data is required (string of bytes or array of integers)"))?;
+    let data = bytes_from_value(&data_value, &format!("{what}.data"))?;
+    let mut bones = Vec::new();
+    for (index, item) in field_values(table, "bones", what)?.iter().enumerate() {
+        let item_what = format!("{what}.bones[{index}]");
+        let entry = table_from_value(item, &item_what)?;
+        let name = field_string(entry, "name", &item_what)?;
+        let parent = field_string_opt(entry, "parent", &item_what)?;
+        let bind_position = opt_vec3(Some(entry), "bind_position", &item_what, [0.0; 3])?;
+        let bind_rotation = opt_quat(
+            Some(entry),
+            "bind_rotation",
+            &item_what,
+            [0.0, 0.0, 0.0, 1.0],
+        )?;
+        let bind_scale = opt_vec3(Some(entry), "bind_scale", &item_what, [1.0; 3])?;
+        bones.push(BoneDef {
+            name,
+            parent,
+            bind_position: Vec3::new(bind_position[0], bind_position[1], bind_position[2]),
+            bind_rotation: Quat::from_xyzw(
+                bind_rotation[0],
+                bind_rotation[1],
+                bind_rotation[2],
+                bind_rotation[3],
+            ),
+            bind_scale: Vec3::new(bind_scale[0], bind_scale[1], bind_scale[2]),
+        });
+    }
+    let mut animations = Vec::new();
+    for (index, item) in field_values(table, "animations", what)?.iter().enumerate() {
+        let item_what = format!("{what}.animations[{index}]");
+        let entry = table_from_value(item, &item_what)?;
+        let anim_id = AnimId(field_string(entry, "id", &item_what)?);
+        let name =
+            field_string_opt(entry, "name", &item_what)?.unwrap_or_else(|| anim_id.0.clone());
+        let duration_sec = field_f32(entry, "duration_sec", &item_what, 0.0)?;
+        let looped = field_bool(entry, "looped", &item_what, false)?;
+        let mut frames_per_bone = Vec::new();
+        for (bone_index, bone_item) in field_values(entry, "frames_per_bone", &item_what)?
+            .iter()
+            .enumerate()
+        {
+            let bone_what = format!("{item_what}.frames_per_bone[{bone_index}]");
+            let bone_table = table_from_value(bone_item, &bone_what)?;
+            let bone = field_string(bone_table, "bone", &bone_what)?;
+            let mut frames = Vec::new();
+            for (frame_index, frame_item) in field_values(bone_table, "frames", &bone_what)?
+                .iter()
+                .enumerate()
+            {
+                let frame_what = format!("{bone_what}.frames[{frame_index}]");
+                let frame_table = table_from_value(frame_item, &frame_what)?;
+                let time_sec = field_f32(frame_table, "time_sec", &frame_what, 0.0)?;
+                let position = opt_vec3(Some(frame_table), "position", &frame_what, [0.0; 3])?;
+                let rotation = opt_quat(
+                    Some(frame_table),
+                    "rotation",
+                    &frame_what,
+                    [0.0, 0.0, 0.0, 1.0],
+                )?;
+                let scale = opt_vec3(Some(frame_table), "scale", &frame_what, [1.0; 3])?;
+                frames.push(BoneFrame {
+                    time_sec,
+                    position: Vec3::new(position[0], position[1], position[2]),
+                    rotation: Quat::from_xyzw(rotation[0], rotation[1], rotation[2], rotation[3]),
+                    scale: Vec3::new(scale[0], scale[1], scale[2]),
+                });
+            }
+            frames_per_bone.push((bone, frames));
+        }
+        animations.push(AnimSequence {
+            id: anim_id,
+            name,
+            duration_sec,
+            frames_per_bone,
+            looped,
+        });
+    }
+    let collision_box = match field_value_opt(table, "collision_box", what)? {
+        None => None,
+        Some(raw) => {
+            let box_what = format!("{what}.collision_box");
+            let box_table = table_from_value(&raw, &box_what)?;
+            let min_value = field_value_opt(box_table, "min", &box_what)?
+                .ok_or_else(|| format!("{box_what}.min is required"))?;
+            let max_value = field_value_opt(box_table, "max", &box_what)?
+                .ok_or_else(|| format!("{box_what}.max is required"))?;
+            let min = vec3_from_value(&min_value, &format!("{box_what}.min"), [0.0; 3])?;
+            let max = vec3_from_value(&max_value, &format!("{box_what}.max"), [0.0; 3])?;
+            Some([
+                Vec3::new(min[0], min[1], min[2]),
+                Vec3::new(max[0], max[1], max[2]),
+            ])
+        }
+    };
+    let mut lods = Vec::new();
+    for (index, item) in field_values(table, "lods", what)?.iter().enumerate() {
+        let item_what = format!("{what}.lods[{index}]");
+        let entry = table_from_value(item, &item_what)?;
+        let distance = field_f32_required(entry, "distance", &item_what)?;
+        let lod = field_u32(entry, "lod", &item_what)?;
+        lods.push((distance, lod));
+    }
+    Ok(ModelDef {
+        id,
+        format,
+        data,
+        bones,
+        animations,
+        collision_box,
+        lods,
+    })
+}
+
+fn parse_emitter_def(
+    table: &Table<'_>,
+    what: &str,
+    default_id: EmitterId,
+) -> std::result::Result<EmitterDef, String> {
+    let id = match field_u64_opt(table, "id", what)? {
+        Some(raw) => EmitterId(raw),
+        None => default_id,
+    };
+    let emitter_type = match field_value_opt(table, "emitter_type", what)? {
+        Some(raw) => parse_emitter_type(&raw, &format!("{what}.emitter_type"))?,
+        None => EmitterType::Point,
+    };
+    let position = opt_vec3(Some(table), "position", what, [0.0; 3])?;
+    let rotation = opt_quat(Some(table), "rotation", what, [0.0, 0.0, 0.0, 1.0])?;
+    let rate = field_f32(table, "rate", what, 10.0)?;
+    let max_particles = field_u32_opt(table, "max_particles", what)?.unwrap_or(100);
+    let attach_entity = field_string_opt(table, "attach_entity", what)?;
+    let attach_node = match field_value_opt(table, "attach_node", what)? {
+        None => None,
+        Some(raw) => {
+            let node_what = format!("{what}.attach_node");
+            let node = table_from_value(&raw, &node_what)?;
+            let x = field_i32(node, "x", &node_what)?;
+            let y = field_i32(node, "y", &node_what)?;
+            let z = field_i32(node, "z", &node_what)?;
+            Some((x, y, z))
+        }
+    };
+    let props_table = field_table(table, "initial_props", what)?;
+    let props = props_table.as_ref();
+    let props_what = format!("{what}.initial_props");
+    let props_position = opt_vec3(props, "position", &props_what, [0.0; 3])?;
+    let props_velocity = opt_vec3(props, "velocity", &props_what, [0.0; 3])?;
+    let props_color = opt_color(props, "color", &props_what, [1.0, 1.0, 1.0, 1.0])?;
+    let props_size = opt_f32(props, "size", &props_what, 0.25)?;
+    let props_life = opt_f32(props, "life_sec", &props_what, 1.0)?;
+    let props_max_life = opt_f32(props, "max_life_sec", &props_what, 0.0)?;
+    let props_gravity = opt_f32(props, "gravity", &props_what, -9.81)?;
+    let props_friction = opt_f32(props, "friction", &props_what, 0.0)?;
+    let variance_table = field_table(table, "variance", what)?;
+    let variance = variance_table.as_ref();
+    let variance_what = format!("{what}.variance");
+    let variance_position = opt_vec3(variance, "position", &variance_what, [0.0; 3])?;
+    let variance_velocity = opt_vec3(variance, "velocity", &variance_what, [0.0; 3])?;
+    let variance_color = opt_color(variance, "color", &variance_what, [0.0; 4])?;
+    let variance_size = opt_f32(variance, "size", &variance_what, 0.0)?;
+    let variance_life = opt_f32(variance, "life_sec", &variance_what, 0.0)?;
+    Ok(EmitterDef {
+        id,
+        emitter_type,
+        position: Vec3::new(position[0], position[1], position[2]),
+        rotation: Quat::from_xyzw(rotation[0], rotation[1], rotation[2], rotation[3]),
+        rate,
+        initial_props: ParticleProps {
+            position: Vec3::new(props_position[0], props_position[1], props_position[2]),
+            velocity: Vec3::new(props_velocity[0], props_velocity[1], props_velocity[2]),
+            color: props_color,
+            size: props_size,
+            life_sec: props_life,
+            max_life_sec: props_max_life,
+            gravity: props_gravity,
+            friction: props_friction,
+        },
+        variance: ParticleVariance {
+            position: Vec3::new(
+                variance_position[0],
+                variance_position[1],
+                variance_position[2],
+            ),
+            velocity: Vec3::new(
+                variance_velocity[0],
+                variance_velocity[1],
+                variance_velocity[2],
+            ),
+            color: variance_color,
+            size: variance_size,
+            life_sec: variance_life,
+        },
+        max_particles,
+        attach_entity,
+        attach_node,
+    })
+}
+
+fn parse_particle_pack(value: &Value<'_>) -> std::result::Result<ParticlePack, String> {
+    let what = "set_particle_pack";
+    let table = table_from_value(value, what)?;
+    let id = ParticlePackId(field_string(table, "id", what)?);
+    let mut emitters = Vec::new();
+    for (index, item) in field_values(table, "emitters", what)?.iter().enumerate() {
+        let item_what = format!("{what}.emitters[{index}]");
+        let entry = table_from_value(item, &item_what)?;
+        emitters.push(parse_emitter_def(
+            entry,
+            &item_what,
+            EmitterId(index as u64 + 1),
+        )?);
+    }
+    Ok(ParticlePack { id, emitters })
+}
+
+fn parse_form_def(value: &Value<'_>) -> std::result::Result<FormDef, String> {
+    let what = "set_ui_form";
+    let table = table_from_value(value, what)?;
+    let id = FormId(field_string(table, "id", what)?);
+    let title = field_string_opt(table, "title", what)?.unwrap_or_default();
+    let rect = opt_rect(
+        Some(table),
+        "rect",
+        what,
+        UiRect {
+            x: 0.25,
+            y: 0.2,
+            width: 0.5,
+            height: 0.6,
+            relative: true,
+        },
+    )?;
+    let mut elements = Vec::new();
+    for (index, item) in field_values(table, "elements", what)?.iter().enumerate() {
+        let item_what = format!("{what}.elements[{index}]");
+        let entry = table_from_value(item, &item_what)?;
+        let element_id = UiElementId(field_string(entry, "id", &item_what)?);
+        let type_value = match field_value_opt(entry, "element_type", &item_what)? {
+            Some(raw) => Some(raw),
+            None => field_value_opt(entry, "type", &item_what)?,
+        };
+        let element_type = match type_value {
+            Some(raw) => parse_ui_element_type(&raw, &format!("{item_what}.element_type"))?,
+            None => UiElementType::Button,
+        };
+        let default_interactive = matches!(
+            element_type,
+            UiElementType::Button
+                | UiElementType::Slider
+                | UiElementType::Input
+                | UiElementType::List
+                | UiElementType::Tab
+                | UiElementType::Grid
+        );
+        let interactive = field_bool(entry, "interactive", &item_what, default_interactive)?;
+        let rect = opt_rect(
+            Some(entry),
+            "rect",
+            &item_what,
+            UiRect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.2,
+                height: 0.08,
+                relative: true,
+            },
+        )?;
+        let bg = opt_color(Some(entry), "bg_color", &item_what, [0.15, 0.15, 0.2, 0.9])?;
+        let fg = opt_color(Some(entry), "text_color", &item_what, [1.0; 4])?;
+        elements.push(UiElementDef {
+            id: element_id,
+            element_type,
+            rect,
+            text: field_string_opt(entry, "text", &item_what)?.unwrap_or_default(),
+            texture: field_string_opt(entry, "texture", &item_what)?,
+            bg_color: UiColor {
+                r: bg[0],
+                g: bg[1],
+                b: bg[2],
+                a: bg[3],
+            },
+            text_color: UiColor {
+                r: fg[0],
+                g: fg[1],
+                b: fg[2],
+                a: fg[3],
+            },
+            interactive,
+            initial_value: field_f32(entry, "initial_value", &item_what, 0.0)?,
+            min_value: field_f32(entry, "min_value", &item_what, 0.0)?,
+            max_value: field_f32(entry, "max_value", &item_what, 1.0)?,
+            tooltip: field_string_opt(entry, "tooltip", &item_what)?,
+        });
+    }
+    let modal = field_bool(table, "modal", what, false)?;
+    let closable = field_bool(table, "closable", what, true)?;
+    Ok(FormDef {
+        id,
+        title,
+        rect,
+        elements,
+        modal,
+        closable,
+    })
+}
+
+fn parse_projection(value: &Value<'_>) -> std::result::Result<ProjectionDef, String> {
+    let what = "projection";
+    let table = table_from_value(value, what)?;
+    let fov_value = match field_value_opt(table, "fov_deg", what)? {
+        Some(raw) => Some(raw),
+        None => field_value_opt(table, "fov", what)?,
+    };
+    let fov_deg = match fov_value {
+        Some(raw) => number_value(&raw, &format!("{what}.fov_deg"))?,
+        None => 70.0,
+    };
+    let near = field_f32(table, "near", what, 0.1)?;
+    let far = field_f32(table, "far", what, 500.0)?;
+    let aspect_value = match field_value_opt(table, "aspect_ratio", what)? {
+        Some(raw) => Some(raw),
+        None => field_value_opt(table, "aspect", what)?,
+    };
+    let aspect_ratio = match aspect_value {
+        Some(raw) => number_value(&raw, &format!("{what}.aspect_ratio"))?,
+        None => 16.0 / 9.0,
+    };
+    Ok(ProjectionDef {
+        fov_deg,
+        near,
+        far,
+        aspect_ratio,
+    })
+}
+
+fn parse_camera_sequence(value: &Value<'_>) -> std::result::Result<CameraSequence, String> {
+    let what = "register_camera_sequence";
+    let table = table_from_value(value, what)?;
+    let name = field_string(table, "name", what)?;
+    let duration_value = match field_value_opt(table, "duration_sec", what)? {
+        Some(raw) => Some(raw),
+        None => field_value_opt(table, "duration", what)?,
+    };
+    let duration_sec = match duration_value {
+        Some(raw) => number_value(&raw, &format!("{what}.duration_sec"))?,
+        None => 1.0,
+    };
+    let mut keyframes = Vec::new();
+    for (index, item) in field_values(table, "keyframes", what)?.iter().enumerate() {
+        let item_what = format!("{what}.keyframes[{index}]");
+        let entry = table_from_value(item, &item_what)?;
+        let time_value = match field_value_opt(entry, "time_sec", &item_what)? {
+            Some(raw) => Some(raw),
+            None => field_value_opt(entry, "time", &item_what)?,
+        };
+        let time_sec = match time_value {
+            Some(raw) => number_value(&raw, &format!("{item_what}.time_sec"))?,
+            None => 0.0,
+        };
+        let position = opt_vec3(Some(entry), "position", &item_what, [0.0; 3])?;
+        let rotation = opt_quat(Some(entry), "rotation", &item_what, [0.0, 0.0, 0.0, 1.0])?;
+        let fov_value = match field_value_opt(entry, "fov_deg", &item_what)? {
+            Some(raw) => Some(raw),
+            None => field_value_opt(entry, "fov", &item_what)?,
+        };
+        let fov_deg = match fov_value {
+            Some(raw) => number_value(&raw, &format!("{item_what}.fov_deg"))?,
+            None => 70.0,
+        };
+        keyframes.push(CameraKeyframe {
+            time_sec,
+            position: Vec3::new(position[0], position[1], position[2]),
+            rotation: Quat::from_xyzw(rotation[0], rotation[1], rotation[2], rotation[3]),
+            fov_deg,
+        });
+    }
+    let looped = field_bool(table, "looped", what, false)?;
+    let smooth_interpolation = field_bool(table, "smooth_interpolation", what, false)?;
+    Ok(CameraSequence {
+        name,
+        duration_sec,
+        keyframes,
+        looped,
+        smooth_interpolation,
+    })
 }
 
 #[cfg(test)]
@@ -1294,6 +2526,521 @@ mod tests {
             }
         );
         assert!(parse_query("get_inventory", &[]).is_err());
+    }
+
+    /// Evalúa un literal de tabla Luau para armar argumentos de prueba (los
+    /// comandos visuales de la ola A4 viajan como tablas con campos por
+    /// nombre).
+    fn eval_table<'a>(lua: &'a Lua, source: &'a str) -> Value<'a> {
+        let table: Table<'a> = lua.load(source).eval().expect("tabla de prueba");
+        Value::Table(table)
+    }
+
+    #[test]
+    fn parse_visual_texture_and_model() {
+        let lua = Lua::new().expect("vm");
+
+        // set_texture_pack: entrada mínima (formato/alfa/wrap/filter por
+        // defecto) + un material.
+        let pack = eval_table(
+            &lua,
+            r#"return {
+                id = "pack1",
+                entries = {
+                    { id = "tex1", width = 2, height = 2, data = {1, 2, 3, 4} },
+                },
+                materials = {
+                    { name = "mat1", base_texture = "tex1", alpha = 0.5 },
+                },
+            }"#,
+        );
+        assert_eq!(
+            parse_command("set_texture_pack", &[pack]).expect("parse"),
+            ModCommand::SetTexturePack {
+                pack: TexturePack {
+                    id: TexturePackId("pack1".into()),
+                    entries: vec![TextureEntry {
+                        id: TextureId("tex1".into()),
+                        size: TextureSize {
+                            width: 2,
+                            height: 2
+                        },
+                        format: PixelFormat::Rgba8,
+                        data: vec![1, 2, 3, 4],
+                    }],
+                    materials: vec![(
+                        "mat1".to_string(),
+                        MaterialDef {
+                            base_texture: Some(TextureId("tex1".into())),
+                            normal_texture: None,
+                            emissive_texture: None,
+                            base_color: [1.0, 1.0, 1.0, 1.0],
+                            alpha: 0.5,
+                            wrap_mode: WrapMode::Repeat,
+                            filter_mode: FilterMode::Nearest,
+                            animated: false,
+                            anim_fps: 0.0,
+                        },
+                    )],
+                },
+            }
+        );
+
+        // set_model: huesos + animación + collision_box + lods anidados.
+        let model = eval_table(
+            &lua,
+            r#"return {
+                id = "model1",
+                format = "gltf",
+                data = {1, 2, 3},
+                bones = {
+                    { name = "root", bind_position = {0, 1, 0} },
+                    { name = "arm", parent = "root", bind_scale = {2, 2, 2} },
+                },
+                animations = {
+                    {
+                        id = "anim1",
+                        duration_sec = 1.5,
+                        looped = true,
+                        frames_per_bone = {
+                            { bone = "arm", frames = {
+                                { time_sec = 0.0 },
+                                { time_sec = 0.5, position = {1, 0, 0} },
+                            } },
+                        },
+                    },
+                },
+                collision_box = { min = {0, 0, 0}, max = {1, 2, 1} },
+                lods = { { distance = 10.0, lod = 1 } },
+            }"#,
+        );
+        assert_eq!(
+            parse_command("set_model", &[model]).expect("parse"),
+            ModCommand::SetModel {
+                model: ModelDef {
+                    id: ModelId("model1".into()),
+                    format: ModelFormat::Gltf,
+                    data: vec![1, 2, 3],
+                    bones: vec![
+                        BoneDef {
+                            name: "root".into(),
+                            parent: None,
+                            bind_position: Vec3::new(0.0, 1.0, 0.0),
+                            bind_rotation: Quat::IDENTITY,
+                            bind_scale: Vec3::ONE,
+                        },
+                        BoneDef {
+                            name: "arm".into(),
+                            parent: Some("root".into()),
+                            bind_position: Vec3::ZERO,
+                            bind_rotation: Quat::IDENTITY,
+                            bind_scale: Vec3::new(2.0, 2.0, 2.0),
+                        },
+                    ],
+                    animations: vec![AnimSequence {
+                        id: AnimId("anim1".into()),
+                        name: "anim1".into(),
+                        duration_sec: 1.5,
+                        frames_per_bone: vec![(
+                            "arm".to_string(),
+                            vec![
+                                BoneFrame {
+                                    time_sec: 0.0,
+                                    position: Vec3::ZERO,
+                                    rotation: Quat::IDENTITY,
+                                    scale: Vec3::ONE,
+                                },
+                                BoneFrame {
+                                    time_sec: 0.5,
+                                    position: Vec3::new(1.0, 0.0, 0.0),
+                                    rotation: Quat::IDENTITY,
+                                    scale: Vec3::ONE,
+                                },
+                            ],
+                        )],
+                        looped: true,
+                    }],
+                    collision_box: Some([Vec3::ZERO, Vec3::new(1.0, 2.0, 1.0)]),
+                    lods: vec![(10.0, 1)],
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn parse_visual_particle_and_ui() {
+        let lua = Lua::new().expect("vm");
+
+        // set_particle_pack: el emisor hereda id = índice + 1 y defaults.
+        let pack = eval_table(
+            &lua,
+            r#"return {
+                id = "ppack",
+                emitters = { { position = {0, 1, 0}, rate = 20, max_particles = 50 } },
+            }"#,
+        );
+        assert_eq!(
+            parse_command("set_particle_pack", &[pack]).expect("parse"),
+            ModCommand::SetParticlePack {
+                pack: ParticlePack {
+                    id: ParticlePackId("ppack".into()),
+                    emitters: vec![EmitterDef {
+                        id: EmitterId(1),
+                        emitter_type: EmitterType::Point,
+                        position: Vec3::new(0.0, 1.0, 0.0),
+                        rotation: Quat::IDENTITY,
+                        rate: 20.0,
+                        initial_props: ParticleProps {
+                            position: Vec3::ZERO,
+                            velocity: Vec3::ZERO,
+                            color: [1.0, 1.0, 1.0, 1.0],
+                            size: 0.25,
+                            life_sec: 1.0,
+                            max_life_sec: 0.0,
+                            gravity: -9.81,
+                            friction: 0.0,
+                        },
+                        variance: ParticleVariance {
+                            position: Vec3::ZERO,
+                            velocity: Vec3::ZERO,
+                            color: [0.0, 0.0, 0.0, 0.0],
+                            size: 0.0,
+                            life_sec: 0.0,
+                        },
+                        max_particles: 50,
+                        attach_entity: None,
+                        attach_node: None,
+                    }],
+                },
+            }
+        );
+
+        // set_ui_form: tipo por `type`, Button interactivo por defecto,
+        // rect/bg/text por defecto.
+        let form = eval_table(
+            &lua,
+            r#"return {
+                id = "form1",
+                title = "Hola",
+                elements = {
+                    { id = "btn", type = "Button", text = "Ir" },
+                    { id = "txt", element_type = "Text", text = "Info", interactive = false },
+                },
+            }"#,
+        );
+        assert_eq!(
+            parse_command("set_ui_form", &[form]).expect("parse"),
+            ModCommand::SetUiForm {
+                form: FormDef {
+                    id: FormId("form1".into()),
+                    title: "Hola".into(),
+                    rect: UiRect {
+                        x: 0.25,
+                        y: 0.2,
+                        width: 0.5,
+                        height: 0.6,
+                        relative: true,
+                    },
+                    elements: vec![
+                        UiElementDef {
+                            id: UiElementId("btn".into()),
+                            element_type: UiElementType::Button,
+                            rect: UiRect {
+                                x: 0.0,
+                                y: 0.0,
+                                width: 0.2,
+                                height: 0.08,
+                                relative: true,
+                            },
+                            text: "Ir".into(),
+                            texture: None,
+                            bg_color: UiColor {
+                                r: 0.15,
+                                g: 0.15,
+                                b: 0.2,
+                                a: 0.9,
+                            },
+                            text_color: UiColor {
+                                r: 1.0,
+                                g: 1.0,
+                                b: 1.0,
+                                a: 1.0,
+                            },
+                            interactive: true,
+                            initial_value: 0.0,
+                            min_value: 0.0,
+                            max_value: 1.0,
+                            tooltip: None,
+                        },
+                        UiElementDef {
+                            id: UiElementId("txt".into()),
+                            element_type: UiElementType::Text,
+                            rect: UiRect {
+                                x: 0.0,
+                                y: 0.0,
+                                width: 0.2,
+                                height: 0.08,
+                                relative: true,
+                            },
+                            text: "Info".into(),
+                            texture: None,
+                            bg_color: UiColor {
+                                r: 0.15,
+                                g: 0.15,
+                                b: 0.2,
+                                a: 0.9,
+                            },
+                            text_color: UiColor {
+                                r: 1.0,
+                                g: 1.0,
+                                b: 1.0,
+                                a: 1.0,
+                            },
+                            interactive: false,
+                            initial_value: 0.0,
+                            min_value: 0.0,
+                            max_value: 1.0,
+                            tooltip: None,
+                        },
+                    ],
+                    modal: false,
+                    closable: true,
+                },
+            }
+        );
+
+        // spawn_emitter: id por defecto EmitterId(0), color/variance parciales.
+        let emitter = eval_table(
+            &lua,
+            r#"return {
+                emitter_type = "sphere",
+                position = {0, 2, 0},
+                initial_props = { color = {1, 0, 0} },
+                variance = { position = {0.5, 0, 0} },
+            }"#,
+        );
+        let command = parse_command("spawn_emitter", &[emitter]).expect("parse");
+        match command {
+            ModCommand::SpawnEmitter { def } => {
+                assert_eq!(def.id, EmitterId(0));
+                assert_eq!(def.emitter_type, EmitterType::Sphere);
+                assert_eq!(def.position, Vec3::new(0.0, 2.0, 0.0));
+                assert_eq!(def.initial_props.color, [1.0, 0.0, 0.0, 1.0]);
+                assert_eq!(def.variance.position, Vec3::new(0.5, 0.0, 0.0));
+            }
+            other => panic!("esperaba SpawnEmitter, fue {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_visual_camera_commands() {
+        let lua = Lua::new().expect("vm");
+
+        // create_camera con proyección por defecto (modo por nombre).
+        assert_eq!(
+            parse_command(
+                "create_camera",
+                &[text_value(&lua, "cam1"), text_value(&lua, "first_person")]
+            )
+            .expect("parse"),
+            ModCommand::CreateCamera {
+                id: crate::api::CameraId("cam1".into()),
+                mode: CameraMode::FirstPerson,
+                projection: ProjectionDef {
+                    fov_deg: 70.0,
+                    near: 0.1,
+                    far: 500.0,
+                    aspect_ratio: 16.0 / 9.0,
+                },
+            }
+        );
+
+        // create_camera con tabla de proyección (fov/aspect por alias).
+        let projection = eval_table(
+            &lua,
+            r#"return { fov_deg = 90, near = 0.2, far = 100, aspect = 2.0 }"#,
+        );
+        assert_eq!(
+            parse_command(
+                "create_camera",
+                &[
+                    text_value(&lua, "cam2"),
+                    text_value(&lua, "cinematic"),
+                    projection
+                ]
+            )
+            .expect("parse"),
+            ModCommand::CreateCamera {
+                id: crate::api::CameraId("cam2".into()),
+                mode: CameraMode::Cinematic,
+                projection: ProjectionDef {
+                    fov_deg: 90.0,
+                    near: 0.2,
+                    far: 100.0,
+                    aspect_ratio: 2.0,
+                },
+            }
+        );
+
+        // update_camera en forma de tablas (posición + rotación).
+        let position = eval_table(&lua, r#"return {1, 2, 3}"#);
+        let rotation = eval_table(&lua, r#"return {0, 0, 0, 1}"#);
+        assert_eq!(
+            parse_command(
+                "update_camera",
+                &[text_value(&lua, "cam1"), position, rotation]
+            )
+            .expect("parse"),
+            ModCommand::UpdateCamera {
+                id: crate::api::CameraId("cam1".into()),
+                position: V3F::new(1.0, 2.0, 3.0),
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            }
+        );
+
+        // update_camera en forma numérica (sin cuaternión: identidad).
+        assert_eq!(
+            parse_command(
+                "update_camera",
+                &[
+                    text_value(&lua, "cam1"),
+                    Value::Number(1.0),
+                    Value::Number(2.0),
+                    Value::Number(3.0),
+                ]
+            )
+            .expect("parse"),
+            ModCommand::UpdateCamera {
+                id: crate::api::CameraId("cam1".into()),
+                position: V3F::new(1.0, 2.0, 3.0),
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            }
+        );
+
+        // bind_camera_to_entity.
+        assert_eq!(
+            parse_command(
+                "bind_camera_to_entity",
+                &[
+                    text_value(&lua, "cam1"),
+                    text_value(&lua, "entity1"),
+                    Value::Number(4.5),
+                ]
+            )
+            .expect("parse"),
+            ModCommand::BindCameraToEntity {
+                id: crate::api::CameraId("cam1".into()),
+                entity: "entity1".into(),
+                distance: 4.5,
+            }
+        );
+
+        // register_camera_sequence (duration/fov/time por alias, looped).
+        let sequence = eval_table(
+            &lua,
+            r#"return {
+                name = "seq1",
+                duration = 2.0,
+                keyframes = {
+                    { time_sec = 0.0, position = {0, 0, 0} },
+                    { time = 1.0, position = {1, 2, 3}, fov = 80 },
+                },
+                looped = true,
+            }"#,
+        );
+        assert_eq!(
+            parse_command("register_camera_sequence", &[sequence]).expect("parse"),
+            ModCommand::RegisterCameraSequence {
+                sequence: CameraSequence {
+                    name: "seq1".into(),
+                    duration_sec: 2.0,
+                    keyframes: vec![
+                        CameraKeyframe {
+                            time_sec: 0.0,
+                            position: Vec3::ZERO,
+                            rotation: Quat::IDENTITY,
+                            fov_deg: 70.0,
+                        },
+                        CameraKeyframe {
+                            time_sec: 1.0,
+                            position: Vec3::new(1.0, 2.0, 3.0),
+                            rotation: Quat::IDENTITY,
+                            fov_deg: 80.0,
+                        },
+                    ],
+                    looped: true,
+                    smooth_interpolation: false,
+                },
+            }
+        );
+
+        // start_camera_sequence.
+        assert_eq!(
+            parse_command(
+                "start_camera_sequence",
+                &[text_value(&lua, "cam1"), text_value(&lua, "seq1")]
+            )
+            .expect("parse"),
+            ModCommand::StartCameraSequence {
+                id: crate::api::CameraId("cam1".into()),
+                sequence_name: "seq1".into(),
+            }
+        );
+
+        // remove_emitter + open_form + close_form.
+        assert_eq!(
+            parse_command("remove_emitter", &[Value::Integer(3)]).expect("parse"),
+            ModCommand::RemoveEmitter { id: EmitterId(3) }
+        );
+        assert_eq!(
+            parse_command(
+                "open_form",
+                &[text_value(&lua, "form1"), text_value(&lua, "alice")]
+            )
+            .expect("parse"),
+            ModCommand::OpenForm {
+                form_id: FormId("form1".into()),
+                player: "alice".into(),
+            }
+        );
+        assert_eq!(
+            parse_command(
+                "close_form",
+                &[text_value(&lua, "form1"), text_value(&lua, "alice")]
+            )
+            .expect("parse"),
+            ModCommand::CloseForm {
+                form_id: FormId("form1".into()),
+                player: "alice".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_visual_errors() {
+        let lua = Lua::new().expect("vm");
+        // Entrada de textura sin `data`.
+        let pack = eval_table(
+            &lua,
+            r#"return { id = "p", entries = { { id = "t", width = 1, height = 1 } } }"#,
+        );
+        assert!(parse_command("set_texture_pack", &[pack]).is_err());
+        // Modelo sin `data`.
+        let model = eval_table(&lua, r#"return { id = "m" }"#);
+        assert!(parse_command("set_model", &[model]).is_err());
+        // create_camera sin modo.
+        assert!(parse_command("create_camera", &[text_value(&lua, "cam")]).is_err());
+        // update_camera sin posición.
+        assert!(parse_command("update_camera", &[text_value(&lua, "cam")]).is_err());
+        // spawn_emitter que no es tabla.
+        assert!(parse_command("spawn_emitter", &[Value::Integer(1)]).is_err());
+        // remove_emitter negativo.
+        assert!(parse_command("remove_emitter", &[Value::Integer(-1)]).is_err());
+        // register_camera_sequence sin `name`.
+        let sequence = eval_table(&lua, r#"return { duration_sec = 1.0 }"#);
+        assert!(parse_command("register_camera_sequence", &[sequence]).is_err());
+        // open_form sin jugador.
+        assert!(parse_command("open_form", &[text_value(&lua, "form")]).is_err());
     }
 
     #[test]

@@ -86,9 +86,11 @@ pub enum Capability {
     /// La superficie de shaders (DSL curado → WGSL con consentimiento) llega
     /// con la capa avanzada 3; esta capacidad queda reservada y gated.
     RawShaders,
-    /// Registrar y usar paquetes de texturas (ola A4, capa visual 2).
+    /// **Peligrosa**: registrar y usar paquetes de texturas (ola A4, capa
+    /// visual 2; activos externos, requiere consentimiento explícito).
     TexturePacks,
-    /// Registrar y usar modelos 3D y animaciones (ola A4, capa visual 2).
+    /// **Peligrosa**: registrar y usar modelos 3D y animaciones (ola A4,
+    /// capa visual 2; activos externos, requiere consentimiento explícito).
     Models,
     /// Crear y controlar emisores de partículas (ola A4, capa visual 2).
     Particles,
@@ -188,11 +190,19 @@ impl Capability {
     /// Models) requieren consentimiento explícito por ser activos externos.
     #[must_use]
     pub const fn is_dangerous(self) -> bool {
-        matches!(self, Self::EngineHooks | Self::RawShaders | Self::TexturePacks | Self::Models)
+        matches!(
+            self,
+            Self::EngineHooks | Self::RawShaders | Self::TexturePacks | Self::Models
+        )
     }
 
     /// Las capacidades peligrosas, en orden canónico.
-    pub const DANGEROUS: [Capability; 4] = [Capability::EngineHooks, Capability::RawShaders, Capability::TexturePacks, Capability::Models];
+    pub const DANGEROUS: [Capability; 4] = [
+        Capability::EngineHooks,
+        Capability::RawShaders,
+        Capability::TexturePacks,
+        Capability::Models,
+    ];
 }
 
 impl fmt::Display for Capability {

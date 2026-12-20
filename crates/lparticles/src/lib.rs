@@ -8,9 +8,9 @@
 //!
 //! Todo se aplica como órdenes validadas por Rust desde la API general.
 
+use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use glam::{Vec3, Quat};
 
 /// Identificador de un pack de partículas.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -24,10 +24,10 @@ pub struct EmitterId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum EmitterType {
-    Point = 0,     // Emite desde un punto
-    Sphere = 1,    // Emite desde la superficie de una esfera
-    Box = 2,       // Emite desde dentro de una caja
-    Trail = 3,     // Emite una estela detrás de un objeto en movimiento
+    Point = 0,  // Emite desde un punto
+    Sphere = 1, // Emite desde la superficie de una esfera
+    Box = 2,    // Emite desde dentro de una caja
+    Trail = 3,  // Emite una estela detrás de un objeto en movimiento
 }
 
 /// Propiedades de una partícula individual.
@@ -124,10 +124,7 @@ impl ParticleRegistry {
     /// Registra un pack de partículas.
     pub fn register_pack(&mut self, pack: ParticlePack) -> Result<(), ParticleError> {
         for emitter in &pack.emitters {
-            if self
-                .active_emitters
-                .iter()
-                .any(|(_, e)| e.id == emitter.id)
+            if self.active_emitters.iter().any(|(_, e)| e.id == emitter.id)
                 || self
                     .packs
                     .iter()
@@ -176,7 +173,10 @@ impl ParticleRegistry {
 
     /// Obtiene un emisor activo por ID.
     pub fn get_emitter(&self, id: EmitterId) -> Option<&EmitterDef> {
-        self.active_emitters.iter().find(|(eid, _)| *eid == id).map(|(_, d)| d)
+        self.active_emitters
+            .iter()
+            .find(|(eid, _)| *eid == id)
+            .map(|(_, d)| d)
     }
 
     /// Lista todos los emisores activos.
@@ -188,7 +188,7 @@ impl ParticleRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::{vec3, quat};
+    use glam::vec3;
 
     #[test]
     fn register_and_spawn_emitter() {
@@ -227,8 +227,10 @@ mod tests {
             attach_node: None,
         };
 
+        // `spawn_emitter` asigna el id secuencial desde 0 (ignora `def.id`):
+        // el primer emisor vivo es `EmitterId(0)`.
         let id = reg.spawn_emitter(def).unwrap();
-        assert_eq!(id, EmitterId(1));
+        assert_eq!(id, EmitterId(0));
         assert_eq!(reg.list_active_emitters().len(), 1);
         assert!(reg.get_emitter(id).is_some());
 

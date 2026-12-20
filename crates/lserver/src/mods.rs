@@ -135,8 +135,8 @@ use crate::entities::PhysicsOverride;
 use crate::gameplay;
 use crate::inventory::InventoryListId;
 use crate::server::{
-    apply_node, broadcast_node, lock_entities, lock_map, lock_shared, lock_timers, read_block,
-    resolve_content, split_node_position, Inner,
+    apply_node, broadcast_node, lock_entities, lock_map, lock_shared, lock_timers, lock_visual,
+    read_block, resolve_content, split_node_position, Inner,
 };
 use crate::timers;
 
@@ -211,6 +211,15 @@ pub(crate) enum ModTask {
         hook: String,
         /// Entidad objetivo del hook (None para hooks globales).
         target: Option<String>,
+    },
+    /// Eventos visuales generados por el tick de mundo (ola A4): el tick
+    /// avanza partículas y cámaras en [`lmods::visual::VisualState`] y manda
+    /// aquí los [`ModEvent::ParticleEmitted`] / [`ModEvent::CameraMoved`]
+    /// resultantes para despacharlos a los handlers Luau en el hilo de mods
+    /// (las VMs no son `Send`).
+    VisualEvents {
+        /// Eventos generados en el tick (en orden determinista).
+        events: Vec<ModEvent>,
     },
     /// Apagado: despachar [`ModEvent::Shutdown`] a los mods y terminar.
     Shutdown,
@@ -348,6 +357,22 @@ impl ModHostAccess for ServerHost {
             // lmods::Error no tiene variante para fallos del host (ver el
             // reporte de la fase 4) y loguear + seguir es la política de
             // aislamiento de lmods (un mod no tumbara al resto).
+            return Ok(());
+        }
+        // Ola A4: comandos visuales (capa visual 2). `VisualState::apply`
+        // valida, registra y encola el evento resultante (`TextureLoaded`,
+        // `ModelLoaded`, `CameraMoved`); los eventos los despacha
+        // `drain_and_execute` (hilo de mods) en la misma pasada. `None` =
+        // no es visual y sigue el match normal.
+        if let Some(result) = lock_visual(&self.inner.visual).apply(&cmd) {
+            match result {
+                Ok(()) => debug!(mod = mod_name, "comando visual aplicado (ola A4)"),
+                Err(err) => warn!(
+                    mod = mod_name,
+                    %err,
+                    "comando visual rechazado (ola A4; el mod sigue)"
+                ),
+            }
             return Ok(());
         }
         match cmd {
@@ -644,108 +669,22 @@ impl ModHostAccess for ServerHost {
                     "engine hook registrado (ola A3)"
                 );
             }
-            // Ola A4: Capa visual 2. Estas órdenes aún no tienen implementación
-            // en el servidor (se cablearán en la siguiente fase), pero se
-            // aceptan y se loguean para que el mod no falle al encolarlas.
-            // La capacidad ya se validó en la segunda barrera (arriba).
-            ModCommand::SetTexturePack { pack } => {
-                info!(
-                    mod = mod_name,
-                    pack = %pack.id.0,
-                    texturas = pack.entries.len(),
-                    "set_texture_pack: registrado (ola A4, sin implementación de render aún)"
-                );
-            }
-            ModCommand::SetModel { model } => {
-                info!(
-                    mod = mod_name,
-                    modelo = %model.id.0,
-                    formato = ?model.format,
-                    "set_model: registrado (ola A4, sin implementación de render aún)"
-                );
-            }
-            ModCommand::SetParticlePack { pack } => {
-                info!(
-                    mod = mod_name,
-                    pack = %pack.id.0,
-                    emisores = pack.emitters.len(),
-                    "set_particle_pack: registrado (ola A4, sin implementación de render aún)"
-                );
-            }
-            ModCommand::SetUiForm { form } => {
-                info!(
-                    mod = mod_name,
-                    form = %form.id.0,
-                    elementos = form.elements.len(),
-                    "set_ui_form: registrado (ola A4, sin implementación de UI aún)"
-                );
-            }
-            ModCommand::CreateCamera { id, mode, projection } => {
-                info!(
-                    mod = mod_name,
-                    camara = %id.0,
-                    modo = ?mode,
-                    fov = projection.fov_deg,
-                    "create_camera: registrado (ola A4, sin implementación de cámara aún)"
-                );
-            }
-            ModCommand::UpdateCamera { id, position, rotation } => {
-                debug!(
-                    mod = mod_name,
-                    camara = %id.0,
-                    ?position,
-                    ?rotation,
-                    "update_camera: registrado (ola A4, sin implementación de cámara aún)"
-                );
-            }
-            ModCommand::BindCameraToEntity { id, entity, distance } => {
-                info!(
-                    mod = mod_name,
-                    camara = %id.0,
-                    entidad = %entity,
-                    distancia = distance,
-                    "bind_camera_to_entity: registrado (ola A4, sin implementación de cámara aún)"
-                );
-            }
-            ModCommand::StartCameraSequence { id, sequence_name } => {
-                info!(
-                    mod = mod_name,
-                    camara = %id.0,
-                    secuencia = %sequence_name,
-                    "start_camera_sequence: registrado (ola A4, sin implementación de cámara aún)"
-                );
-            }
-            ModCommand::SpawnEmitter { def } => {
-                info!(
-                    mod = mod_name,
-                    emisor = ?def.id,
-                    tipo = ?def.emitter_type,
-                    "spawn_emitter: registrado (ola A4, sin implementación de partículas aún)"
-                );
-            }
-            ModCommand::RemoveEmitter { id } => {
-                debug!(
-                    mod = mod_name,
-                    emisor = ?id,
-                    "remove_emitter: registrado (ola A4, sin implementación de partículas aún)"
-                );
-            }
-            ModCommand::OpenForm { form_id, player } => {
-                info!(
-                    mod = mod_name,
-                    form = %form_id.0,
-                    jugador = %player,
-                    "open_form: registrado (ola A4, sin implementación de UI aún)"
-                );
-            }
-            ModCommand::CloseForm { form_id, player } => {
-                debug!(
-                    mod = mod_name,
-                    form = %form_id.0,
-                    jugador = %player,
-                    "close_form: registrado (ola A4, sin implementación de UI aún)"
-                );
-            }
+            // Ola A4: Capa visual 2. Todos los comandos visuales ya se
+            // aplicaron arriba con `VisualState::apply`; estas variantes
+            // existen aquí solo para que el match sea exhaustivo.
+            ModCommand::SetTexturePack { .. }
+            | ModCommand::SetModel { .. }
+            | ModCommand::SetParticlePack { .. }
+            | ModCommand::SetUiForm { .. }
+            | ModCommand::CreateCamera { .. }
+            | ModCommand::UpdateCamera { .. }
+            | ModCommand::BindCameraToEntity { .. }
+            | ModCommand::RegisterCameraSequence { .. }
+            | ModCommand::StartCameraSequence { .. }
+            | ModCommand::SpawnEmitter { .. }
+            | ModCommand::RemoveEmitter { .. }
+            | ModCommand::OpenForm { .. }
+            | ModCommand::CloseForm { .. } => {}
         }
         Ok(())
     }
@@ -1038,6 +977,15 @@ fn mod_thread_loop(
                 }
                 drain_and_execute(&mut registry, &host);
             }
+            // Ola A4: eventos visuales del tick (partículas, cámaras) a los
+            // handlers del hilo de mods; el drenaje aplica los comandos que
+            // encolen (y despacha los eventos visuales que generen).
+            Ok(ModTask::VisualEvents { events }) => {
+                for event in &events {
+                    dispatch_visual_event(&mut registry, event);
+                }
+                drain_and_execute(&mut registry, &host);
+            }
             Ok(ModTask::Shutdown) => {
                 debug!("shutdown recibido en el hilo de mods");
                 quit = true;
@@ -1097,12 +1045,44 @@ fn reload_mod(registry: &mut ModRegistry, host: &ServerHost, name: &str) {
     drain_and_execute(registry, host);
 }
 
+/// Tope de rondas de drenaje por evento: los comandos visuales generan
+/// eventos (`TextureLoaded`, `CameraMoved`, …) cuyos handlers pueden encolar
+/// más comandos; el tope corta cadenas entre mods sin fin.
+const MAX_DRAIN_ROUNDS: usize = 8;
+
+/// Despacha un evento visual a los mods (logueando el fallo sin tumbar el
+/// hilo: un handler roto no para el resto).
+fn dispatch_visual_event(registry: &mut ModRegistry, event: &ModEvent) {
+    if let Err(err) = registry.dispatch_event(event) {
+        // `ParticleEmitted` puede llegar a ráfagas (hasta
+        // MAX_EMIT_EVENTS_PER_TICK por tick): se loguea en debug para no
+        // inundar el log; los demás eventos van con warn.
+        if matches!(event, ModEvent::ParticleEmitted { .. }) {
+            debug!(%err, "errores despachando ModEvent::ParticleEmitted");
+        } else {
+            warn!(?event, %err, "errores despachando evento visual");
+        }
+    }
+}
+
 /// Drena la cola de comandos de todos los mods y ejecuta cada orden con el
-/// host (que revalida la capacidad: segunda barrera).
+/// host (que revalida la capacidad: segunda barrera). Ola A4: tras aplicar
+/// los comandos, despacha los eventos visuales pendientes en
+/// [`lmods::visual::VisualState`] y vuelve a drenar lo que encolen sus
+/// handlers (hasta [`MAX_DRAIN_ROUNDS`] rondas).
 fn drain_and_execute(registry: &mut ModRegistry, host: &ServerHost) {
-    for (mod_name, cmd, capability) in registry.drain_all_commands() {
-        if let Err(err) = host.execute_command(&mod_name, cmd) {
-            warn!(mod = %mod_name, %capability, %err, "error ejecutando comando de mod");
+    for _ in 0..MAX_DRAIN_ROUNDS {
+        for (mod_name, cmd, capability) in registry.drain_all_commands() {
+            if let Err(err) = host.execute_command(&mod_name, cmd) {
+                warn!(mod = %mod_name, %capability, %err, "error ejecutando comando de mod");
+            }
+        }
+        let events = lock_visual(&host.inner.visual).take_events();
+        if events.is_empty() {
+            break;
+        }
+        for event in &events {
+            dispatch_visual_event(registry, event);
         }
     }
 }

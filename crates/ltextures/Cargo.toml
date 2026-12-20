@@ -6,8 +6,6 @@ edition = "2021"
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
-image = "0.25"
-bytemuck = "1"
 
 [lib]
 path = "src/lib.rs"

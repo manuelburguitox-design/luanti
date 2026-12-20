@@ -206,6 +206,26 @@ impl EntityRegistry {
         self.entities.keys().cloned().collect()
     }
 
+    /// Posiciones de los pies de todas las entidades en bloques (orden
+    /// determinista), para la simulación visual (cámaras vinculadas y
+    /// emisores anclados; ola A4).
+    #[must_use]
+    pub fn visual_positions(&self) -> Vec<(String, [f32; 3])> {
+        self.entities
+            .iter()
+            .map(|(name, entity)| {
+                (
+                    name.clone(),
+                    [
+                        entity.body.position.x,
+                        entity.body.position.y,
+                        entity.body.position.z,
+                    ],
+                )
+            })
+            .collect()
+    }
+
     /// Número de entidades.
     #[must_use]
     pub fn len(&self) -> usize {

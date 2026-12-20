@@ -9,9 +9,9 @@
 //!
 //! Todo se declara en `mod.toml` y se aplica como órdenes validadas por Rust.
 
+use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use glam::{Vec3, Quat};
 
 /// Identificador de un modelo 3D.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -137,7 +137,10 @@ impl ModelRegistry {
 
     /// Obtiene un modelo por ID.
     pub fn get_model(&self, id: &ModelId) -> Option<&ModelDef> {
-        self.models.iter().find(|(mid, _)| mid == id).map(|(_, m)| m)
+        self.models
+            .iter()
+            .find(|(mid, _)| mid == id)
+            .map(|(_, m)| m)
     }
 
     /// Obtiene las animaciones de un modelo.
@@ -157,7 +160,7 @@ impl ModelRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::{vec3, quat};
+    use glam::{quat, vec3};
 
     #[test]
     fn register_and_get_model() {
@@ -177,12 +180,15 @@ mod tests {
                 id: AnimId("walk".into()),
                 name: "Walk".into(),
                 duration_sec: 1.0,
-                frames_per_bone: vec![("head".into(), vec![BoneFrame {
-                    time_sec: 0.0,
-                    position: vec3(0.0, 0.0, 0.0),
-                    rotation: quat(0.0, 0.0, 0.0, 1.0),
-                    scale: Vec3::ONE,
-                }])],
+                frames_per_bone: vec![(
+                    "head".into(),
+                    vec![BoneFrame {
+                        time_sec: 0.0,
+                        position: vec3(0.0, 0.0, 0.0),
+                        rotation: quat(0.0, 0.0, 0.0, 1.0),
+                        scale: Vec3::ONE,
+                    }],
+                )],
                 looped: true,
             }],
             collision_box: Some([vec3(-0.3, 0.0, -0.3), vec3(0.3, 1.8, 0.3)]),

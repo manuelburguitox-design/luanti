@@ -116,6 +116,10 @@ pub mod luau;
 pub mod manifest;
 pub mod registry;
 pub mod runtime;
+/// Estado visual del host (ola A4, capa visual 2): aplica los comandos
+/// visuales de los mods sobre los cinco registros, simula partículas y
+/// avanza cámaras/secuencias; genera los eventos visuales.
+pub mod visual;
 /// Backend WASM (wasmtime + *fuel*): gated por la feature `wasm`
 /// (default ON). `landroid` lo apaga para el target Android (ola A2c).
 #[cfg(feature = "wasm")]

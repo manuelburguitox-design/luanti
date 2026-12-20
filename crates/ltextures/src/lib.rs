@@ -144,7 +144,10 @@ impl TextureRegistry {
         // Validar cada entrada
         for entry in &pack.entries {
             if entry.size.width == 0 || entry.size.height == 0 {
-                return Err(TextureError::InvalidDimensions(entry.size.width, entry.size.height));
+                return Err(TextureError::InvalidDimensions(
+                    entry.size.width,
+                    entry.size.height,
+                ));
             }
             if entry.data.len() > 16 * 1024 * 1024 {
                 return Err(TextureError::TooLarge(entry.data.len()));
@@ -167,12 +170,18 @@ impl TextureRegistry {
 
     /// Obtiene una entrada de textura por ID.
     pub fn get_texture(&self, id: &TextureId) -> Option<&TextureEntry> {
-        self.textures.iter().find(|(tid, _)| tid == id).map(|(_, e)| e)
+        self.textures
+            .iter()
+            .find(|(tid, _)| tid == id)
+            .map(|(_, e)| e)
     }
 
     /// Obtiene un material por nombre.
     pub fn get_material(&self, name: &str) -> Option<&MaterialDef> {
-        self.materials.iter().find(|(n, _)| n == name).map(|(_, m)| m)
+        self.materials
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, m)| m)
     }
 
     /// Lista todos los IDs de textura registrados.
@@ -197,21 +206,27 @@ mod tests {
             id: TexturePackId("test_pack".into()),
             entries: vec![TextureEntry {
                 id: TextureId("stone".into()),
-                size: TextureSize { width: 16, height: 16 },
+                size: TextureSize {
+                    width: 16,
+                    height: 16,
+                },
                 format: PixelFormat::Rgba8,
                 data: vec![0u8; 16 * 16 * 4],
             }],
-            materials: vec![("stone_mat".into(), MaterialDef {
-                base_texture: Some(TextureId("stone".into())),
-                normal_texture: None,
-                emissive_texture: None,
-                base_color: [1.0, 1.0, 1.0, 1.0],
-                alpha: 1.0,
-                wrap_mode: WrapMode::Repeat,
-                filter_mode: FilterMode::Nearest,
-                animated: false,
-                anim_fps: 0.0,
-            })],
+            materials: vec![(
+                "stone_mat".into(),
+                MaterialDef {
+                    base_texture: Some(TextureId("stone".into())),
+                    normal_texture: None,
+                    emissive_texture: None,
+                    base_color: [1.0, 1.0, 1.0, 1.0],
+                    alpha: 1.0,
+                    wrap_mode: WrapMode::Repeat,
+                    filter_mode: FilterMode::Nearest,
+                    animated: false,
+                    anim_fps: 0.0,
+                },
+            )],
         };
 
         assert!(reg.register_pack(pack).is_ok());
@@ -226,7 +241,10 @@ mod tests {
         let mut reg = TextureRegistry::new();
         let entry = TextureEntry {
             id: TextureId("dup".into()),
-            size: TextureSize { width: 8, height: 8 },
+            size: TextureSize {
+                width: 8,
+                height: 8,
+            },
             format: PixelFormat::Rgba8,
             data: vec![0u8; 8 * 8 * 4],
         };
@@ -255,7 +273,10 @@ mod tests {
             id: TexturePackId("big".into()),
             entries: vec![TextureEntry {
                 id: TextureId("big_tex".into()),
-                size: TextureSize { width: 1, height: 1 },
+                size: TextureSize {
+                    width: 1,
+                    height: 1,
+                },
                 format: PixelFormat::Rgba8,
                 data: vec![0u8; 17 * 1024 * 1024], // > 16 MiB
             }],
@@ -274,7 +295,10 @@ mod tests {
             id: TexturePackId("bad".into()),
             entries: vec![TextureEntry {
                 id: TextureId("zero".into()),
-                size: TextureSize { width: 0, height: 16 },
+                size: TextureSize {
+                    width: 0,
+                    height: 16,
+                },
                 format: PixelFormat::Rgba8,
                 data: vec![0u8; 16 * 4],
             }],

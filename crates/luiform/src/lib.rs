@@ -98,15 +98,30 @@ pub struct FormDef {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum UiEvent {
     /// Un botón fue presionado.
-    ButtonClicked { form_id: FormId, element_id: UiElementId },
+    ButtonClicked {
+        form_id: FormId,
+        element_id: UiElementId,
+    },
     /// Un slider cambió su valor.
-    SliderChanged { form_id: FormId, element_id: UiElementId, value: f32 },
+    SliderChanged {
+        form_id: FormId,
+        element_id: UiElementId,
+        value: f32,
+    },
     /// Un input de texto cambió.
-    InputChanged { form_id: FormId, element_id: UiElementId, text: String },
+    InputChanged {
+        form_id: FormId,
+        element_id: UiElementId,
+        text: String,
+    },
     /// Una pestaña fue seleccionada.
     TabSelected { form_id: FormId, tab_index: usize },
     /// Un ítem de lista fue seleccionado.
-    ListSelected { form_id: FormId, element_id: UiElementId, index: usize },
+    ListSelected {
+        form_id: FormId,
+        element_id: UiElementId,
+        index: usize,
+    },
     /// Ventana cerrada por el usuario.
     FormClosed { form_id: FormId },
 }
@@ -226,8 +241,18 @@ mod tests {
                 },
                 text: "Cerrar".into(),
                 texture: None,
-                bg_color: UiColor { r: 0.3, g: 0.3, b: 0.3, a: 1.0 },
-                text_color: UiColor { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+                bg_color: UiColor {
+                    r: 0.3,
+                    g: 0.3,
+                    b: 0.3,
+                    a: 1.0,
+                },
+                text_color: UiColor {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
                 interactive: true,
                 initial_value: 0.0,
                 min_value: 0.0,
@@ -239,14 +264,15 @@ mod tests {
         };
 
         assert!(reg.register_form(form).is_ok());
-        assert!(reg.open_form(FormId("inventory".into()), "jugador1".into()).is_ok());
-        assert_eq!(
-            reg.list_active_for_player("jugador1").len(),
-            1
-        );
+        assert!(reg
+            .open_form(FormId("inventory".into()), "jugador1".into())
+            .is_ok());
+        assert_eq!(reg.list_active_for_player("jugador1").len(), 1);
         assert!(reg.get_form(FormId("inventory".into())).is_some());
 
-        assert!(reg.close_form(FormId("inventory".into()), "jugador1").is_ok());
+        assert!(reg
+            .close_form(FormId("inventory".into()), "jugador1")
+            .is_ok());
         assert_eq!(reg.list_active_for_player("jugador1").len(), 0);
     }
 
@@ -291,8 +317,18 @@ mod tests {
                 },
                 text: format!("texto {}", i),
                 texture: None,
-                bg_color: UiColor { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
-                text_color: UiColor { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+                bg_color: UiColor {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                },
+                text_color: UiColor {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
                 interactive: false,
                 initial_value: 0.0,
                 min_value: 0.0,

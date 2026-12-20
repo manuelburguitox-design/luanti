@@ -33,6 +33,8 @@ lmodels = { path = "../lmodels" }
 lparticles = { path = "../lparticles" }
 luiform = { path = "../luiform" }
 lcamera = { path = "../lcamera" }
+# Vectores/cuaterniones de la capa visual (misma versión que lmodels/lparticles/lcamera).
+glam = { workspace = true }
 
 [dev-dependencies]
 # lcore se necesita en los tests de integración para construir `V3S`

@@ -12,11 +12,22 @@ use serde::{Deserialize, Serialize};
 use crate::manifest::Capability;
 
 // Capa Visual 2 (fase 7): tipos de texturas, modelos, partículas, UI y cámaras
-pub use ltextures::{MaterialDef, PixelFormat, TextureEntry, TextureId, TexturePack, TexturePackId, TextureSize, WrapMode, FilterMode};
+pub use lcamera::{
+    CameraId, CameraKeyframe, CameraMode, CameraSequence, CameraState, ProjectionDef,
+};
 pub use lmodels::{AnimId, AnimSequence, BoneDef, BoneFrame, ModelDef, ModelFormat, ModelId};
-pub use lparticles::{EmitterDef, EmitterId, EmitterType, ParticlePack, ParticlePackId, ParticleProps, ParticleVariance};
-pub use luiform::{FormDef, FormId, UiColor, UiElementDef, UiElementId, UiElementType, UiEvent as UiFormEvent, UiRect};
-pub use lcamera::{CameraId, CameraMode, CameraState, CameraSequence, CameraKeyframe, ProjectionDef};
+pub use lparticles::{
+    EmitterDef, EmitterId, EmitterType, ParticlePack, ParticlePackId, ParticleProps,
+    ParticleVariance,
+};
+pub use ltextures::{
+    FilterMode, MaterialDef, PixelFormat, TextureEntry, TextureId, TexturePack, TexturePackId,
+    TextureSize, WrapMode,
+};
+pub use luiform::{
+    FormDef, FormId, UiColor, UiElementDef, UiElementId, UiElementType, UiEvent as UiFormEvent,
+    UiRect,
+};
 
 /// Orden de escritura que un script encola para que Rust la ejecute.
 ///
@@ -238,6 +249,13 @@ pub enum ModCommand {
         /// Distancia de la cámara a la entidad.
         distance: f32,
     },
+    /// Registra una secuencia cinemática (keyframes) que luego se inicia con
+    /// [`StartCameraSequence`](Self::StartCameraSequence). Capability:
+    /// [`Capability::Camera`].
+    RegisterCameraSequence {
+        /// Secuencia cinemática completa (nombre, duración y keyframes).
+        sequence: CameraSequence,
+    },
     /// Inicia una secuencia cinemática en una cámara. Capability: [`Capability::Camera`].
     StartCameraSequence {
         /// ID de la cámara.
@@ -301,6 +319,7 @@ impl ModCommand {
             Self::CreateCamera { .. } => Capability::Camera,
             Self::UpdateCamera { .. } => Capability::Camera,
             Self::BindCameraToEntity { .. } => Capability::Camera,
+            Self::RegisterCameraSequence { .. } => Capability::Camera,
             Self::StartCameraSequence { .. } => Capability::Camera,
             Self::SpawnEmitter { .. } => Capability::Particles,
             Self::RemoveEmitter { .. } => Capability::Particles,
@@ -853,7 +872,8 @@ mod tests {
 
     #[test]
     fn dangerous_capabilities_are_flagged() {
-        // Ola A3: solo engine_hooks y raw_shaders son peligrosas.
+        // Ola A4: peligrosas = engine_hooks y raw_shaders (A3) +
+        // texture_packs y models (capa visual 2, activos externos).
         assert!(Capability::EngineHooks.is_dangerous());
         assert!(Capability::RawShaders.is_dangerous());
         assert!(!Capability::Physics.is_dangerous());
@@ -909,7 +929,13 @@ mod tests {
                 form: FormDef {
                     id: FormId("test".into()),
                     title: "Test".into(),
-                    rect: UiRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0, relative: true },
+                    rect: UiRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 1.0,
+                        height: 1.0,
+                        relative: true
+                    },
                     elements: vec![],
                     modal: false,
                     closable: true,
@@ -922,24 +948,41 @@ mod tests {
             ModCommand::CreateCamera {
                 id: CameraId("test".into()),
                 mode: CameraMode::FirstPerson,
-                projection: ProjectionDef { fov_deg: 75.0, near: 0.1, far: 1000.0, aspect_ratio: 16.0/9.0 },
+                projection: ProjectionDef {
+                    fov_deg: 75.0,
+                    near: 0.1,
+                    far: 1000.0,
+                    aspect_ratio: 16.0 / 9.0
+                },
             }
             .capability(),
             Capability::Camera
         );
         assert_eq!(
-            ModCommand::SpawnEmitter { def: EmitterDef {
-                id: EmitterId(1),
-                emitter_type: EmitterType::Point,
-                position: Default::default(),
-                rotation: Default::default(),
-                rate: 1.0,
-                initial_props: ParticleProps { position: Default::default(), velocity: Default::default(), color: [1.0,1.0,1.0,1.0], size: 1.0, life_sec: 1.0, max_life_sec: 1.0, gravity: 0.0, friction: 0.0 },
-                variance: Default::default(),
-                max_particles: 10,
-                attach_entity: None,
-                attach_node: None,
-            } }.capability(),
+            ModCommand::SpawnEmitter {
+                def: EmitterDef {
+                    id: EmitterId(1),
+                    emitter_type: EmitterType::Point,
+                    position: Default::default(),
+                    rotation: Default::default(),
+                    rate: 1.0,
+                    initial_props: ParticleProps {
+                        position: Default::default(),
+                        velocity: Default::default(),
+                        color: [1.0, 1.0, 1.0, 1.0],
+                        size: 1.0,
+                        life_sec: 1.0,
+                        max_life_sec: 1.0,
+                        gravity: 0.0,
+                        friction: 0.0
+                    },
+                    variance: Default::default(),
+                    max_particles: 10,
+                    attach_entity: None,
+                    attach_node: None,
+                }
+            }
+            .capability(),
             Capability::Particles
         );
         assert_eq!(
@@ -947,23 +990,45 @@ mod tests {
             Capability::Particles
         );
         assert_eq!(
-            ModCommand::OpenForm { form_id: FormId("test".into()), player: "alice".into() }.capability(),
+            ModCommand::OpenForm {
+                form_id: FormId("test".into()),
+                player: "alice".into()
+            }
+            .capability(),
             Capability::Ui
         );
         assert_eq!(
-            ModCommand::CloseForm { form_id: FormId("test".into()), player: "alice".into() }.capability(),
+            ModCommand::CloseForm {
+                form_id: FormId("test".into()),
+                player: "alice".into()
+            }
+            .capability(),
             Capability::Ui
         );
         assert_eq!(
-            ModCommand::UpdateCamera { id: CameraId("test".into()), position: V3F::ZERO, rotation: [1.0, 0.0, 0.0, 0.0] }.capability(),
+            ModCommand::UpdateCamera {
+                id: CameraId("test".into()),
+                position: V3F::ZERO,
+                rotation: [1.0, 0.0, 0.0, 0.0]
+            }
+            .capability(),
             Capability::Camera
         );
         assert_eq!(
-            ModCommand::BindCameraToEntity { id: CameraId("test".into()), entity: "e1".into(), distance: 3.0 }.capability(),
+            ModCommand::BindCameraToEntity {
+                id: CameraId("test".into()),
+                entity: "e1".into(),
+                distance: 3.0
+            }
+            .capability(),
             Capability::Camera
         );
         assert_eq!(
-            ModCommand::StartCameraSequence { id: CameraId("test".into()), sequence_name: "intro".into() }.capability(),
+            ModCommand::StartCameraSequence {
+                id: CameraId("test".into()),
+                sequence_name: "intro".into()
+            }
+            .capability(),
             Capability::Camera
         );
     }
@@ -971,11 +1036,17 @@ mod tests {
     #[test]
     fn visual_layer_event_names_and_caps() {
         assert_eq!(
-            ModEvent::TextureLoaded { pack: TexturePackId("test".into()) }.name(),
+            ModEvent::TextureLoaded {
+                pack: TexturePackId("test".into())
+            }
+            .name(),
             "TextureLoaded"
         );
         assert_eq!(
-            ModEvent::ModelLoaded { id: ModelId("test".into()) }.name(),
+            ModEvent::ModelLoaded {
+                id: ModelId("test".into())
+            }
+            .name(),
             "ModelLoaded"
         );
         assert_eq!(
@@ -983,20 +1054,33 @@ mod tests {
             "ParticleEmitted"
         );
         assert_eq!(
-            ModEvent::FormEvent { form_id: FormId("test".into()), element: UiElementId("btn".into()) }.name(),
+            ModEvent::FormEvent {
+                form_id: FormId("test".into()),
+                element: UiElementId("btn".into())
+            }
+            .name(),
             "FormEvent"
         );
         assert_eq!(
-            ModEvent::CameraMoved { id: CameraId("test".into()) }.name(),
+            ModEvent::CameraMoved {
+                id: CameraId("test".into())
+            }
+            .name(),
             "CameraMoved"
         );
 
         assert_eq!(
-            ModEvent::TextureLoaded { pack: TexturePackId("test".into()) }.required_capability(),
+            ModEvent::TextureLoaded {
+                pack: TexturePackId("test".into())
+            }
+            .required_capability(),
             Some(Capability::TexturePacks)
         );
         assert_eq!(
-            ModEvent::ModelLoaded { id: ModelId("test".into()) }.required_capability(),
+            ModEvent::ModelLoaded {
+                id: ModelId("test".into())
+            }
+            .required_capability(),
             Some(Capability::Models)
         );
         assert_eq!(
@@ -1004,11 +1088,18 @@ mod tests {
             Some(Capability::Particles)
         );
         assert_eq!(
-            ModEvent::FormEvent { form_id: FormId("test".into()), element: UiElementId("btn".into()) }.required_capability(),
+            ModEvent::FormEvent {
+                form_id: FormId("test".into()),
+                element: UiElementId("btn".into())
+            }
+            .required_capability(),
             Some(Capability::Ui)
         );
         assert_eq!(
-            ModEvent::CameraMoved { id: CameraId("test".into()) }.required_capability(),
+            ModEvent::CameraMoved {
+                id: CameraId("test".into())
+            }
+            .required_capability(),
             Some(Capability::Camera)
         );
     }

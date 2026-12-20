@@ -164,6 +164,20 @@ pub mod abi {
     /// (`host.command`); extender el ABI binario WASM (los argumentos son
     /// planos —strings con prefijo de longitud + `u16`— y la extensión es
     /// mecánica) quedó diferida como decisión mínima de la fase.
+    ///
+    /// # Comandos visuales (diferidos en este ABI)
+    ///
+    /// Los comandos de la capa visual 2 (ola A4: `set_texture_pack`,
+    /// `set_model`, `set_particle_pack`, `set_ui_form`, `create_camera`,
+    /// `update_camera`, `bind_camera_to_entity`, `register_camera_sequence`,
+    /// `start_camera_sequence`, `spawn_emitter`, `remove_emitter`,
+    /// `open_form`, `close_form`) tampoco están en el ABI WASM: sus
+    /// argumentos son tablas/estructuras anidadas (texturas, mallas,
+    /// formularios, secuencias) y un módulo que los pida recibe
+    /// [`CMD_UNKNOWN`]. El backend de referencia de la capa visual es Luau
+    /// (`host.command`); sus eventos (`on_texture_loaded`, `on_model_loaded`,
+    /// `on_particle_emitted`, `on_form_event`, `on_camera_moved`) son no-op
+    /// en WASM hasta que exista ABI para ellos.
     pub const HOST_COMMAND: &str = "host_command";
 
     /// Función host `env.host_query`:
@@ -761,12 +775,16 @@ impl ModInstance for WasmInstance {
             // backend Luau las soporta). No-op seguro: el módulo WASM sigue
             // vivo y el resto de eventos funcionan igual.
             ModEvent::EngineHook { .. } => Ok(()),
-            // Ola A4: capa visual 2 (no-op: sin ABI WASM todavía)
-            ModEvent::TextureLoaded { .. } => Ok(()),
-            ModEvent::ModelLoaded { .. } => Ok(()),
-            ModEvent::ParticleEmitted { .. } => Ok(()),
-            ModEvent::FormEvent { .. } => Ok(()),
-            ModEvent::CameraMoved { .. } => Ok(()),
+            // Ola A4: capa visual 2. Los eventos visuales no tienen ABI
+            // WASM todavía (el backend Luau los despacha a sus handlers; los
+            // comandos visuales tampoco están en el ABI binario, ver
+            // [`abi::HOST_COMMAND`]). No-op seguro: el módulo WASM sigue
+            // vivo y el resto de eventos funcionan igual.
+            ModEvent::TextureLoaded { .. }
+            | ModEvent::ModelLoaded { .. }
+            | ModEvent::ParticleEmitted { .. }
+            | ModEvent::FormEvent { .. }
+            | ModEvent::CameraMoved { .. } => Ok(()),
         }
     }
 
