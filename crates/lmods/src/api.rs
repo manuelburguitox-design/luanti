@@ -844,7 +844,7 @@ mod tests {
                 "round-trip de {capability}"
             );
         }
-        assert_eq!(Capability::ALL.len(), 13);
+        assert_eq!(Capability::ALL.len(), 18);
         // Todas las de ALL parsean desde su nombre de cable.
         for capability in Capability::ALL {
             assert_eq!(Capability::parse(capability.as_str()), Ok(capability));

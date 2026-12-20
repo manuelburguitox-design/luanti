@@ -161,6 +161,11 @@ impl Capability {
             "entities" => Ok(Self::Entities),
             "engine_hooks" => Ok(Self::EngineHooks),
             "raw_shaders" => Ok(Self::RawShaders),
+            "texture_packs" => Ok(Self::TexturePacks),
+            "models" => Ok(Self::Models),
+            "particles" => Ok(Self::Particles),
+            "ui" => Ok(Self::Ui),
+            "camera" => Ok(Self::Camera),
             other => Err(format!("unknown capability '{other}'")),
         }
     }
@@ -176,16 +181,18 @@ impl Capability {
     /// y [`Error::DangerousCapabilityDenied`](crate::error::Error::
     /// DangerousCapabilityDenied)); sin él, el registro rechaza el mod.
     ///
+    ///
     /// `Physics` y `Entities` NO son peligrosas: son control de gameplay
     /// legítimo (física de jugadores/entidades) dentro de la jaula de
-    /// comandos validados.
+    /// comandos validados. Las capacidades de la capa visual 2 (Textures,
+    /// Models) requieren consentimiento explícito por ser activos externos.
     #[must_use]
     pub const fn is_dangerous(self) -> bool {
-        matches!(self, Self::EngineHooks | Self::RawShaders)
+        matches!(self, Self::EngineHooks | Self::RawShaders | Self::TexturePacks | Self::Models)
     }
 
     /// Las capacidades peligrosas, en orden canónico.
-    pub const DANGEROUS: [Capability; 2] = [Capability::EngineHooks, Capability::RawShaders];
+    pub const DANGEROUS: [Capability; 4] = [Capability::EngineHooks, Capability::RawShaders, Capability::TexturePacks, Capability::Models];
 }
 
 impl fmt::Display for Capability {
