@@ -1550,3 +1550,11 @@ fase 6):
 Así el celular solo hace trabajo ligero (check/clippy) y la compilación pesada
 + los tests corren en la nube. (La ola 1 cerró bajo el modo cloud-first
 anterior; este cambio aplica de la ola 2 en adelante.)
+## ACTUALIZACIÓN 2026-12-20 18:54 UTC — OLA A3 CERRADA Y PUBLICADA
+- **Ola A3 CERRADA**: merge f44d252b6 a master (árbol idéntico, diff 0), CI master run 50665429972 verde (4/4 jobs: fmt+clippy+build+test + android-check + APK + **Gate 2 emulador success**).
+- Release público **** (tag publicado 2026-12-20T18:54:43Z).
+  - Asset APK: , 8.763.963 bytes, **md5 **.
+  - URL: https://github.com/manuelburguitox-design/luanti/releases/tag/apk-2026-12-20-a3
+- **Qué incluye A3**: lphys (física de vóxeles determinista: gravedad, colisión AABB, fricción, salto, daño por caída), entidades (spawn/remove/teleport/set_velocity/damage), engine hooks reales con consentimiento de capacidades peligrosas (), WASM con límite de memoria (), SRP-6a + TLS (núcleo lsecure), tienda/descargador de mods (núcleo lpkg: catálogo, transporte HTTPS, instalación segura, política de capacidades).
+- **Siguiente paso**: Capa visual 2 (texturas/packs, modelos 3D+animaciones, partículas, UI avanzada/formspecs, cámaras cinemáticas, render de entidades/mobs), luego cableado real de lshader/lsecure/lpkg en landroid/lserver, audio, guardado persistente LRS1, api_version, rendimiento máximo, APK final.
+- Regla: nunca trabajar en master directamente (siempre wip/* → CI verde → gates → merge árbol idéntico → release APK+md5 → NOTES/RESUME).
