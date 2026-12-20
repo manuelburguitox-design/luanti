@@ -74,6 +74,18 @@ pub struct ParticleVariance {
     pub life_sec: f32,
 }
 
+impl Default for ParticleVariance {
+    fn default() -> Self {
+        Self {
+            position: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            color: [1.0, 1.0, 1.0, 1.0],
+            size: 1.0,
+            life_sec: 5.0,
+        }
+    }
+}
+
 /// Pack de partículas completo (definiciones de emisores).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParticlePack {
