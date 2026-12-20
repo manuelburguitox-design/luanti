@@ -403,6 +403,81 @@ impl SoloMods {
     }
 }
 
+/// Siembra un mod de ejemplo en `mods_dir` SOLO si el directorio NO existe
+/// (primer arranque): el propietario ve la integración de mods en su
+/// teléfono sin escribir nada (log en `luanti-log.txt` + un bloque
+/// marcador magenta flotante sobre el spawn). Si el directorio ya existe
+/// (el propietario puso sus mods, o ya hubo un primer arranque), NO se
+/// toca nada.
+///
+/// Devuelve `true` si el mod de ejemplo se escribió en este arranque.
+///
+/// El marcador va en (8, 46, 8): la semilla del modo solo es fija
+/// (`SOLO_SEED = 2026`), la superficie del spawn (8,8) es 38 (log del
+/// dispositivo) y 46 es aire garantizado (< altura máx 56) dentro del
+/// bloque (0,2,0) del área de spawn — colocación válida y visible al
+/// mirar hacia arriba desde el spawn. Si algún día la semilla/terreno
+/// cambia y la celda queda sólida, la colocación se deniega con un log
+/// (el log del mod sigue probando la integración).
+pub fn seed_example_mod(mods_dir: &Path) -> bool {
+    if mods_dir.exists() {
+        return false;
+    }
+    let mod_dir = mods_dir.join("example");
+    let manifest = r##"# Mod de ejemplo del modo solo (ola A2c de la API de mods).
+# Sembrado por landroid en el primer arranque (directorio ausente).
+# Bórralo o reemplázalo por tus mods: landroid no lo pisa si el
+# directorio ya existe.
+name = "example"
+capabilities = ["node_edit", "generation", "server_log"]
+scripts = ["init.luau"]
+
+[contents.marker]
+description = "Marcador del mod de ejemplo"
+color = "#ff00ff"
+hardness = 0.2
+"##;
+    let script = r#"-- Mod de ejemplo: prueba la integración de lmods en el modo solo.
+--
+-- 1. on_init: un log visible en /sdcard/Download/luanti-log.txt
+--    (legible desde Termux: ~/storage/downloads/luanti-log.txt).
+-- 2. on_generate: coloca un bloque MARCADOR magenta en (8, 46, 8) —
+--    aire garantizado sobre el spawn (superficie 38 con la semilla
+--    fija del modo solo). Míralo hacia arriba desde el spawn.
+--
+-- Los argumentos numéricos llegan como números Luau (f64): compara
+-- con literales normales (`by == 2`), como en cualquier Luau.
+return {
+    on_init = function()
+        host.command("log", "mod de ejemplo cargado (ola A2c de la API de mods)")
+    end,
+    on_generate = function(bx, by, bz)
+        if bx == 0 and by == 2 and bz == 0 then
+            host.command("set_node", 8, 46, 8, "marker")
+            host.command("log", "marcador colocado en (8, 46, 8)")
+        end
+    end,
+}
+"#;
+    if std::fs::create_dir_all(&mod_dir).is_err() {
+        tracing::warn!(
+            dir = %mod_dir.display(),
+            "landroid: no se pudo crear el directorio del mod de ejemplo"
+        );
+        return false;
+    }
+    if std::fs::write(mod_dir.join("mod.toml"), manifest).is_err()
+        || std::fs::write(mod_dir.join("init.luau"), script).is_err()
+    {
+        tracing::warn!(
+            dir = %mod_dir.display(),
+            "landroid: no se pudo escribir el mod de ejemplo"
+        );
+        return false;
+    }
+    true
+}
+
 /// Crea el watcher de hot reload: notify 9 y, si falla, polling (mismo
 /// fallback documentado que `lserver`).
 fn spawn_watcher(dir: &Path) -> Option<ModWatcher> {
@@ -848,6 +923,48 @@ return {
                 }
             )
             .is_ok());
+    }
+
+    #[test]
+    fn example_mod_is_seeded_only_on_a_missing_dir() {
+        let dir = std::env::temp_dir().join("landroid-seed-example-test");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Directorio ausente → se siembra el mod de ejemplo.
+        assert!(seed_example_mod(&dir), "primer arranque: se siembra");
+        let mod_dir = dir.join("example");
+        assert!(mod_dir.join("mod.toml").exists());
+        assert!(mod_dir.join("init.luau").exists());
+        let manifest = std::fs::read_to_string(mod_dir.join("mod.toml")).expect("leer");
+        assert!(manifest.contains("name = \"example\""));
+        assert!(manifest.contains("[contents.marker]"));
+
+        // Segunda pasada (el directorio YA existe) → no se pisa nada.
+        assert!(!seed_example_mod(&dir), "segundo arranque: no se pisa");
+        // Y el mod sembrado carga de verdad en el registro.
+        let mut world = empty_world();
+        let mut mods = SoloMods::new(&dir, &mut world);
+        assert_eq!(mods.registry.loaded_names(), vec!["example".to_string()]);
+        // El contenido del mod de ejemplo está en el registro del mundo.
+        assert!(world.contents().find_by_name("marker").is_some());
+        mods.tick(&mut world, 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_mods_dir_is_never_touched_by_the_seed() {
+        let dir = temp_dir("seed-untouched");
+        // El propietario ya puso sus mods: el seed no crea nada encima.
+        write_test_mod(
+            &dir,
+            "mios",
+            "name = \"mios\"\nscripts = []\n",
+            "return {}\n",
+        );
+        assert!(!seed_example_mod(&dir), "directorio existente: sin seed");
+        assert!(!dir.join("example").exists());
+        assert!(dir.join("mios").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

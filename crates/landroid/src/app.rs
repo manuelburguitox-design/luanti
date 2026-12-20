@@ -302,6 +302,13 @@ impl App {
     #[must_use]
     pub fn new() -> Self {
         let mods_dir = Path::new(MODS_DIR);
+        // Ola A2c: primer arranque (directorio de mods ausente) → se siembra
+        // un mod de ejemplo (log + marcador magenta sobre el spawn): la
+        // integración de mods queda verificable en el teléfono sin escribir
+        // nada. Un directorio existente NUNCA se pisa.
+        if crate::solo_mods::seed_example_mod(mods_dir) {
+            diag::log("mods: mod de ejemplo escrito en /sdcard/Download/luanti-mods/example");
+        }
         let mut world = WorldState::new();
         let mods = SoloMods::new(mods_dir, &mut world);
         let (controls_config, controls_err) =
