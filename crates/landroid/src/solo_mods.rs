@@ -102,7 +102,7 @@ pub const LOCAL_PLAYER: &str = "local";
 /// un vóxel es sólido si su bloque existe, su contenido está registrado y su
 /// definición es `solid` ([`WorldState::solid_at`]).
 pub(crate) struct WorldSolid<'a> {
-    world: &'a WorldState,
+    pub(crate) world: &'a WorldState,
 }
 
 impl SolidProvider for WorldSolid<'_> {
