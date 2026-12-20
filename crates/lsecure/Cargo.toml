@@ -1,0 +1,48 @@
+# lsecure — SRP-6a (RFC 5054) + TLS para el APK final.
+# Ver AGENTS.md (contrato de trabajo) y NOTES.md (bitácora de la migración).
+# Este crate es independiente (no se integra todavía en lserver/lnet).
+# Dependencias del workspace: `workspace = true`. El resto, versión explícita.
+
+[package]
+name = "lsecure"
+description = "SRP-6a (RFC 5054) cliente/servidor + TLS real (rustls+ring) con canal de frames acotado, para autenticación mutua de remoto sin contraseña en claro."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+serde = { workspace = true }
+bincode = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+# Aritmética de enteros grandes para SRP-6a (grupo 2048-bit por defecto;
+# 1024-bit para el vector oficial de RFC 5054).
+num-bigint = "0.4"
+num-traits = "0.1"
+# SHA-1: RFC 5054 / SRP-6a lo especifican para x, u, k, M1 y M2.
+sha1 = "0.10"
+# SHA-2: pin SHA-256 de certificado TLS.
+sha2 = { workspace = true }
+# Comparación en tiempo constante de pruebas M1/M2.
+subtle = "2.5"
+# Números aleatorios criptográficos (valores privados a, b, salts).
+rand = { workspace = true }
+# Borrado de buffers sensibles (contraseñas).
+zeroize = "1.6"
+
+# TLS real: rustls (motor, proveedor criptográfico ring) + tokio-rustls (async).
+# `default-features=false` para no arrastrar aws-lc-rs en Android; se usa
+# `ring` como proveedor criptográfico.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Descodificación de certificados/claves PEM para la configuración TLS.
+rustls-pemfile = "1.0"
+
+[dev-dependencies]
+# tokio-rustls solo se usa en las pruebas de integración TLS (canal genérico
+# del cliente/servidor, no expuesto por la API pública del crate).
+tokio-rustls = "0.26"
+# Certificados autofirmados para pruebas de handshake TLS (solo tests).
+rcgen = "0.11"
