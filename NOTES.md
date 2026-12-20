@@ -1509,10 +1509,16 @@ APK+md5, NOTES/RESUME actualizados).
 - **Filtro de calidad**: fmt `--all --check` OK; `cargo clippy --workspace
   --all-targets -- -D warnings` OK (0 warnings); `cargo test --workspace
   --no-fail-fast` OK (0 fallos, ~35 suites). CI de `wip/ola-a3-fisica`
-  run 50618726719 **success** (fmt+clippy+build+test + android-check + APK +
-  **Gate 2 emulador success**).
+  en curso sobre `fc0a32b4d` (push listo, run de Actions pendiente).
 - **Estado de ramas**: `master` = `c6d602a26` (release a2c, limpio, sin A3).
-  `wip/ola-a3-fisica` = `ae88b0b54` (A3 completo, pusheado, CI verde).
+  `wip/ola-a3-fisica` = `fc0a32b4d` (A3 completo: lphys, capacidades +
+  comandos/eventos física+entidades en lmods, cableo entidades y física de
+  lphys en lserver, engine hooks reales con consentimiento explícito, WASM
+  `memory_max_pages` + StoreLimits/ResourceLimiter, Luau presupuesto en todos
+  los callbacks/hooks, landroid con física del jugador real vía `SetPhysics`
+  target `LOCAL_PLAYER` y `RegisterEngineHook` suscribiendo hooks reales;
+  SRP-6a+TLS `lsecure` y tienda de mods `lpkg` integradas en la rama). Árbol
+  limpio, pusheado a `origin/wip/ola-a3-fisica`.
   `origin/master` == `master` (revertido tras un intento de merge prematuro
   que fue deshecho con `git push --force` para no publicar un APK parcial).
 - **Siguiente paso (Adenda 4)**: continuar sobre `wip/ola-a3-fisica` con

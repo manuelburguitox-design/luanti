@@ -1,6 +1,6 @@
 # RESUME.md — Estado del proyecto Luanti→Rust (mantenido por el supervisor/cloud agent)
 
-Actualizado: 2026-12-20 ~12:05 UTC por el supervisor de la nube.
+Actualizado: 2026-12-20 ~17:50 UTC por el supervisor de la nube.
 Modelo activo: `nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b` (Qwen4 en NIM daba 429 persistente).
 
 ---
@@ -8,9 +8,9 @@ Modelo activo: `nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b` (Qwen4 en NIM dab
 ## 1. ESTADO DE RAMAS Y COMMITS
 
 - `master` = `c6d602a26` (release a2c, md5 `be77799a3d2e05951f95abe7783d7bc0`, Gates 1+2 PASS, **limpio, sin A3**).
-- `wip/ola-a3-fisica` = `f9786bbf5` (7 commits sobre origin/master: lphys, capacidades/comandos/eventos física+entidades en lmods, cableo lphys→lserver, hooks de engine+física jugador en landroid, fix WorldSolid pub(crate), docs A3). Árbol limpio, pusheado a `origin/wip/ola-a3-fisica`.
-- CI verde: run `50619947629` (fmt+clippy+build+test + android-check + APK + **Gate 2 emulador success**).
-- Se revirtió un intento de merge prematuro de A3 a master (`git push --force` a `c6d602a26`) para no publicar un APK parcial. Per Adenda 4, el APK final debe llevar TODAS las capas antes de publicarse.
+- `wip/ola-a3-fisica` = `fc0a32b4d` (commits sobre origin/master: 04149e451 lphys, b965040a0 jaula de capacidades + comandos/eventos física+entidades en lmods, d8ee480f4 cableo entidades y física de lphys en lserver, e67842d90 superficie real de hooks de motor y física del jugador en landroid, ae88b0b54/d26fc60dc WorldSolid pub(crate), f9786bbf5+74c80cc2a docs A3, 20f9bec1b capa 3 shaders opt-in (lshader), efc1cfcf2 integrar lshader, c7953a76d integrar SRP-6a+TLS (lsecure) y tienda de mods (lpkg), fc0a32b4d WASM memory_max + engine hooks reales + física del jugador en landroid). Árbol limpio, pusheado a `origin/wip/ola-a3-fisica`.
+- CI en curso sobre `fc0a32b4d` (push pendiente de run de Actions). Gate 2 emulador pendiente.
+- Per Adenda 4, el APK final debe llevar TODAS las capas antes de publicarse. A3 cerrado; siguiente: Capa visual 2, tienda de mods en APK (lpkg ya integrada), SRP-6a+TLS (lsecure ya integrado), pulido 7b, rendimiento, mod escala Technic, evolución segura (api_version, tests de contrato, LRS1).
 
 ## 2. WORKERS PARALELOS ACTIVOS (sesiones tmux `par-*`)
 
