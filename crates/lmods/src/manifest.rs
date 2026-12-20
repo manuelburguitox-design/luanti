@@ -64,11 +64,33 @@ pub enum Capability {
     /// (ola A2b): solo lectura del evento; escribir sigue exigiendo la
     /// capacidad correspondiente.
     NodeEvents,
+    /// Control de la física de jugadores y entidades (ola A3): gravedad,
+    /// salto, velocidad, vuelo y daño a través de los comandos `set_physics`
+    /// / `damage_entity` / `set_entity_velocity`. Lo consume el host
+    /// (`lserver`/`landroid`) contra el núcleo de `lphys`.
+    Physics,
+    /// Spawnear, teletransportar, dañar y eliminar entidades, y recibir sus
+    /// eventos de IA (`on_entity_tick`, `on_damage`) (ola A3). Las entidades
+    /// viven en el host (server-authoritative); el mod las nombra y las
+    /// controla por comandos validados.
+    Entities,
+    /// **Peligrosa**: sustituir/comportamentalmente alterar el bucle de un
+    /// subsistema del motor (paso de física, movimiento, IA, render). Requiere
+    /// consentimiento explícito del usuario/servidor (ver
+    /// [`Capability::is_dangerous`] y el gate de [`ModRegistry`](crate::ModRegistry)).
+    /// La superficie profunda de hooks llega con las fases de motor (A3+);
+    /// esta capacidad queda reservada y gated por consentimiento.
+    EngineHooks,
+    /// **Peligrosa**: suministrar shaders WGSL crudos al renderizador.
+    /// Requiere consentimiento explícito (ver [`Capability::is_dangerous`]).
+    /// La superficie de shaders (DSL curado → WGSL con consentimiento) llega
+    /// con la capa avanzada 3; esta capacidad queda reservada y gated.
+    RawShaders,
 }
 
 impl Capability {
     /// Todas las capacidades en orden canónico.
-    pub const ALL: [Capability; 9] = [
+    pub const ALL: [Capability; 13] = [
         Capability::NodeRead,
         Capability::NodeEdit,
         Capability::Chat,
@@ -78,6 +100,10 @@ impl Capability {
         Capability::Craft,
         Capability::Generation,
         Capability::NodeEvents,
+        Capability::Physics,
+        Capability::Entities,
+        Capability::EngineHooks,
+        Capability::RawShaders,
     ];
 
     /// Nombre en el cable (manifiestos TOML y errores), en `snake_case`.
@@ -92,6 +118,10 @@ impl Capability {
             Self::Craft => "craft",
             Self::Generation => "generation",
             Self::NodeEvents => "node_events",
+            Self::Physics => "physics",
+            Self::Entities => "entities",
+            Self::EngineHooks => "engine_hooks",
+            Self::RawShaders => "raw_shaders",
         }
     }
 
@@ -107,9 +137,35 @@ impl Capability {
             "craft" => Ok(Self::Craft),
             "generation" => Ok(Self::Generation),
             "node_events" => Ok(Self::NodeEvents),
+            "physics" => Ok(Self::Physics),
+            "entities" => Ok(Self::Entities),
+            "engine_hooks" => Ok(Self::EngineHooks),
+            "raw_shaders" => Ok(Self::RawShaders),
             other => Err(format!("unknown capability '{other}'")),
         }
     }
+
+    /// ¿Es una capacidad **peligrosa** (requiere consentimiento explícito
+    /// del usuario/servidor)?
+    ///
+    /// Las capacidades peligrosas dan a un mod control sustancial del motor
+    /// más allá del gameplay (sustituir el bucle de un subsistema, inyectar
+    /// shaders crudos). Un mod que las declara solo se carga si el host
+    /// concedió consentimiento explícito (ver
+    /// [`ModRegistry::set_dangerous_consent`](crate::ModRegistry::set_dangerous_consent)
+    /// y [`Error::DangerousCapabilityDenied`](crate::error::Error::
+    /// DangerousCapabilityDenied)); sin él, el registro rechaza el mod.
+    ///
+    /// `Physics` y `Entities` NO son peligrosas: son control de gameplay
+    /// legítimo (física de jugadores/entidades) dentro de la jaula de
+    /// comandos validados.
+    #[must_use]
+    pub const fn is_dangerous(self) -> bool {
+        matches!(self, Self::EngineHooks | Self::RawShaders)
+    }
+
+    /// Las capacidades peligrosas, en orden canónico.
+    pub const DANGEROUS: [Capability; 2] = [Capability::EngineHooks, Capability::RawShaders];
 }
 
 impl fmt::Display for Capability {

@@ -124,6 +124,25 @@ pub enum Error {
         /// Motivo del fallo (mensaje del backend de notify).
         reason: String,
     },
+
+    /// El mod declara una capacidad **peligrosa** y el host no concedió el
+    /// consentimiento explícito requerido (ola A3).
+    ///
+    /// Las capacidades peligrosas ([`Capability::is_dangerous`](crate::
+    /// manifest::Capability::is_dangerous): `engine_hooks`, `raw_shaders`)
+    /// dan control sustancial del motor; un mod que las declare solo se
+    /// carga si el usuario/servidor optó explícitamente
+    /// ([`ModRegistry::set_dangerous_consent`](crate::ModRegistry::
+    /// set_dangerous_consent), alimentado por el ajuste
+    /// `[mods].dangerous_capabilities`). Sin ese consentimiento, el registro
+    /// rechaza el mod (el resto de mods no se ve afectado).
+    #[error("mod '{name}' requires dangerous capability '{capability}' without explicit consent")]
+    DangerousCapabilityDenied {
+        /// Nombre del mod que la declara.
+        name: String,
+        /// Capacidad peligrosa no consentida.
+        capability: crate::manifest::Capability,
+    },
 }
 
 #[cfg(test)]

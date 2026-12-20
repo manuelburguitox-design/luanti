@@ -682,6 +682,11 @@ impl ModInstance for WasmInstance {
             // ABI WASM (el backend Luau los soporta). No-op seguro: el mod
             // WASM sigue vivo y el resto de eventos funcionan igual.
             ModEvent::Generate { .. } | ModEvent::NodeChange { .. } => Ok(()),
+            // Ola A3: los eventos de entidad (IA/daño) tampoco tienen ABI
+            // WASM todavía (el backend Luau los soporta; los comandos de
+            // entidad/sonido tampoco están en el ABI binario, ver la doc del
+            // módulo). No-op seguro.
+            ModEvent::EntityTick { .. } | ModEvent::EntityDamage { .. } => Ok(()),
         }
     }
 
@@ -939,6 +944,9 @@ fn handle_host_query(
         // el brazo es defensa (el match es exhaustivo) y reporta la
         // petición como no soportada en vez de paniquear.
         ModQueryResult::Inventory(_) => abi::QUERY_BAD_REQUEST,
+        // Ola A3: `get_entity` tampoco está en el ABI WASM (mismo patrón que
+        // Inventory): el host WASM nunca devuelve Entity; brazo defensivo.
+        ModQueryResult::Entity(_) => abi::QUERY_BAD_REQUEST,
     }
 }
 

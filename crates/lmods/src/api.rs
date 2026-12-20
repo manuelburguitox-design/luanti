@@ -6,7 +6,7 @@
 //! síncronas con comprobación de capacidades. El contenido de los nodos viaja
 //! por NOMBRE (`String`); el host lo resuelve a `NodeId` con su registro.
 
-use lcore::V3S;
+use lcore::{V3F, V3S};
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::Capability;
@@ -94,6 +94,80 @@ pub enum ModCommand {
         /// Nombre del jugador cuyo grid de crafteo se resuelve.
         player: String,
     },
+    // -- Ola A3: física y entidades (host: lserver / landroid contra lphys) --
+    /// Ajusta los parámetros de física de un jugador o entidad (ola A3).
+    ///
+    /// `target` es el nombre del jugador o de la entidad. Los campos son el
+    /// OVERRIDE COMPLETO (no parciales): el host los aplica al [`Body`] de
+    /// `lphys` de ese target. Para preservar un valor, el mod lo lee antes
+    /// con [`ModQuery::GetEntity`] y lo re-escribe. `gravity` en bloques/seg²
+    /// (positivo = hacia abajo; 0 = flotante; negativo = "lluvia hacia
+    /// arriba"), `jump`/`speed` en bloques/segundo, `flying` activa el vuelo
+    /// (sin gravedad, movimiento 3D). Capability: [`Capability::Physics`].
+    SetPhysics {
+        /// Nombre del jugador o entidad objetivo.
+        target: String,
+        /// Gravedad (bloques/seg², + hacia abajo).
+        gravity: f32,
+        /// Velocidad de salto (bloques/segundo).
+        jump: f32,
+        /// Velocidad de caminhada (bloques/segundo).
+        speed: f32,
+        /// ¿Vuelo (sin gravedad, 3D directo)?
+        flying: bool,
+    },
+    /// Spawnnea una entidad nombrada (ola A3).
+    ///
+    /// `name` es el identificador único que el mod usa para referenciarla
+    /// (otras órdenes/consultas la buscan por este nombre); `kind` es una
+    /// etiqueta libre del host/gameplay (p. ej. `"mobs:stone_golem"`) que el
+    /// host puede usar para dar forma/comportamiento por defecto. La entidad
+    /// nace con el cuerpo físico estándar del host (vida máxima, en el suelo
+    /// tras caer). Si `name` ya existe, el host lo deniega y lo loguea.
+    /// Capability: [`Capability::Entities`].
+    SpawnEntity {
+        /// Identificador único de la entidad (lo elige el mod).
+        name: String,
+        /// Etiqueta de tipo (la interpreta el host; libre).
+        kind: String,
+        /// Posición de spawn (coordenadas de bloque; el host coloca los pies).
+        pos: V3S,
+    },
+    /// Elimina una entidad (ola A3). Capability: [`Capability::Entities`].
+    RemoveEntity {
+        /// Nombre de la entidad a eliminar.
+        name: String,
+    },
+    /// Teletransporta una entidad a una posición (ola A3). Capability:
+    /// [`Capability::Entities`].
+    TeleportEntity {
+        /// Nombre de la entidad.
+        name: String,
+        /// Posición destino (los pies).
+        pos: V3S,
+    },
+    /// Fija la velocidad de una entidad (ola A3, impulso directo). Capability:
+    /// [`Capability::Entities`].
+    SetEntityVelocity {
+        /// Nombre de la entidad.
+        name: String,
+        /// Velocidad X (bloques/segundo).
+        vx: f32,
+        /// Velocidad Y (bloques/segundo; + arriba).
+        vy: f32,
+        /// Velocidad Z (bloques/segundo).
+        vz: f32,
+    },
+    /// Aplica daño a una entidad (ola A3). Dispara el evento
+    /// [`ModEvent::EntityDamage`] a los mods con capacidad `entities`.
+    /// Capability: [`Capability::Entities`].
+    DamageEntity {
+        /// Nombre de la entidad.
+        name: String,
+        /// Punto de vida a quitar (satura a 0; a 0 la entidad "muere" —el
+        /// host decide si la elimina o la deja inertes, subset documentado).
+        amount: u16,
+    },
 }
 
 impl ModCommand {
@@ -110,6 +184,12 @@ impl ModCommand {
             Self::ScheduleTimer { .. } => Capability::Timers,
             Self::InventoryAdd { .. } | Self::InventoryRemove { .. } => Capability::Inventory,
             Self::Craft { .. } => Capability::Craft,
+            Self::SetPhysics { .. } => Capability::Physics,
+            Self::SpawnEntity { .. }
+            | Self::RemoveEntity { .. }
+            | Self::TeleportEntity { .. }
+            | Self::SetEntityVelocity { .. }
+            | Self::DamageEntity { .. } => Capability::Entities,
         }
     }
 }
@@ -140,6 +220,13 @@ pub enum ModQuery {
         /// Nombre del jugador consultado.
         player: String,
     },
+    /// Lee el estado de una entidad nombrada (ola A3): posición, velocidad,
+    /// vida y contacto con el suelo. `NotFound` si no existe. Capability:
+    /// [`Capability::Entities`].
+    GetEntity {
+        /// Nombre de la entidad.
+        name: String,
+    },
 }
 
 impl ModQuery {
@@ -147,14 +234,34 @@ impl ModQuery {
     ///
     /// `GetNode` requiere [`Capability::NodeRead`]; `GetTime` es información
     /// pública del reloj y no requiere capacidad; `GetInventory` requiere
-    /// [`Capability::Inventory`].
+    /// [`Capability::Inventory`]; `GetEntity` requiere [`Capability::Entities`].
     pub fn capability(&self) -> Option<Capability> {
         match self {
             Self::GetNode { .. } => Some(Capability::NodeRead),
             Self::GetTime => None,
             Self::GetInventory { .. } => Some(Capability::Inventory),
+            Self::GetEntity { .. } => Some(Capability::Entities),
         }
     }
+}
+
+/// Snapshot de solo lectura del estado de una entidad (ola A3). Lo devuelve
+/// [`ModQuery::GetEntity`] y lo consume el script (el backend Luau lo entrega
+/// como una tabla con estos campos).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EntityState {
+    /// Identificador de la entidad.
+    pub name: String,
+    /// Etiqueta de tipo (la dio el host al spawnear).
+    pub kind: String,
+    /// Posición de los pies (coordenadas de bloque).
+    pub pos: V3S,
+    /// Velocidad (bloques/segundo).
+    pub vel: V3F,
+    /// Vida actual.
+    pub health: u16,
+    /// ¿Apoyada en el suelo?
+    pub on_ground: bool,
 }
 
 /// Resultado de una [`ModQuery`].
@@ -173,6 +280,9 @@ pub enum ModQueryResult {
     /// WASM aún no expone esta consulta (diferida, documentada en
     /// [`wasm::abi`](crate::wasm::abi)).
     Inventory(Vec<(String, u16)>),
+    /// Estado de una entidad (resultado de [`ModQuery::GetEntity`], ola A3):
+    /// posición, velocidad, vida y contacto con el suelo.
+    Entity(Box<EntityState>),
     /// El mod no tiene la capacidad requerida por la consulta.
     ///
     /// Se loguea; el script que consultó vía `host.query` recibe `nil`.
@@ -218,6 +328,31 @@ pub enum ModEvent {
         /// Nombre del jugador autor del cambio.
         player: String,
     },
+    /// Tick de una entidad (ola A3): el host la simuló (física de `lphys`) y
+    /// avisa a los mods con capacidad `entities` para que su IA decida.
+    /// Handler Luau: `on_entity_tick(name, x, y, z, on_ground, health)`. El
+    /// mod puede leer más estado con [`ModQuery::GetEntity`] y actuar con
+    /// comandos (velocidad, daño, teletransporte…).
+    EntityTick {
+        /// Nombre de la entidad.
+        name: String,
+        /// Posición de los pies.
+        pos: V3S,
+        /// ¿Apoyada en el suelo?
+        on_ground: bool,
+        /// Vida actual.
+        health: u16,
+    },
+    /// Una entidad recibió daño (ola A3). Handler Luau:
+    /// `on_damage(name, amount, health)`. Capability: `entities`.
+    EntityDamage {
+        /// Nombre de la entidad dañada.
+        name: String,
+        /// Punto de vida quitado.
+        amount: u16,
+        /// Vida restante tras el daño.
+        health: u16,
+    },
 }
 
 impl ModEvent {
@@ -230,16 +365,19 @@ impl ModEvent {
             Self::Timer { .. } => "Timer",
             Self::Generate { .. } => "Generate",
             Self::NodeChange { .. } => "NodeChange",
+            Self::EntityTick { .. } => "EntityTick",
+            Self::EntityDamage { .. } => "EntityDamage",
         }
     }
 
     /// Capacidad que un mod debe declarar en su manifiesto para recibir
-    /// este evento (ola A2b).
+    /// este evento (ola A2b/A3).
     ///
     /// [`ModRegistry::dispatch_event`](crate::ModRegistry::dispatch_event)
     /// omite a los mods que no la declaran: `Generate` exige
-    /// [`Capability::Generation`] y `NodeChange` exige
-    /// [`Capability::NodeEvents`]. Los eventos de ciclo de vida y de timer
+    /// [`Capability::Generation`], `NodeChange` exige
+    /// [`Capability::NodeEvents`], y `EntityTick`/`EntityDamage` exigen
+    /// [`Capability::Entities`]. Los eventos de ciclo de vida y de timer
     /// devuelven `None` (los recibe todo el mundo; su filtrado vive en los
     /// comandos/consultas que el handler intente encolar).
     #[must_use]
@@ -247,6 +385,7 @@ impl ModEvent {
         match self {
             Self::Generate { .. } => Some(Capability::Generation),
             Self::NodeChange { .. } => Some(Capability::NodeEvents),
+            Self::EntityTick { .. } | Self::EntityDamage { .. } => Some(Capability::Entities),
             Self::Init | Self::Shutdown | Self::Reload | Self::Timer { .. } => None,
         }
     }
@@ -318,6 +457,60 @@ mod tests {
             .capability(),
             Capability::Craft
         );
+        // Ola A3: set_physics exige `physics`; el resto de entidad, `entities`.
+        assert_eq!(
+            ModCommand::SetPhysics {
+                target: "alice".into(),
+                gravity: 9.81,
+                jump: 5.0,
+                speed: 4.0,
+                flying: false,
+            }
+            .capability(),
+            Capability::Physics
+        );
+        assert_eq!(
+            ModCommand::SpawnEntity {
+                name: "golem".into(),
+                kind: "mobs:stone".into(),
+                pos: V3S::ZERO,
+            }
+            .capability(),
+            Capability::Entities
+        );
+        assert_eq!(
+            ModCommand::RemoveEntity {
+                name: "golem".into()
+            }
+            .capability(),
+            Capability::Entities
+        );
+        assert_eq!(
+            ModCommand::TeleportEntity {
+                name: "golem".into(),
+                pos: V3S::ZERO,
+            }
+            .capability(),
+            Capability::Entities
+        );
+        assert_eq!(
+            ModCommand::SetEntityVelocity {
+                name: "golem".into(),
+                vx: 0.0,
+                vy: 1.0,
+                vz: 0.0,
+            }
+            .capability(),
+            Capability::Entities
+        );
+        assert_eq!(
+            ModCommand::DamageEntity {
+                name: "golem".into(),
+                amount: 3,
+            }
+            .capability(),
+            Capability::Entities
+        );
     }
 
     #[test]
@@ -333,6 +526,14 @@ mod tests {
             }
             .capability(),
             Some(Capability::Inventory)
+        );
+        // Ola A3: get_entity exige `entities`.
+        assert_eq!(
+            ModQuery::GetEntity {
+                name: "golem".into()
+            }
+            .capability(),
+            Some(Capability::Entities)
         );
     }
 
@@ -352,6 +553,26 @@ mod tests {
             }
             .name(),
             "NodeChange"
+        );
+        // Ola A3.
+        assert_eq!(
+            ModEvent::EntityTick {
+                name: "golem".into(),
+                pos: V3S::ZERO,
+                on_ground: true,
+                health: 20,
+            }
+            .name(),
+            "EntityTick"
+        );
+        assert_eq!(
+            ModEvent::EntityDamage {
+                name: "golem".into(),
+                amount: 3,
+                health: 17,
+            }
+            .name(),
+            "EntityDamage"
         );
     }
 
@@ -373,6 +594,26 @@ mod tests {
             .required_capability(),
             Some(Capability::NodeEvents)
         );
+        // Ola A3: EntityTick/EntityDamage exigen `entities`.
+        assert_eq!(
+            ModEvent::EntityTick {
+                name: "golem".into(),
+                pos: V3S::ZERO,
+                on_ground: true,
+                health: 20,
+            }
+            .required_capability(),
+            Some(Capability::Entities)
+        );
+        assert_eq!(
+            ModEvent::EntityDamage {
+                name: "golem".into(),
+                amount: 3,
+                health: 17,
+            }
+            .required_capability(),
+            Some(Capability::Entities)
+        );
         assert_eq!(ModEvent::Init.required_capability(), None);
         assert_eq!(ModEvent::Shutdown.required_capability(), None);
         assert_eq!(ModEvent::Reload.required_capability(), None);
@@ -384,13 +625,40 @@ mod tests {
 
     #[test]
     fn new_capabilities_round_trip() {
-        for capability in [Capability::Generation, Capability::NodeEvents] {
+        for capability in [
+            Capability::Generation,
+            Capability::NodeEvents,
+            // Ola A3: física, entidades y las peligrosas gated por
+            // consentimiento.
+            Capability::Physics,
+            Capability::Entities,
+            Capability::EngineHooks,
+            Capability::RawShaders,
+        ] {
             assert_eq!(
                 Capability::parse(capability.as_str()),
                 Ok(capability),
                 "round-trip de {capability}"
             );
         }
-        assert_eq!(Capability::ALL.len(), 9);
+        assert_eq!(Capability::ALL.len(), 13);
+        // Todas las de ALL parsean desde su nombre de cable.
+        for capability in Capability::ALL {
+            assert_eq!(Capability::parse(capability.as_str()), Ok(capability));
+        }
+    }
+
+    #[test]
+    fn dangerous_capabilities_are_flagged() {
+        // Ola A3: solo engine_hooks y raw_shaders son peligrosas.
+        assert!(Capability::EngineHooks.is_dangerous());
+        assert!(Capability::RawShaders.is_dangerous());
+        assert!(!Capability::Physics.is_dangerous());
+        assert!(!Capability::Entities.is_dangerous());
+        assert!(!Capability::NodeEdit.is_dangerous());
+        assert_eq!(Capability::DANGEROUS.len(), 2);
+        for capability in Capability::DANGEROUS {
+            assert!(capability.is_dangerous());
+        }
     }
 }

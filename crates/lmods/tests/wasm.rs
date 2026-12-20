@@ -87,6 +87,8 @@ impl ModHostAccess for TestHost {
             // Puente de gameplay (lo consume lserver): este host de test no
             // simula inventarios, así que la consulta responde "sin datos".
             ModQuery::GetInventory { .. } => ModQueryResult::NotFound,
+            // Ola A3: este host de test no simula entidades.
+            ModQuery::GetEntity { .. } => ModQueryResult::NotFound,
         }
     }
 }

@@ -47,13 +47,21 @@ pub struct ModRegistry {
     /// Mods cargados, ordenados por nombre (orden determinista de
     /// despacho/carga; `BTreeMap`, no `HashMap`).
     mods: BTreeMap<String, LoadedMod>,
+    /// ¿El usuario/servidor concedió consentimiento explícito para
+    /// capacidades peligrosas (ola A3)? Default `false` (seguro): sin él, un
+    /// mod que declare `engine_hooks`/`raw_shaders` se rechaza al cargar.
+    /// Lo alimenta el host desde el ajuste `[mods].dangerous_capabilities`.
+    dangerous_consent: bool,
 }
 
 impl ModRegistry {
     /// Crea un registro vacío sobre `dir` (el directorio de mods).
     ///
     /// `runtime` es la puerta de backends (`LuauRuntime` hoy; WASM en fase
-    /// 5) y `host` el acceso inyectado que reciben las instancias.
+    /// 5) y `host` el acceso inyectado que reciben las instancias. El
+    /// consentimiento de capacidades peligrosas arranca en `false`
+    /// (seguro); el host lo concede con
+    /// [`set_dangerous_consent`](Self::set_dangerous_consent).
     pub fn new(
         runtime: Arc<dyn ModRuntime>,
         host: Arc<dyn ModHostAccess>,
@@ -64,7 +72,45 @@ impl ModRegistry {
             host,
             dir: dir.into(),
             mods: BTreeMap::new(),
+            dangerous_consent: false,
         }
+    }
+
+    /// Concede (o revoca) el consentimiento explícito para capacidades
+    /// peligrosas (ola A3). El host lo deriva del ajuste del usuario/servidor
+    /// (`[mods].dangerous_capabilities` en `lsettings`). Con `false`
+    /// (default), un mod que declare [`Capability::is_dangerous`](
+    /// crate::manifest::Capability::is_dangerous) se rechaza al cargar con
+    /// [`Error::DangerousCapabilityDenied`](crate::error::Error::
+    /// DangerousCapabilityDenied).
+    pub fn set_dangerous_consent(&mut self, consent: bool) {
+        self.dangerous_consent = consent;
+    }
+
+    /// ¿Se concedió consentimiento para capacidades peligrosas?
+    #[must_use]
+    pub fn dangerous_consent(&self) -> bool {
+        self.dangerous_consent
+    }
+
+    /// Gate de consentimiento (ola A3): si el manifiesto declara una
+    /// capacidad peligrosa y no hay consentimiento explícito, rechaza el
+    /// mod con [`Error::DangerousCapabilityDenied`](crate::error::Error::
+    /// DangerousCapabilityDenied) (la primera capacidad peligrosa que
+    /// encuentre). Sin capacidades peligrosas, `Ok`.
+    fn check_dangerous_consent(&self, manifest: &ModManifest) -> Result<()> {
+        if self.dangerous_consent {
+            return Ok(());
+        }
+        for capability in &manifest.capabilities {
+            if capability.is_dangerous() {
+                return Err(Error::DangerousCapabilityDenied {
+                    name: manifest.name.clone(),
+                    capability: *capability,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Directorio de mods observado por el registro.
@@ -127,6 +173,9 @@ impl ModRegistry {
             return Err(Error::ModAlreadyLoaded(name.to_string()));
         }
         let (manifest, scripts) = self.read_mod_files(name)?;
+        // Gate de consentimiento (ola A3): capacidades peligrosas sin
+        // consentimiento explícito → mod rechazado (el resto sigue).
+        self.check_dangerous_consent(&manifest)?;
         let instance = self
             .runtime
             .create_instance(&manifest, &scripts, Arc::clone(&self.host))?;
@@ -192,6 +241,10 @@ impl ModRegistry {
     /// del mod desaparecieron.
     pub fn reload(&mut self, name: &str) -> Result<()> {
         let (manifest, scripts) = self.read_mod_files(name)?;
+        // Gate de consentimiento (ola A3): un reload que introduzca una
+        // capacidad peligrosa sin consentimiento se rechaza (la instancia
+        // anterior queda intacta, garantía de `reload`).
+        self.check_dangerous_consent(&manifest)?;
         let instance = self
             .runtime
             .create_instance(&manifest, &scripts, Arc::clone(&self.host))?;
@@ -516,6 +569,74 @@ mod tests {
         let mut registry = registry_with_dir(dir);
         assert_eq!(registry.load_all().expect("load_all"), 1);
         assert_eq!(registry.loaded_names(), vec!["healthy".to_string()]);
+    }
+
+    #[test]
+    fn dangerous_capabilities_require_explicit_consent() {
+        // Ola A3: un mod con capacidad peligrosa (engine_hooks / raw_shaders)
+        // se RECHAZA sin consentimiento explícito, y carga con él.
+        let dir = std::env::temp_dir().join("lmods-registry-test-consent");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("risky")).expect("dir risky");
+        std::fs::write(
+            dir.join("risky/mod.toml"),
+            "name = \"risky\"\nscripts = []\ncapabilities = [\"engine_hooks\"]",
+        )
+        .expect("write manifest");
+        std::fs::create_dir_all(dir.join("safe")).expect("dir safe");
+        std::fs::write(
+            dir.join("safe/mod.toml"),
+            "name = \"safe\"\nscripts = []\ncapabilities = [\"node_edit\", \"physics\", \"entities\"]",
+        )
+        .expect("write safe manifest");
+
+        // Sin consentimiento: el peligroso se rechaza, el seguro carga.
+        let mut registry = registry_with_dir(dir.clone());
+        assert!(!registry.dangerous_consent());
+        let err = registry
+            .load("risky")
+            .expect_err("debe rechazar sin consentimiento");
+        assert!(
+            matches!(
+                err,
+                Error::DangerousCapabilityDenied {
+                    capability: Capability::EngineHooks,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        assert!(
+            registry.load("safe").is_ok(),
+            "sin capacidad peligrosa carga"
+        );
+        // raw_shaders también es peligrosa.
+        std::fs::write(
+            dir.join("risky/mod.toml"),
+            "name = \"risky\"\nscripts = []\ncapabilities = [\"raw_shaders\"]",
+        )
+        .expect("rewrite");
+        let err = registry.load("risky").expect_err("raw_shaders peligrosa");
+        assert!(matches!(
+            err,
+            Error::DangerousCapabilityDenied {
+                capability: Capability::RawShaders,
+                ..
+            }
+        ));
+
+        // Con consentimiento explícito: el peligroso carga.
+        let mut registry = registry_with_dir(dir.clone());
+        registry.set_dangerous_consent(true);
+        assert!(registry.dangerous_consent());
+        std::fs::write(
+            dir.join("risky/mod.toml"),
+            "name = \"risky\"\nscripts = []\ncapabilities = [\"engine_hooks\"]",
+        )
+        .expect("rewrite");
+        assert!(registry.load("risky").is_ok(), "con consentimiento carga");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

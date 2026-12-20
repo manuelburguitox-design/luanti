@@ -490,6 +490,22 @@ impl ModHostAccess for ServerHost {
                     ),
                 }
             }
+            // Ola A3 (pieza B pendiente): física/entidades. La capacidad ya
+            // se validó (segunda barrera arriba); la simulación del servidor
+            // (registro de entidades + `lphys` en el tick de mundo) se cablea
+            // en la siguiente pieza. Mientras, se deniega con log (aislamiento:
+            // el mod sigue vivo).
+            ModCommand::SetPhysics { .. }
+            | ModCommand::SpawnEntity { .. }
+            | ModCommand::RemoveEntity { .. }
+            | ModCommand::TeleportEntity { .. }
+            | ModCommand::SetEntityVelocity { .. }
+            | ModCommand::DamageEntity { .. } => {
+                warn!(
+                    mod = mod_name,
+                    "comando de física/entidades: la simulación del servidor aún no está cableada (ola A3)"
+                );
+            }
         }
         Ok(())
     }
@@ -508,6 +524,9 @@ impl ModHostAccess for ServerHost {
                 // NO crea inventarios).
                 ModQueryResult::Inventory(gameplay::inventory_listing(&self.inner, player))
             }
+            // Ola A3 (pieza B pendiente): el registro de entidades del
+            // servidor aún no existe; NotFound honesto.
+            ModQuery::GetEntity { .. } => ModQueryResult::NotFound,
         };
         // Traza de auditoría de las consultas síncronas de los mods.
         debug!(mod = mod_name, ?result, "consulta de mod resuelta");

@@ -398,6 +398,22 @@ impl SoloMods {
                         "landroid: comandos de gameplay (inventario/crafteo) no disponibles en el modo solo (todavía)"
                     );
                 }
+                // Ola A3 (pieza B pendiente): física/entidades del modo solo.
+                // La segunda barrera de capacidades ya se validó arriba; el
+                // jugador físico + registro de entidades del modo solo se
+                // cablean en la siguiente pieza (lphys ya está listo). Mientras,
+                // se deniega con log (aislamiento: la app sigue viva).
+                ModCommand::SetPhysics { .. }
+                | ModCommand::SpawnEntity { .. }
+                | ModCommand::RemoveEntity { .. }
+                | ModCommand::TeleportEntity { .. }
+                | ModCommand::SetEntityVelocity { .. }
+                | ModCommand::DamageEntity { .. } => {
+                    tracing::warn!(
+                        mod = %mod_name,
+                        "landroid: comandos de física/entidades aún no cableados en el modo solo (ola A3)"
+                    );
+                }
             }
         }
     }
