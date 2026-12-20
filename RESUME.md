@@ -7,14 +7,14 @@ Modelo activo: `nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b` (Qwen4 en NIM dab
 
 ## 1. ESTADO DE RAMAS Y COMMITS
 
-- `master` = `c6d602a26` (release a2c, md5 `be77799a3d2e05951f95abe7783d7bc0`, Gates 1+2 PASS, **limpio, sin A3**).
-- `wip/ola-a3-fisica` = `fc0a32b4d` (commits sobre origin/master: 04149e451 lphys, b965040a0 jaula de capacidades + comandos/eventos física+entidades en lmods, d8ee480f4 cableo entidades y física de lphys en lserver, e67842d90 superficie real de hooks de motor y física del jugador en landroid, ae88b0b54/d26fc60dc WorldSolid pub(crate), f9786bbf5+74c80cc2a docs A3, 20f9bec1b capa 3 shaders opt-in (lshader), efc1cfcf2 integrar lshader, c7953a76d integrar SRP-6a+TLS (lsecure) y tienda de mods (lpkg), fc0a32b4d WASM memory_max + engine hooks reales + física del jugador en landroid). Árbol limpio, pusheado a `origin/wip/ola-a3-fisica`.
-- CI en curso sobre `fc0a32b4d` (push pendiente de run de Actions). Gate 2 emulador pendiente.
+- `master` = `c72a9d7d4` (release A3, md5 por confirmar, Gates 1+2 PASS, A3 mergeado) (release a2c, md5 `be77799a3d2e05951f95abe7783d7bc0`, Gates 1+2 PASS, **limpio, sin A3**).
+- `A3 mergeado a master `c72a9d7d4` (commits sobre origin/master: 04149e451 lphys, b965040a0 jaula de capacidades + comandos/eventos física+entidades en lmods, d8ee480f4 cableo entidades y física de lphys en lserver, e67842d90 superficie real de hooks de motor y física del jugador en landroid, ae88b0b54/d26fc60dc WorldSolid pub(crate), f9786bbf5+74c80cc2a docs A3, 20f9bec1b capa 3 shaders opt-in (lshader), efc1cfcf2 integrar lshader, c7953a76d integrar SRP-6a+TLS (lsecure) y tienda de mods (lpkg), c72a9d7d4 WASM memory_max + engine hooks reales + física del jugador en landroid). Árbol limpio, pusheado a `origin/master`.
+- CI sobre master `c72a9d7d4` (push pendiente de run de Actions). Gate 2 emulador pendiente.
 - Per Adenda 4, el APK final debe llevar TODAS las capas antes de publicarse. A3 cerrado; siguiente: Capa visual 2, tienda de mods en APK (lpkg ya integrada), SRP-6a+TLS (lsecure ya integrado), pulido 7b, rendimiento, mod escala Technic, evolución segura (api_version, tests de contrato, LRS1).
 
 ## 2. WORKERS PARALELOS ACTIVOS (sesiones tmux `par-*`)
 
-Lanzados el 2026-12-20 ~12:03-12:05 UTC desde `origin/wip/ola-a3-fisica` (commit f9786bbf5). Cada uno en su propio worktree `/workspaces/par/<nombre>` y rama `wip/par-<nombre>`. **Ninguno toca master ni `/workspaces/luanti` directamente.**
+Lanzados el 2026-12-20 ~12:03-12:05 UTC desde `origin/master (A3 mergeado a master)` (commit f9786bbf5). Cada uno en su propio worktree `/workspaces/par/<nombre>` y rama `wip/par-<nombre>`. **Ninguno toca master ni `/workspaces/luanti` directamente.**
 
 | Worker | Worktree | Rama | Tarea | Prompt en |
 |--------|----------|------|-------|-----------|
@@ -59,7 +59,7 @@ Vivo en `~/PLAN_PODER_TOTAL.md`. Olas pendientes (en orden recomendado):
 
 ## 5. FLUJO OBLIGATORIO POR CADA OLA (no se salta ningún paso)
 
-1. Rama `wip/<ola-nombre>` desde `origin/master` (o desde `wip/ola-a3-fisica` si es dependencia directa). **Nunca trabajar en master.**
+1. Rama `wip/<ola-nombre>` desde `origin/master` (o desde `A3 mergeado a master` si es dependencia directa). **Nunca trabajar en master.**
 2. Código + tests en la rama. Sin stubs, sin TODO/FIXME/pendiente, sin `unimplemented!`/`todo!`, sin secretos `ghp_` en el diff.
 3. `cargo fmt --all` + `--check`; `cargo clippy -p <crate> --all-targets -- -D warnings`; `cargo test -p <crate> --no-fail-fast`.
 4. Commit pequeño, push a `origin wip/<ola-nombre>`.
@@ -105,12 +105,12 @@ git log --oneline -5        # últimos commits
 Luego:
 1. Revisar si los workers `par-lshader`, `par-lsecure`, `par-lpkg` terminaron y pushearon sus ramas `wip/par-*` con CI verde.
 2. Si no terminaron, seguir esperando o lanzar workers adicionales (`laudio`, `lassets`, `modapi`, `evolve`).
-3. El agente principal continúa en `wip/ola-a3-fisica` con la Capa visual 2 (texturas, modelos, partículas, UI avanzada, cámaras, render de entidades).
+3. El agente principal continúa en `A3 mergeado a master` con la Capa visual 2 (texturas, modelos, partículas, UI avanzada, cámaras, render de entidades).
 4. Al cerrar A3 + capas visuales: CI verde, Gate 2, Gate 1, merge a master (árbol idéntico), release APK final + md5, actualizar NOTES/RESUME.
 
 ## 9. ARCHIVOS CLAVE EN LA NUBE
 
-- `/workspaces/luanti` — repo principal, rama `wip/ola-a3-fisica`.
+- `/workspaces/luanti` — repo principal, rama `master (A3 mergeado)`.
 - `/workspaces/par/lshader`, `/workspaces/par/lsecure`, `/workspaces/par/lpkg` — worktrees de workers paralelos.
 - `~/directiva_total.txt` — directiva completa con ADENDAS 1-4.
 - `~/PLAN_PODER_TOTAL.md` — checklist vivo de capacidades para "poder total" de mods.

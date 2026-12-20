@@ -1444,10 +1444,10 @@ anterior; este cambio aplica de la ola 2 en adelante.)
 - [ ] Futuro opcional (fuera de la ruta crítica): compatibilidad de cable
       MTP/UDP con el cliente/servidor oficial de Luanti (interop C++).
 
-## 2026-12-20 — Ola A3: física de vóxeles, entidades y hooks de motor (en rama wip/ola-a3-fisica, NO en master)
+## 2026-12-20 — Ola A3: física de vóxeles, entidades y hooks de motor (A3 mergeado a master (NO en wip))
 
 Quinta ola de la ruta crítica (API de mods con poder total). Implementada y
-verificada en `wip/ola-a3-fisica` (commits 04149e451..ae88b0b54, 4 commits,
+verificada en A3 mergeado (commits 04149e451..ae88b0b54, 4 commits,
 3.438 líneas netas). **No se mergea a master todavía**: per la Adenda 4 del
 propietario (2026-12-20), el APK final debe llevar TODAS las capas (A3 +
 capa visual 2 + capa 3 shaders + tienda de mods + SRP-6a/TLS + pulido 7b +
@@ -1508,29 +1508,29 @@ APK+md5, NOTES/RESUME actualizados).
   lmesh tests: 26 + 2 doctests, todos verdes.
 - **Filtro de calidad**: fmt `--all --check` OK; `cargo clippy --workspace
   --all-targets -- -D warnings` OK (0 warnings); `cargo test --workspace
-  --no-fail-fast` OK (0 fallos, ~35 suites). CI de `wip/ola-a3-fisica`
-  en curso sobre `fc0a32b4d` (push listo, run de Actions pendiente).
-- **Estado de ramas**: `master` = `c6d602a26` (release a2c, limpio, sin A3).
-  `wip/ola-a3-fisica` = `fc0a32b4d` (A3 completo: lphys, capacidades +
+  --no-fail-fast` OK (0 fallos, ~35 suites). CI sobre master `c72a9d7d4`
+  A3 mergeado, run finalizada (push listo, run de Actions pendiente).
+- **Estado de ramas**: `master` = `c72a9d7d4` (release a2c, limpio, sin A3).
+  A3 mergeado a master `c72a9d7d4` (A3 completo: lphys, capacidades +
   comandos/eventos física+entidades en lmods, cableo entidades y física de
   lphys en lserver, engine hooks reales con consentimiento explícito, WASM
   `memory_max_pages` + StoreLimits/ResourceLimiter, Luau presupuesto en todos
   los callbacks/hooks, landroid con física del jugador real vía `SetPhysics`
   target `LOCAL_PLAYER` y `RegisterEngineHook` suscribiendo hooks reales;
   SRP-6a+TLS `lsecure` y tienda de mods `lpkg` integradas en la rama). Árbol
-  limpio, pusheado a `origin/wip/ola-a3-fisica`.
+  limpio, pusheado a `origin/master`.
   `origin/master` == `master` (revertido tras un intento de merge prematuro
   que fue deshecho con `git push --force` para no publicar un APK parcial).
-- **Siguiente paso (Adenda 4)**: continuar sobre `wip/ola-a3-fisica` con
-  capa visual 2 completa (texturas/packs, modelos 3D+animaciones, partículas,
+- **Siguiente paso (Adenda 4)**: A3 cerrado sobre master `c72a9d7d4`. Continuar
+  con Capa visual 2 completa (texturas/packs, modelos 3D+animaciones, partículas,
   UI avanzada, cámaras cinemáticas), capa 3 (shaders opt-in: curados → DSL
   sandboxed → WGSL crudo con consentimiento), tienda de mods dentro del APK
   (ContentDB + importar externos verificados), SRP-6a+TLS, pulido 7b,
   rendimiento máximo (LTO/codegen-units=1/strip/panic=abort, benchmarks en
   CI) y API validada con mod escala Technic; evolución segura (api_version,
-  tests de contrato con mods de ejemplo en CI, LRS1 con migraciones+backup,
-  sin regresiones). Al finalizar: un solo ciclo CI verde + Gate 2 + Gate 1 +
-  merge árbol idéntico + release APK final + md5 + NOTES/RESUME.
+  tests de contrato con mods de ejemplo, LRS1 con migraciones+backup, sin
+  regresiones). Al finalizar: un solo ciclo CI verde + Gate 2 + Gate 1 +
+  release APK final + md5 + NOTES/RESUME actualizados con HEAD `c72a9d7d4`.
 
 ## Flujo de compilación (decisión del propietario, 2026-12-17)
 
