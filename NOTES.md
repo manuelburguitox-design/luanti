@@ -1569,3 +1569,13 @@ anterior; este cambio aplica de la ola 2 en adelante.)
 - Siguiente paso: Capa visual 2 (texturas/packs, modelos 3D+animaciones, partículas, UI avanzada/formspecs, cámaras cinemáticas, render de entidades/mobs), luego cableado real de lshader/lsecure/lpkg en landroid/lserver, audio, guardado persistente LRS1, api_version, rendimiento máximo, APK final.
 - Regla: nunca trabajar en master directamente (siempre wip/* → CI verde → gates → merge árbol idéntico → release APK+md5 → NOTES/RESUME).
 
+
+## ACTUALIZACIÓN 2026-12-20 23:48 UTC — OLA A4 CERRADA Y PUBLICADA (capa visual 2)
+- **Ola A4 CERRADA**: merge 4c75d167c a master (árbol idéntico, diff 0), CI master run 50696197631 verde (4/4 jobs: fmt+clippy+build+test + android-check + APK + Gate 2 emulador success). Gate 1 de empaquetado: todos los checks PASS (arm64, .so Deflated, zipalign, firma v2, manifiesto y ELF).
+- Release pública **apk-2026-12-20-a4** (tag publicado 2026-12-20T23:48:14Z, Latest).
+  - Asset APK: `app-debug.apk`, 8.877.275 bytes, **md5 `b8fb065b9bd80cbabd5d6e967164daa0`** (descarga pública verificada md5-a-md5 contra el artefacto de CI).
+  - URL: https://github.com/manuelburguitox-design/luanti/releases/tag/apk-2026-12-20-a4
+- **Qué incluye A4 (capa visual 2, cableada al render/UI/cámara en lserver y al modo solo Android)**: `VisualState` en lmods (registros + simulación) con texturas (packs y materiales), modelos 3D con huesos y animaciones, partículas (gravedad/fricción/varianza/tope por emisor), formularios UI con eventos de toque del jugador, y cámaras 1ª/3ª persona + secuencias cinemáticas (`register_camera_sequence`). Los 13 comandos visuales Luau y los 5 handlers de eventos visuales; partículas y formularios dibujados en el HUD, hit-test de toques en formularios y cámara de mods tomando la vista del jugador.
+- **Siguiente paso (Fase 11)**: cableado real de lshader (capa 3: efectos curados → DSL sandboxed → WGSL crudo con consentimiento), tienda de mods lpkg dentro del APK y login seguro SRP-6a + TLS (lsecure) en landroid/lserver.
+- Regla: nunca trabajar en master directamente (siempre wip/* → CI verde → gates → merge árbol idéntico → release APK+md5 → NOTES/RESUME).
+
