@@ -79,6 +79,7 @@
 //!   ~10 bloques sobre el terreno que dejaba todo tap fuera del alcance
 //!   del raycast.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -93,17 +94,15 @@ use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::boot;
-use crate::controls::{TapAction, TouchControls};
+use crate::controls::{ControlsConfig, TapAction, TouchControls};
 use crate::diag;
 use crate::hud;
 use crate::net::{self, AppEvent, EventSink, NetCommand};
 use crate::ray::MAX_REACH;
 use crate::solo::{self, LocalClock};
+use crate::solo_mods::{SoloMods, LOCAL_PLAYER, MODS_DIR};
 use crate::window_handle::OwnedWindowHandle;
 use crate::world::{ChunkUpdate, WorldState};
-
-/// Velocidad de vuelo del joystick (bloques/segundo a deflexión completa).
-pub const MOVE_SPEED: f32 = 8.0;
 
 /// Mirada inicial de la cámara (el spawn la coloca
 /// [`solo::spawn_position`]): levemente hacia abajo para que el tap alcance
@@ -211,7 +210,14 @@ pub struct App {
     renderer: Option<Renderer<'static>>,
     camera: Camera,
     controls: TouchControls,
+    /// Ajuste por datos de los controles (ola A2c): `controls.toml` opcional
+    /// en [`MODS_DIR`]; defaults = constantes históricas de `controls`.
+    controls_config: ControlsConfig,
     world: WorldState,
+    /// Mods del modo solo (ola A2c): registro Luau + contenido de mods +
+    /// hooks on_generate/on_node_change/on_timer + hot reload. Vive en el
+    /// hilo del event loop (ver [`crate::solo_mods`]).
+    mods: SoloMods,
     settings: RenderSettings,
     /// Hora del mundo normalizada `0.0..=1.0` aplicada al render: en modo
     /// solo la alimenta [`LocalClock`] cada frame; en un futuro modo red la
@@ -286,16 +292,35 @@ impl App {
     /// offset, no un `y` fijo), controles, mundo vacío (el mundo solo se
     /// genera en el primer `Resumed`, ver [`App::resume`]) y reloj del
     /// día/noche local arrancando en [`crate::solo::SOLO_START_TIME`].
+    ///
+    /// Ola A2c: los mods se cargan de [`MODS_DIR`] (`/sdcard/Download/luanti-mods`
+    /// en el dispositivo; ausente = sin mods, nunca falla el arranque) y el
+    /// `controls.toml` opcional de ese directorio ajusta los controles
+    /// (inválido = defaults + log). El contenido declarado por los mods se
+    /// registra en el mundo AHORA (antes de generar) para que los hooks
+    /// `on_generate` puedan usarlo.
     #[must_use]
     pub fn new() -> Self {
+        let mods_dir = Path::new(MODS_DIR);
+        let mut world = WorldState::new();
+        let mods = SoloMods::new(mods_dir, &mut world);
+        let (controls_config, controls_err) =
+            ControlsConfig::load_or_default(&mods_dir.join("controls.toml"));
+        if let Some(err) = controls_err {
+            diag::log(format!("controls: {err}"));
+        }
+        let mut controls = TouchControls::default();
+        controls.apply_config(&controls_config);
         Self {
             instance: primary_instance(),
             backend_label: BACKENDS_PRIMARY_LABEL,
             window: None,
             renderer: None,
             camera: Camera::new(initial_spawn_position(), SPAWN_YAW_DEG, SPAWN_PITCH_DEG),
-            controls: TouchControls::default(),
-            world: WorldState::new(),
+            controls,
+            controls_config,
+            world,
+            mods,
             settings: RenderSettings::default(),
             daynight: None,
             clock: LocalClock::new(now_ms()),
@@ -323,7 +348,14 @@ impl App {
     fn generate_solo_world(&mut self) {
         let started = Instant::now();
         diag::log("solo world: generating (lworldgen + rayon)");
-        solo::generate_into(&mut self.world);
+        // Generación por fases (ola A2c): terreno → hooks `on_generate` de
+        // los mods → luz + mallado. Las decoraciones que encolen sus scripts
+        // quedan DENTRO de los datos del bloque (igual que el streaming de
+        // `lserver`, que espera el ack de los hooks antes de enviar bloques).
+        let positions = solo::chunk_positions(solo::SOLO_RADIUS);
+        solo::apply_chunks(&mut self.world, &positions);
+        self.mods.on_blocks_generated(&mut self.world, &positions);
+        solo::light_and_mesh(&mut self.world);
         let elapsed_ms = started.elapsed().as_millis();
         let (chunk_count, mesh_count) = (self.world.chunk_count(), self.world.mesh_count());
         info!(
@@ -716,12 +748,13 @@ impl App {
 
         // Vuelo libre (v1, sin gravedad/colisiones — documentado): el eje del
         // joystick se aplica a `forward` (con su componente vertical: empujar
-        // el joystick hacia arriba vuela hacia donde se mira) y `right`.
+        // el joystick hacia arriba vuela hacia donde se mira) y `right`. La
+        // velocidad es configurable por datos (ola A2c: `controls.toml`).
         let [forward_axis, strafe_axis] = self.controls.move_axis();
         if forward_axis != 0.0 || strafe_axis != 0.0 {
             let forward = self.camera.forward();
             let right = self.camera.right();
-            let speed = MOVE_SPEED * dt.as_secs_f32();
+            let speed = self.controls_config.move_speed * dt.as_secs_f32();
             let position = self.camera.position();
             let move_vec = [
                 (forward[0] * forward_axis + right[0] * strafe_axis) * speed,
@@ -734,6 +767,13 @@ impl App {
                 position.z + move_vec[2],
             ));
         }
+
+        // Ola A2c: tick de mods — hot reload del watcher, reloj de los node
+        // timers (on_timer) y drenaje de los comandos encolados por los
+        // handlers. Los SetNode de mods marcan chunks sucios: se re-mallan
+        // en el acto (flush sin sucios = no-op barato).
+        self.mods.tick(&mut self.world, dt.as_secs_f32());
+        self.flush_dirty_meshes();
     }
 
     /// Resuelve las acciones de tap (cavar/colocar) con raycast DDA contra
@@ -772,10 +812,18 @@ impl App {
                 diag::log("tap: no target within reach (ignored)");
                 continue;
             };
+            // Ola A2c: el contenido ANTERIOR se lee antes de editar (los
+            // mods con capacidad `node_events` reaccionan a
+            // `on_node_change(x, y, z, old, new, player)` — drops,
+            // trampas, marcadores—; sus SetNode se aplican en el drenaje
+            // y marcan sucios los chunks que el flush final re-malla).
+            let old = self.world.node_content_at(pos).map_or(0, |id| id.0);
             let applied = self.world.apply_local_edit(pos, content);
             let content_id = content.0;
             if applied {
                 diag::log(format!("tap: edit {pos:?} content={content_id}"));
+                self.mods
+                    .on_node_changed(&mut self.world, pos, old, content_id, LOCAL_PLAYER);
             } else {
                 diag::log(format!("tap: edit DENIED {pos:?}"));
             }

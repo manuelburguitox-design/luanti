@@ -201,6 +201,15 @@ impl WorldState {
         guard.get_node(Self::local_of(pos)).ok()
     }
 
+    /// Id del contenido del voxel absoluto `pos` (None: el bloque no está
+    /// cargado o el voxel no existe). Lectura corta bajo lock; lo usa el
+    /// frontend para el contenido ANTERIOR de [`Self::apply_local_edit`]
+    /// (ola A2c: `on_node_change` de los mods recibe `old`/`new`).
+    #[must_use]
+    pub fn node_content_at(&self, pos: V3S) -> Option<NodeId> {
+        Self::node_at(&self.map, pos).map(|node| node.content())
+    }
+
     /// Vuelca el chunk recibido en la réplica y lo marca sucio junto con sus
     /// vecinos faciales ya cargados.
     ///
@@ -809,6 +818,19 @@ mod tests {
         let loaded = solo_fixture_chunks();
         assert_eq!(world.drain_dirty(), expected_dirty(surface_chunk, &loaded));
         assert!(!world.has_dirty());
+    }
+
+    #[test]
+    fn node_content_at_reads_the_current_node() {
+        // Ola A2c (on_node_change): el frontend lee el contenido ANTERIOR
+        // con este método antes de editar.
+        let world = solo_test_world();
+        let h = solo_test_gen().surface_height(8, 8);
+        let surface = V3S::new(8, h, 8);
+        let expected = node_at(&world, surface);
+        assert_eq!(world.node_content_at(surface), Some(expected));
+        // Bloque sin cargar → None (sin pánico).
+        assert_eq!(world.node_content_at(V3S::new(500, 500, 500)), None);
     }
 
     #[test]

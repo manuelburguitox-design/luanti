@@ -28,6 +28,15 @@ lworldgen = { path = "../lworldgen" }
 # `propagate_light` escribe la luz diurna en param1 antes del mallado, igual
 # que hace lserver con sus bloques de spawn (gate lighting.enabled).
 llight = { path = "../llight" }
+# Runtime de mods sandboxed en el modo solo (ola A2c): Luau + cola de
+# comandos + capacidades. `default-features = false` DESCARTA el backend
+# WASM (wasmtime) para no arrastrarlo al target aarch64-linux-android; el
+# modo solo usa únicamente el runtime Luau.
+lmods = { path = "../lmods", default-features = false }
+# Serialización de la config por datos de controles (`controls.toml`,
+# ola A2c) y del registro de contenidos de mods.
+serde = { workspace = true }
+toml = { workspace = true }
 # Errores tipados de la app (AGENTS.md §3.7).
 thiserror = { workspace = true }
 # Logs estructurados → logcat en Android vía paranoid-android.

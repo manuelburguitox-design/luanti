@@ -137,6 +137,11 @@ pub mod sky;
 /// Modo solo: mundo local instantáneo generado con `lworldgen` SIN
 /// servidor + reloj del día/noche local (pura).
 pub mod solo;
+/// Mods en el modo solo (ola A2c): `lmods` (Luau) corriendo dentro de
+/// `landroid` con el mundo solo como autoridad local — hooks
+/// on_generate/on_node_change/on_timer, contenido de mods y hot reload
+/// (pura y testeable en host).
+pub mod solo_mods;
 /// Réplica del mundo + registro CPU de mallas + diffs→mallado + ediciones
 /// locales.
 pub mod world;

@@ -59,6 +59,110 @@ pub const TAP_MAX_DURATION_MS: u128 = 350;
 /// Sensibilidad de la mirada: grados de yaw/pitch por píxel de swipe.
 pub const LOOK_SENSITIVITY_DEG_PER_PX: f32 = 0.22;
 
+/// Velocidad de vuelo del frontend (bloques/segundo) con la config por
+/// defecto (la consume [`crate::app`] en `update`; vive aquí para que el
+/// juego por defecto la ajuste desde datos —ola A2c).
+pub const DEFAULT_MOVE_SPEED: f32 = 8.0;
+
+/// Ajuste de controles configurable por datos (ola A2c): el juego por
+/// defecto (o el propietario, desde `/sdcard`) lo declara en un
+/// `controls.toml` junto a los mods; los valores por defecto son las
+/// constantes históricas de este módulo, así que un fichero ausente o
+/// parcial deja los controles EXACTAMENTE como hasta ahora.
+///
+/// Subset v1: lo que el modo solo consume hoy (velocidad de vuelo,
+/// sensibilidad de mirada y detección de tap). Geometría de botones/joystick
+/// del HUD y ejes de cámara: fases posteriores (A3+).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ControlsConfig {
+    /// Velocidad de vuelo en bloques/segundo (la aplica el frontend).
+    #[serde(default = "default_move_speed")]
+    pub move_speed: f32,
+    /// Grados de yaw/pitch por píxel de swipe (mirada).
+    #[serde(default = "default_look_sensitivity")]
+    pub look_sensitivity_deg_per_px: f32,
+    /// Movimiento máximo (px) para que un toque cuente como tap (cavar).
+    #[serde(default = "default_tap_slop")]
+    pub tap_slop_px: f64,
+    /// Duración máxima (ms) de un toque para contar como tap.
+    #[serde(default = "default_tap_max_duration")]
+    pub tap_max_duration_ms: u128,
+}
+
+fn default_move_speed() -> f32 {
+    DEFAULT_MOVE_SPEED
+}
+
+fn default_look_sensitivity() -> f32 {
+    LOOK_SENSITIVITY_DEG_PER_PX
+}
+
+fn default_tap_slop() -> f64 {
+    TAP_SLOP_PX
+}
+
+fn default_tap_max_duration() -> u128 {
+    TAP_MAX_DURATION_MS
+}
+
+impl Default for ControlsConfig {
+    /// Config histórica: las constantes de este módulo (comportamiento
+    /// idéntico al de la fase 7b).
+    fn default() -> Self {
+        Self {
+            move_speed: DEFAULT_MOVE_SPEED,
+            look_sensitivity_deg_per_px: LOOK_SENSITIVITY_DEG_PER_PX,
+            tap_slop_px: TAP_SLOP_PX,
+            tap_max_duration_ms: TAP_MAX_DURATION_MS,
+        }
+    }
+}
+
+impl ControlsConfig {
+    /// Parsea desde texto TOML (fichero parcial válido: los campos ausentes
+    /// toman su default).
+    ///
+    /// # Errors
+    ///
+    /// [`toml::de::Error`] si el texto no es TOML válido o un campo tiene un
+    /// tipo equivocado.
+    pub fn from_toml_str(text: &str) -> Result<Self, toml::de::Error> {
+        toml::from_str(text)
+    }
+
+    /// Serializa a TOML (espejo de [`ControlsConfig::from_toml_str`]; útil
+    /// para el juego por defecto que genera la config desde datos).
+    ///
+    /// # Panics
+    ///
+    /// Nunca: `toml::ser` sobre este struct (campos primitivos con default)
+    /// no puede fallar; se loguea y devuelve la entrada vacía si algún día
+    /// cambiara (defensa en profundidad, sin pánico en ruta de usuario).
+    #[must_use]
+    pub fn to_toml_string(&self) -> String {
+        toml::to_string(self).unwrap_or_default()
+    }
+
+    /// Carga la config desde `path`: fichero ausente → defaults SIN error;
+    /// TOML inválido → defaults + el mensaje de error (el llamador lo
+    /// loguea: el arranque jamás falla por la config de controles).
+    #[must_use]
+    pub fn load_or_default(path: &std::path::Path) -> (Self, Option<String>) {
+        match std::fs::read_to_string(path) {
+            Ok(text) => match Self::from_toml_str(&text) {
+                Ok(config) => (config, None),
+                Err(err) => (
+                    Self::default(),
+                    Some(format!(
+                        "controls.toml inválido ({err}); se usan los defaults"
+                    )),
+                ),
+            },
+            Err(_) => (Self::default(), None),
+        }
+    }
+}
+
 /// Zona de la pantalla donde nació un toque.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TouchZone {
@@ -130,6 +234,12 @@ pub struct TouchControls {
     /// pantalla actual (fase 7a): hit-test de botones en `on_start`/`on_end`
     /// y visualización en el frontend.
     layout: HudLayout,
+    /// Ajuste por datos (ola A2c): sensibilidad de mirada, slop y duración
+    /// máxima de tap. Defaults = constantes del módulo; el frontend los
+    /// fija con [`TouchControls::apply_config`] al cargar `controls.toml`.
+    look_sensitivity_deg_per_px: f32,
+    tap_slop_px: f64,
+    tap_max_duration_ms: u128,
 }
 
 impl Default for TouchControls {
@@ -152,7 +262,28 @@ impl TouchControls {
             move_axis: [0.0; 2],
             pending: Vec::new(),
             layout: HudLayout::new(0.0, 0.0),
+            look_sensitivity_deg_per_px: LOOK_SENSITIVITY_DEG_PER_PX,
+            tap_slop_px: TAP_SLOP_PX,
+            tap_max_duration_ms: TAP_MAX_DURATION_MS,
         }
+    }
+
+    /// Aplica el ajuste por datos (ola A2c): sensibilidad de mirada, slop y
+    /// duración máxima de tap. La velocidad de vuelo la consume el frontend
+    /// ([`ControlsConfig::move_speed`]); la geometría del HUD no es
+    /// configurable en este subset. Sanitización: valores no finitos o
+    /// negativos se ignoran (se conserva el anterior) — un `controls.toml`
+    /// roto no puede dejar los controles inutilizables.
+    pub fn apply_config(&mut self, config: &ControlsConfig) {
+        if config.look_sensitivity_deg_per_px.is_finite()
+            && config.look_sensitivity_deg_per_px > 0.0
+        {
+            self.look_sensitivity_deg_per_px = config.look_sensitivity_deg_per_px;
+        }
+        if config.tap_slop_px.is_finite() && config.tap_slop_px >= 0.0 {
+            self.tap_slop_px = config.tap_slop_px;
+        }
+        self.tap_max_duration_ms = config.tap_max_duration_ms;
     }
 
     /// Fija el tamaño de pantalla (píxeles físicos) usado para dividir las
@@ -334,8 +465,9 @@ impl TouchControls {
                 // Arrastrar a la derecha → girar a la derecha (yaw
                 // disminuye: el yaw positivo de lrender gira a la izquierda);
                 // arrastrar arriba → levantar la mirada (pitch aumenta).
-                self.look_delta_deg[0] -= (dx as f32) * LOOK_SENSITIVITY_DEG_PER_PX;
-                self.look_delta_deg[1] -= (dy as f32) * LOOK_SENSITIVITY_DEG_PER_PX;
+                // La sensibilidad es configurable por datos (ola A2c).
+                self.look_delta_deg[0] -= (dx as f32) * self.look_sensitivity_deg_per_px;
+                self.look_delta_deg[1] -= (dy as f32) * self.look_sensitivity_deg_per_px;
             }
             TouchZone::Look => {} // consumido: ignora el desplazamiento
         }
@@ -365,10 +497,11 @@ impl TouchControls {
             }
             return;
         }
+        // Slop y duración máxima configurables por datos (ola A2c).
         let is_tap = touch.zone == TouchZone::Look
             && !touch.consumed
-            && touch.max_move < TAP_SLOP_PX
-            && now_ms.saturating_sub(touch.started_ms) < TAP_MAX_DURATION_MS;
+            && touch.max_move < self.tap_slop_px
+            && now_ms.saturating_sub(touch.started_ms) < self.tap_max_duration_ms;
         if is_tap {
             self.pending.push(TapAction::Dig);
         }
@@ -784,5 +917,129 @@ mod tests {
         assert_eq!(vis.knob, (180.0, 250.0), "knob clampado a center+radius");
         c.on_end(1, 10);
         assert!(c.joystick_visual().is_none());
+    }
+
+    // --- Controles por datos (ola A2c): ControlsConfig ---
+
+    #[test]
+    fn controls_config_defaults_match_the_historical_constants() {
+        let config = ControlsConfig::default();
+        assert_eq!(config.move_speed, DEFAULT_MOVE_SPEED);
+        assert!((config.look_sensitivity_deg_per_px - LOOK_SENSITIVITY_DEG_PER_PX).abs() < 1e-9);
+        assert!((config.tap_slop_px - TAP_SLOP_PX).abs() < 1e-9);
+        assert_eq!(config.tap_max_duration_ms, TAP_MAX_DURATION_MS);
+    }
+
+    #[test]
+    fn controls_config_parses_partial_and_full_toml() {
+        // Fichero parcial: los campos ausentes toman su default.
+        let partial = ControlsConfig::from_toml_str("move_speed = 12.0\n").expect("parcial");
+        assert_eq!(partial.move_speed, 12.0);
+        assert!((partial.look_sensitivity_deg_per_px - LOOK_SENSITIVITY_DEG_PER_PX).abs() < 1e-9);
+        assert!((partial.tap_slop_px - TAP_SLOP_PX).abs() < 1e-9);
+        assert_eq!(partial.tap_max_duration_ms, TAP_MAX_DURATION_MS);
+
+        // Fichero completo + ida y vuelta por to_toml_string.
+        let full = ControlsConfig {
+            move_speed: 4.5,
+            look_sensitivity_deg_per_px: 0.5,
+            tap_slop_px: 20.0,
+            tap_max_duration_ms: 500,
+        };
+        let text = full.to_toml_string();
+        let parsed = ControlsConfig::from_toml_str(&text).expect("ida y vuelta");
+        assert_eq!(parsed, full);
+
+        // TOML inválido → error (el llamador degrada a defaults).
+        assert!(ControlsConfig::from_toml_str("move_speed = \"no-numero\"\n").is_err());
+    }
+
+    #[test]
+    fn controls_config_load_or_default_handles_missing_and_broken_files() {
+        let dir = std::env::temp_dir().join("landroid-controls-config-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("crear dir");
+
+        // Ausente → defaults SIN error.
+        let (config, err) = ControlsConfig::load_or_default(&dir.join("no-existe.toml"));
+        assert_eq!(config, ControlsConfig::default());
+        assert!(err.is_none());
+
+        // Inválido → defaults + mensaje de error (el arranque nunca falla).
+        std::fs::write(dir.join("roto.toml"), "move_speed = [1, 2, 3]\n").expect("escribir");
+        let (config, err) = ControlsConfig::load_or_default(&dir.join("roto.toml"));
+        assert_eq!(config, ControlsConfig::default());
+        assert!(err.is_some(), "el TOML roto se reporta");
+
+        // Valid → se aplica.
+        std::fs::write(dir.join("bueno.toml"), "move_speed = 3.0\n").expect("escribir");
+        let (config, err) = ControlsConfig::load_or_default(&dir.join("bueno.toml"));
+        assert_eq!(config.move_speed, 3.0);
+        assert!(err.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_config_changes_look_and_tap_behavior() {
+        // Mirada: con sensibilidad doble, el mismo swipe gira el doble.
+        let mut c = controls();
+        c.apply_config(&ControlsConfig {
+            look_sensitivity_deg_per_px: LOOK_SENSITIVITY_DEG_PER_PX * 2.0,
+            ..ControlsConfig::default()
+        });
+        c.set_screen_size(W, H);
+        c.on_start(1, 750.0, 250.0, 0); // zona Look
+        c.on_move(1, 800.0, 250.0); // +50 px de swipe
+        let delta = c.take_look_delta();
+        assert!(
+            (delta[0].abs() - 50.0 * LOOK_SENSITIVITY_DEG_PER_PX * 2.0).abs() < 1e-3,
+            "yaw con sensibilidad doble: {:?}",
+            delta
+        );
+
+        // Tap: con slop 0, cualquier movimiento descalifica el tap.
+        let mut c = controls();
+        c.apply_config(&ControlsConfig {
+            tap_slop_px: 0.0,
+            ..ControlsConfig::default()
+        });
+        c.set_screen_size(W, H);
+        c.on_start(2, 750.0, 250.0, 0);
+        c.on_move(2, 751.0, 250.0); // 1 px > slop 0
+        c.on_end(2, 50);
+        assert!(c.take_actions().is_empty(), "slop 0: el tap no cuenta");
+
+        // Duración máxima configurable: con 100 ms, un toque de 150 ms no es tap.
+        let mut c = controls();
+        c.apply_config(&ControlsConfig {
+            tap_max_duration_ms: 100,
+            ..ControlsConfig::default()
+        });
+        c.set_screen_size(W, H);
+        c.on_start(3, 750.0, 250.0, 0);
+        c.on_end(3, 150);
+        assert!(c.take_actions().is_empty(), "150 ms > 100 ms: no es tap");
+    }
+
+    #[test]
+    fn apply_config_sanitizes_nonsense_values() {
+        // NaN/negativos en sensibilidad y slop se ignoran (se conserva el
+        // default); un controls.toml roto no deja los controles inutilizables.
+        let mut c = controls();
+        c.apply_config(&ControlsConfig {
+            look_sensitivity_deg_per_px: f32::NAN,
+            tap_slop_px: -5.0,
+            ..ControlsConfig::default()
+        });
+        c.set_screen_size(W, H);
+        c.on_start(1, 750.0, 250.0, 0);
+        c.on_move(1, 800.0, 250.0);
+        let delta = c.take_look_delta();
+        assert!(
+            (delta[0].abs() - 50.0 * LOOK_SENSITIVITY_DEG_PER_PX).abs() < 1e-3,
+            "la sensibilidad NaN no debe aplicarse: {:?}",
+            delta
+        );
     }
 }

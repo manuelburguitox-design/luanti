@@ -10,6 +10,11 @@
 //! -2 bad args; consultas: >=0 nodo con su largo, -1 not found, -2
 //! denied, -3 time, -4 bad request).
 
+// Feature gate de la ola A2c: estos tests necesitan el backend WASM
+// (wasmtime); con `--no-default-features` el módulo `lmods::wasm` no
+// existe y este archivo se compila vacío.
+#![cfg(feature = "wasm")]
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};

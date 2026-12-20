@@ -6,6 +6,14 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["wasm"]
+# Backend WASM de mods (fase 6): fuel = límite duro de instrucciones.
+# OPCIONAL (ola A2c): `landroid` lo desactiva (`default-features = false`)
+# para no arrastrar wasmtime al target aarch64-linux-android; el runtime
+# Luau (el único que usa el modo solo) no lo necesita.
+wasm = ["dep:wasmtime"]
+
 [dependencies]
 lcore = { path = "../lcore" }
 luau = { workspace = true }
@@ -15,7 +23,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
 # Backend WASM de mods (fase 6): fuel = límite duro de instrucciones.
-wasmtime = { workspace = true }
+wasmtime = { workspace = true, optional = true }
 
 [dev-dependencies]
 # lcore se necesita en los tests de integración para construir `V3S`

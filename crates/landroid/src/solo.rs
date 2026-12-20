@@ -191,23 +191,44 @@ pub fn generate_updates(gen: &TerrainGenerator, positions: &[V3S]) -> Vec<ChunkU
         .collect()
 }
 
+/// Fase 1 (ola A2c): genera los chunks de `positions` con el generador del
+/// modo solo y los aplica al mundo (idempotente: [`WorldState::apply_chunk`]
+/// salta los idénticos).
+///
+/// Se separa de [`light_and_mesh`] para intercalar los hooks `on_generate`
+/// de los mods (ola A2c): las decoraciones que encolen sus scripts quedan
+/// DENTRO de los bloques antes de iluminar y mallar (mismo orden que el
+/// streaming de `lserver`, que espera el ack de los hooks antes de enviar
+/// bloques).
+pub fn apply_chunks(world: &mut WorldState, positions: &[V3S]) {
+    let gen = generator();
+    for update in &generate_updates(&gen, positions) {
+        world.apply_chunk(update);
+    }
+}
+
+/// Fases 2+3 (ola A2c): iluminación solar ([`light_all`]) + mallado inicial
+/// completo en el registro CPU (las re-subidas GPU las hace [`crate::app`]
+/// en `Resumed`). Ver [`apply_chunks`] para el porqué de la separación.
+pub fn light_and_mesh(world: &mut WorldState) {
+    light_all(world);
+    mesh_all(world);
+}
+
 /// Genera el mundo solo dentro de `world` (que debe estar vacío o tener
 /// chunks idénticos: [`WorldState::apply_chunk`] salta los idénticos):
 /// terreno [`lworldgen`] alrededor del spawn + iluminación solar
-/// ([`light_all`]) + mallado inicial completo en el registro CPU (las
-/// re-subidas GPU las hace [`crate::app`] en `Resumed`).
+/// ([`light_all`]) + mallado inicial completo en el registro CPU.
 ///
 /// Bloquea hasta terminar (en el primer `Resumed`, antes del primer render:
 /// es el costo de "mundo instantáneo" del arranque; se loguea con su
-/// duración).
+/// duración). Equivale a [`apply_chunks`] + [`light_and_mesh`] sin hooks de
+/// mods; [`crate::app`] usa las fases por separado para despachar
+/// `on_generate` entre ambas.
 pub fn generate_into(world: &mut WorldState) {
-    let gen = generator();
     let positions = chunk_positions(SOLO_RADIUS);
-    for update in &generate_updates(&gen, &positions) {
-        world.apply_chunk(update);
-    }
-    light_all(world);
-    mesh_all(world);
+    apply_chunks(world, &positions);
+    light_and_mesh(world);
 }
 
 /// Escribe la luz diurna (`param1`, nibble bajo) de cada bloque generado con

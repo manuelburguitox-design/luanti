@@ -116,6 +116,9 @@ pub mod luau;
 pub mod manifest;
 pub mod registry;
 pub mod runtime;
+/// Backend WASM (wasmtime + *fuel*): gated por la feature `wasm`
+/// (default ON). `landroid` lo apaga para el target Android (ola A2c).
+#[cfg(feature = "wasm")]
 pub mod wasm;
 pub mod watcher;
 
