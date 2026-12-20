@@ -772,6 +772,12 @@ impl App {
         // caída con `lphys` contra el mapa del mundo solo. El eje del joystick
         // se convierte en un vector de deseo en espacio mundial; el cuerpo se
         // simula y la cámara lo sigue (posición + eye_height).
+        // Un mod con capacidad `physics` puede sobrescribir la física del
+        // jugador vía `SetPhysics` target `LOCAL_PLAYER`; el override se
+        // aplica aquí cada frame.
+        if let Some(override_physics) = self.mods.player_physics_override() {
+            self.player_physics = override_physics.apply_to(self.player_physics);
+        }
         let [forward_axis, strafe_axis] = self.controls.move_axis();
         let forward = self.camera.forward();
         let right = self.camera.right();

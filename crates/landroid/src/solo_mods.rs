@@ -253,6 +253,14 @@ pub struct SoloMods {
     /// Registro de entidades del modo solo (ola A3): el tick de mundo las
     /// simula con `lphys` y los mods las controlan por comandos validados.
     entities: BTreeMap<String, SoloEntity>,
+    /// Engine hooks registrados por mods con capacidad `engine_hooks`:
+    /// subsistema → lista de nombres de hook (p. ej. "physics" → ["on_step"]).
+    /// El host los despacha como [`ModEvent::EngineHook`] durante el tick.
+    engine_hooks: BTreeMap<String, Vec<String>>,
+    /// Override de física del jugador local (`LOCAL_PLAYER`) solicitado por
+    /// un mod vía `SetPhysics`; lo aplica [`crate::app::App`] antes de
+    /// simular al jugador cada frame.
+    player_physics_override: Option<PhysicsOverride>,
 }
 
 impl SoloMods {
@@ -281,6 +289,8 @@ impl SoloMods {
             time_bits,
             watcher: None,
             entities: BTreeMap::new(),
+            engine_hooks: BTreeMap::new(),
+            player_physics_override: None,
         };
         // El contenido declarado por los mods entra en el registro del mundo
         // ANTES del Init (los handlers pueden colocar su propio contenido) y
@@ -428,9 +438,43 @@ impl SoloMods {
             }
             self.drain(world);
         }
+        // Ola A3: despacha los hooks de motor registrados (física, movimiento,
+        // IA, render, cámara, partículas, audio, input) a los mods con
+        // capacidad `engine_hooks`. Cada mod recibe un `ModEvent::EngineHook`
+        // por cada hook que haya registrado; el mod puede responder encolando
+        // comandos (set_physics, set_entity_velocity, …) que se drenan tras
+        // este bucle.
+        for (subsystem, hooks) in &self.engine_hooks {
+            for hook in hooks {
+                if let Err(err) = self.registry.dispatch_event(&ModEvent::EngineHook {
+                    subsystem: subsystem.clone(),
+                    hook: hook.clone(),
+                    target: None,
+                }) {
+                    tracing::warn!(%subsystem, %hook, %err, "landroid: errores despachando ModEvent::EngineHook");
+                }
+            }
+        }
+        self.drain(world);
         // Reloj compartido para las consultas `GetTime` de los scripts.
         self.time_bits
             .store(self.timers.time().to_bits(), Ordering::Relaxed);
+    }
+
+    /// Override de física del jugador local (`LOCAL_PLAYER`) solicitado por
+    /// un mod vía `SetPhysics`. Lo lee [`crate::app::App`] para aplicarlo
+    /// antes de simular al jugador cada frame.
+    #[must_use]
+    pub fn player_physics_override(&self) -> Option<&PhysicsOverride> {
+        self.player_physics_override.as_ref()
+    }
+
+    /// Hooks de motor registrados (subsistema → hooks), para que el host
+    /// ([`crate::app::App`] o `lserver`) los invoque en los puntos de
+    /// integración del subsistema correspondiente.
+    #[must_use]
+    pub fn engine_hooks(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.engine_hooks
     }
 
     /// Recarga un mod (hot reload) y despacha [`ModEvent::Reload`] a la
@@ -558,12 +602,18 @@ impl SoloMods {
                         );
                     } else if target == LOCAL_PLAYER {
                         // El jugador local no está en el registro de entidades
-                        // (su cuerpo lo lleva `App`): se aplica al jugador en
-                        // el siguiente tick vía `App::set_player_physics`.
-                        tracing::warn!(
+                        // (su cuerpo lo lleva `App`): se guarda el override y
+                        // `App` lo aplica antes de simular al jugador cada
+                        // frame (ver `player_physics_override`).
+                        self.player_physics_override = Some(physics.clone());
+                        tracing::debug!(
                             mod = %mod_name,
                             %target,
-                            "landroid: set_physics sobre el jugador local aún no soportado (física del jugador en app.rs)"
+                            gravity,
+                            jump,
+                            speed,
+                            flying,
+                            "landroid: física del jugador local overriden (aplicada por App)"
                         );
                     } else {
                         tracing::warn!(
@@ -679,11 +729,17 @@ impl SoloMods {
                         );
                     }
                 }
-                // Ola A3: `register_engine_hook` en el modo solo es una
-                // suscripción a eventos de motor (no tiene efecto directo
-                // sobre el mundo solo). Se valida la capacidad (ya hecha por
-                // el VM y la segunda barrera) y se loguea.
+                // Ola A3: `register_engine_hook` registra una suscripción a
+                // eventos de motor del subsistema indicado. El host lo guarda
+                // y lo despacha como [`ModEvent::EngineHook`] durante el tick
+                // (ver `SoloMods::tick`), así los mods con capacidad
+                // `engine_hooks` pueden controlar/sustituir el comportamiento
+                // del motor (física, movimiento, IA, render…).
                 ModCommand::RegisterEngineHook { subsystem, hook } => {
+                    self.engine_hooks
+                        .entry(subsystem.clone())
+                        .or_default()
+                        .push(hook.clone());
                     tracing::debug!(
                         mod = %mod_name,
                         %subsystem,
