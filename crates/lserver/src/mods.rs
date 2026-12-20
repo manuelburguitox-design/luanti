@@ -644,6 +644,108 @@ impl ModHostAccess for ServerHost {
                     "engine hook registrado (ola A3)"
                 );
             }
+            // Ola A4: Capa visual 2. Estas órdenes aún no tienen implementación
+            // en el servidor (se cablearán en la siguiente fase), pero se
+            // aceptan y se loguean para que el mod no falle al encolarlas.
+            // La capacidad ya se validó en la segunda barrera (arriba).
+            ModCommand::SetTexturePack { pack } => {
+                info!(
+                    mod = mod_name,
+                    pack = %pack.id.0,
+                    texturas = pack.entries.len(),
+                    "set_texture_pack: registrado (ola A4, sin implementación de render aún)"
+                );
+            }
+            ModCommand::SetModel { model } => {
+                info!(
+                    mod = mod_name,
+                    modelo = %model.id.0,
+                    formato = ?model.format,
+                    "set_model: registrado (ola A4, sin implementación de render aún)"
+                );
+            }
+            ModCommand::SetParticlePack { pack } => {
+                info!(
+                    mod = mod_name,
+                    pack = %pack.id.0,
+                    emisores = pack.emitters.len(),
+                    "set_particle_pack: registrado (ola A4, sin implementación de render aún)"
+                );
+            }
+            ModCommand::SetUiForm { form } => {
+                info!(
+                    mod = mod_name,
+                    form = %form.id.0,
+                    elementos = form.elements.len(),
+                    "set_ui_form: registrado (ola A4, sin implementación de UI aún)"
+                );
+            }
+            ModCommand::CreateCamera { id, mode, projection } => {
+                info!(
+                    mod = mod_name,
+                    camara = %id.0,
+                    modo = ?mode,
+                    fov = projection.fov_deg,
+                    "create_camera: registrado (ola A4, sin implementación de cámara aún)"
+                );
+            }
+            ModCommand::UpdateCamera { id, position, rotation } => {
+                debug!(
+                    mod = mod_name,
+                    camara = %id.0,
+                    ?position,
+                    ?rotation,
+                    "update_camera: registrado (ola A4, sin implementación de cámara aún)"
+                );
+            }
+            ModCommand::BindCameraToEntity { id, entity, distance } => {
+                info!(
+                    mod = mod_name,
+                    camara = %id.0,
+                    entidad = %entity,
+                    distancia = distance,
+                    "bind_camera_to_entity: registrado (ola A4, sin implementación de cámara aún)"
+                );
+            }
+            ModCommand::StartCameraSequence { id, sequence_name } => {
+                info!(
+                    mod = mod_name,
+                    camara = %id.0,
+                    secuencia = %sequence_name,
+                    "start_camera_sequence: registrado (ola A4, sin implementación de cámara aún)"
+                );
+            }
+            ModCommand::SpawnEmitter { def } => {
+                info!(
+                    mod = mod_name,
+                    emisor = ?def.id,
+                    tipo = ?def.emitter_type,
+                    "spawn_emitter: registrado (ola A4, sin implementación de partículas aún)"
+                );
+            }
+            ModCommand::RemoveEmitter { id } => {
+                debug!(
+                    mod = mod_name,
+                    emisor = ?id,
+                    "remove_emitter: registrado (ola A4, sin implementación de partículas aún)"
+                );
+            }
+            ModCommand::OpenForm { form_id, player } => {
+                info!(
+                    mod = mod_name,
+                    form = %form_id.0,
+                    jugador = %player,
+                    "open_form: registrado (ola A4, sin implementación de UI aún)"
+                );
+            }
+            ModCommand::CloseForm { form_id, player } => {
+                debug!(
+                    mod = mod_name,
+                    form = %form_id.0,
+                    jugador = %player,
+                    "close_form: registrado (ola A4, sin implementación de UI aún)"
+                );
+            }
         }
         Ok(())
     }

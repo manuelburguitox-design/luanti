@@ -747,6 +747,108 @@ impl SoloMods {
                         "landroid: engine hook registrado (modo solo)"
                     );
                 }
+                // Ola A4: Capa visual 2. En el modo solo (landroid) estas
+                // órdenes aún no tienen implementación de render/UI/cámara,
+                // pero se aceptan y se loguean para que el mod no falle.
+                // La capacidad ya se validó en la segunda barrera (arriba).
+                ModCommand::SetTexturePack { pack } => {
+                    tracing::info!(
+                        mod = %mod_name,
+                        pack = %pack.id.0,
+                        texturas = pack.entries.len(),
+                        "landroid: set_texture_pack: aceptado (sin render aún)"
+                    );
+                }
+                ModCommand::SetModel { model } => {
+                    tracing::info!(
+                        mod = %mod_name,
+                        modelo = %model.id.0,
+                        formato = ?model.format,
+                        "landroid: set_model: aceptado (sin render aún)"
+                    );
+                }
+                ModCommand::SetParticlePack { pack } => {
+                    tracing::info!(
+                        mod = %mod_name,
+                        pack = %pack.id.0,
+                        emisores = pack.emitters.len(),
+                        "landroid: set_particle_pack: aceptado (sin partículas aún)"
+                    );
+                }
+                ModCommand::SetUiForm { form } => {
+                    tracing::info!(
+                        mod = %mod_name,
+                        form = %form.id.0,
+                        elementos = form.elements.len(),
+                        "landroid: set_ui_form: aceptado (sin UI aún)"
+                    );
+                }
+                ModCommand::CreateCamera { id, mode, projection } => {
+                    tracing::info!(
+                        mod = %mod_name,
+                        camara = %id.0,
+                        modo = ?mode,
+                        fov = projection.fov_deg,
+                        "landroid: create_camera: aceptado (sin cámara aún)"
+                    );
+                }
+                ModCommand::UpdateCamera { id, position, rotation } => {
+                    tracing::debug!(
+                        mod = %mod_name,
+                        camara = %id.0,
+                        ?position,
+                        ?rotation,
+                        "landroid: update_camera: aceptado (sin cámara aún)"
+                    );
+                }
+                ModCommand::BindCameraToEntity { id, entity, distance } => {
+                    tracing::info!(
+                        mod = %mod_name,
+                        camara = %id.0,
+                        entidad = %entity,
+                        distancia = distance,
+                        "landroid: bind_camera_to_entity: aceptado (sin cámara aún)"
+                    );
+                }
+                ModCommand::StartCameraSequence { id, sequence_name } => {
+                    tracing::info!(
+                        mod = %mod_name,
+                        camara = %id.0,
+                        secuencia = %sequence_name,
+                        "landroid: start_camera_sequence: aceptado (sin cámara aún)"
+                    );
+                }
+                ModCommand::SpawnEmitter { def } => {
+                    tracing::info!(
+                        mod = %mod_name,
+                        emisor = ?def.id,
+                        tipo = ?def.emitter_type,
+                        "landroid: spawn_emitter: aceptado (sin partículas aún)"
+                    );
+                }
+                ModCommand::RemoveEmitter { id } => {
+                    tracing::debug!(
+                        mod = %mod_name,
+                        emisor = ?id,
+                        "landroid: remove_emitter: aceptado (sin partículas aún)"
+                    );
+                }
+                ModCommand::OpenForm { form_id, player } => {
+                    tracing::info!(
+                        mod = %mod_name,
+                        form = %form_id.0,
+                        jugador = %player,
+                        "landroid: open_form: aceptado (sin UI aún)"
+                    );
+                }
+                ModCommand::CloseForm { form_id, player } => {
+                    tracing::debug!(
+                        mod = %mod_name,
+                        form = %form_id.0,
+                        jugador = %player,
+                        "landroid: close_form: aceptado (sin UI aún)"
+                    );
+                }
             }
         }
     }

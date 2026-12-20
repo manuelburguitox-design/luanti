@@ -761,6 +761,12 @@ impl ModInstance for WasmInstance {
             // backend Luau las soporta). No-op seguro: el módulo WASM sigue
             // vivo y el resto de eventos funcionan igual.
             ModEvent::EngineHook { .. } => Ok(()),
+            // Ola A4: capa visual 2 (no-op: sin ABI WASM todavía)
+            ModEvent::TextureLoaded { .. } => Ok(()),
+            ModEvent::ModelLoaded { .. } => Ok(()),
+            ModEvent::ParticleEmitted { .. } => Ok(()),
+            ModEvent::FormEvent { .. } => Ok(()),
+            ModEvent::CameraMoved { .. } => Ok(()),
         }
     }
 

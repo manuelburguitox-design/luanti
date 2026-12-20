@@ -25,6 +25,15 @@ serde = { workspace = true }
 # Backend WASM de mods (fase 6): fuel = límite duro de instrucciones.
 wasmtime = { workspace = true, optional = true }
 
+
+
+# Capa Visual 2 (fase 7): texturas, modelos, partículas, UI, cámaras
+ltextures = { path = "../ltextures" }
+lmodels = { path = "../lmodels" }
+lparticles = { path = "../lparticles" }
+luiform = { path = "../luiform" }
+lcamera = { path = "../lcamera" }
+
 [dev-dependencies]
 # lcore se necesita en los tests de integración para construir `V3S`
 # (coordenadas que expone la API pública de ModCommand/ModQuery).

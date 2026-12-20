@@ -329,6 +329,12 @@ impl ScriptHandlers {
             ModEvent::EntityTick { .. } => self.on_entity_tick.as_ref(),
             ModEvent::EntityDamage { .. } => self.on_damage.as_ref(),
             ModEvent::EngineHook { .. } => self.on_engine_hook.as_ref(),
+            // Ola A4: capa visual 2 (sin handler específico aún, no-op)
+            ModEvent::TextureLoaded { .. } => None,
+            ModEvent::ModelLoaded { .. } => None,
+            ModEvent::ParticleEmitted { .. } => None,
+            ModEvent::FormEvent { .. } => None,
+            ModEvent::CameraMoved { .. } => None,
         }
     }
 }

@@ -11,6 +11,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::manifest::Capability;
 
+// Capa Visual 2 (fase 7): tipos de texturas, modelos, partículas, UI y cámaras
+pub use ltextures::{MaterialDef, PixelFormat, TextureEntry, TextureId, TexturePack, TexturePackId, TextureSize, WrapMode, FilterMode};
+pub use lmodels::{AnimId, AnimSequence, BoneDef, BoneFrame, ModelDef, ModelFormat, ModelId};
+pub use lparticles::{EmitterDef, EmitterId, EmitterType, ParticlePack, ParticlePackId, ParticleProps, ParticleVariance};
+pub use luiform::{FormDef, FormId, UiColor, UiElementDef, UiElementId, UiElementType, UiEvent as UiFormEvent, UiRect};
+pub use lcamera::{CameraId, CameraMode, CameraState, CameraSequence, CameraKeyframe, ProjectionDef};
+
 /// Orden de escritura que un script encola para que Rust la ejecute.
 ///
 /// Los comandos NUNCA se ejecutan dentro del VM: el runtime los encola
@@ -183,6 +190,85 @@ pub enum ModCommand {
         /// física, "on_frame" para render).
         hook: String,
     },
+    // -- Ola A4: Capa visual 2 (capacidad peligrosa: requiere consentimiento explícito) --
+    /// Registra un paquete de texturas y materiales. Capability: [`Capability::TexturePacks`].
+    SetTexturePack {
+        /// Paquete de texturas completo (entradas + materiales).
+        pack: TexturePack,
+    },
+    /// Registra un modelo 3D con sus animaciones. Capability: [`Capability::Models`].
+    SetModel {
+        /// Definición del modelo 3D.
+        model: ModelDef,
+    },
+    /// Registra un pack de partículas. Capability: [`Capability::Particles`].
+    SetParticlePack {
+        /// Pack de partículas con definiciones de emisores.
+        pack: ParticlePack,
+    },
+    /// Registra un formulario de UI (formspec). Capability: [`Capability::Ui`].
+    SetUiForm {
+        /// Definición del formulario de UI.
+        form: FormDef,
+    },
+    /// Crea una cámara para un jugador. Capability: [`Capability::Camera`].
+    CreateCamera {
+        /// ID único de la cámara.
+        id: CameraId,
+        /// Modo de cámara (1ª persona, 3ª, libre, cinemática).
+        mode: CameraMode,
+        /// Configuración de proyección (FOV, near, far, aspect).
+        projection: ProjectionDef,
+    },
+    /// Actualiza posición y rotación de una cámara. Capability: [`Capability::Camera`].
+    UpdateCamera {
+        /// ID de la cámara.
+        id: CameraId,
+        /// Nueva posición (X, Y, Z en bloques).
+        position: V3F,
+        /// Nueva rotación (cuaternión w, x, y, z).
+        rotation: [f32; 4],
+    },
+    /// Vincula una cámara a una entidad (3ª persona, seguir jugador). Capability: [`Capability::Camera`].
+    BindCameraToEntity {
+        /// ID de la cámara.
+        id: CameraId,
+        /// Nombre de la entidad objetivo.
+        entity: String,
+        /// Distancia de la cámara a la entidad.
+        distance: f32,
+    },
+    /// Inicia una secuencia cinemática en una cámara. Capability: [`Capability::Camera`].
+    StartCameraSequence {
+        /// ID de la cámara.
+        id: CameraId,
+        /// Nombre de la secuencia registrada.
+        sequence_name: String,
+    },
+    /// Crea un emisor de partículas activo. Capability: [`Capability::Particles`].
+    SpawnEmitter {
+        /// Definición del emisor.
+        def: EmitterDef,
+    },
+    /// Elimina un emisor de partículas activo. Capability: [`Capability::Particles`].
+    RemoveEmitter {
+        /// ID del emisor a eliminar.
+        id: EmitterId,
+    },
+    /// Abre un formulario de UI para un jugador. Capability: [`Capability::Ui`].
+    OpenForm {
+        /// ID del formulario.
+        form_id: FormId,
+        /// Nombre del jugador.
+        player: String,
+    },
+    /// Cierra un formulario de UI para un jugador. Capability: [`Capability::Ui`].
+    CloseForm {
+        /// ID del formulario.
+        form_id: FormId,
+        /// Nombre del jugador.
+        player: String,
+    },
 }
 
 /// Consulta síncrona de solo lectura sobre el mundo.
@@ -207,6 +293,19 @@ impl ModCommand {
             | Self::SetEntityVelocity { .. }
             | Self::DamageEntity { .. } => Capability::Entities,
             Self::RegisterEngineHook { .. } => Capability::EngineHooks,
+            // Ola A4: capa visual 2
+            Self::SetTexturePack { .. } => Capability::TexturePacks,
+            Self::SetModel { .. } => Capability::Models,
+            Self::SetParticlePack { .. } => Capability::Particles,
+            Self::SetUiForm { .. } => Capability::Ui,
+            Self::CreateCamera { .. } => Capability::Camera,
+            Self::UpdateCamera { .. } => Capability::Camera,
+            Self::BindCameraToEntity { .. } => Capability::Camera,
+            Self::StartCameraSequence { .. } => Capability::Camera,
+            Self::SpawnEmitter { .. } => Capability::Particles,
+            Self::RemoveEmitter { .. } => Capability::Particles,
+            Self::OpenForm { .. } => Capability::Ui,
+            Self::CloseForm { .. } => Capability::Ui,
         }
     }
 }
@@ -386,6 +485,34 @@ pub enum ModEvent {
         /// Entidad objetivo del hook (None para hooks globales del subsistema).
         target: Option<String>,
     },
+    // -- Ola A4: eventos de capa visual 2 --
+    /// Un paquete de texturas se cargó exitosamente. Capability: [`Capability::TexturePacks`].
+    TextureLoaded {
+        /// ID del paquete de texturas.
+        pack: TexturePackId,
+    },
+    /// Un modelo 3D se cargó exitosamente. Capability: [`Capability::Models`].
+    ModelLoaded {
+        /// ID del modelo.
+        id: ModelId,
+    },
+    /// Un emisor de partículas emitió una partícula. Capability: [`Capability::Particles`].
+    ParticleEmitted {
+        /// ID del emisor.
+        id: EmitterId,
+    },
+    /// Un elemento de UI fue activado por el jugador. Capability: [`Capability::Ui`].
+    FormEvent {
+        /// ID del formulario.
+        form_id: FormId,
+        /// ID del elemento de UI activado.
+        element: UiElementId,
+    },
+    /// La cámara se movió o cambió de estado. Capability: [`Capability::Camera`].
+    CameraMoved {
+        /// ID de la cámara.
+        id: CameraId,
+    },
 }
 
 impl ModEvent {
@@ -401,6 +528,12 @@ impl ModEvent {
             Self::EntityTick { .. } => "EntityTick",
             Self::EntityDamage { .. } => "EntityDamage",
             Self::EngineHook { .. } => "EngineHook",
+            // Ola A4: capa visual 2
+            Self::TextureLoaded { .. } => "TextureLoaded",
+            Self::ModelLoaded { .. } => "ModelLoaded",
+            Self::ParticleEmitted { .. } => "ParticleEmitted",
+            Self::FormEvent { .. } => "FormEvent",
+            Self::CameraMoved { .. } => "CameraMoved",
         }
     }
 
@@ -421,6 +554,12 @@ impl ModEvent {
             Self::NodeChange { .. } => Some(Capability::NodeEvents),
             Self::EntityTick { .. } | Self::EntityDamage { .. } => Some(Capability::Entities),
             Self::EngineHook { .. } => Some(Capability::EngineHooks),
+            // Ola A4: capa visual 2
+            Self::TextureLoaded { .. } => Some(Capability::TexturePacks),
+            Self::ModelLoaded { .. } => Some(Capability::Models),
+            Self::ParticleEmitted { .. } => Some(Capability::Particles),
+            Self::FormEvent { .. } => Some(Capability::Ui),
+            Self::CameraMoved { .. } => Some(Capability::Camera),
             Self::Init | Self::Shutdown | Self::Reload | Self::Timer { .. } => None,
         }
     }
@@ -720,9 +859,157 @@ mod tests {
         assert!(!Capability::Physics.is_dangerous());
         assert!(!Capability::Entities.is_dangerous());
         assert!(!Capability::NodeEdit.is_dangerous());
-        assert_eq!(Capability::DANGEROUS.len(), 2);
+        assert_eq!(Capability::DANGEROUS.len(), 4);
         for capability in Capability::DANGEROUS {
             assert!(capability.is_dangerous());
         }
+    }
+
+    #[test]
+    fn visual_layer_command_capabilities() {
+        // Ola A4: capa visual 2 requiere capacidades declaradas.
+        assert_eq!(
+            ModCommand::SetTexturePack {
+                pack: TexturePack {
+                    id: TexturePackId("test".into()),
+                    entries: vec![],
+                    materials: vec![],
+                },
+            }
+            .capability(),
+            Capability::TexturePacks
+        );
+        assert_eq!(
+            ModCommand::SetModel {
+                model: ModelDef {
+                    id: ModelId("test".into()),
+                    format: ModelFormat::Dsl,
+                    data: vec![],
+                    bones: vec![],
+                    animations: vec![],
+                    collision_box: None,
+                    lods: vec![],
+                },
+            }
+            .capability(),
+            Capability::Models
+        );
+        assert_eq!(
+            ModCommand::SetParticlePack {
+                pack: ParticlePack {
+                    id: ParticlePackId("test".into()),
+                    emitters: vec![],
+                },
+            }
+            .capability(),
+            Capability::Particles
+        );
+        assert_eq!(
+            ModCommand::SetUiForm {
+                form: FormDef {
+                    id: FormId("test".into()),
+                    title: "Test".into(),
+                    rect: UiRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0, relative: true },
+                    elements: vec![],
+                    modal: false,
+                    closable: true,
+                },
+            }
+            .capability(),
+            Capability::Ui
+        );
+        assert_eq!(
+            ModCommand::CreateCamera {
+                id: CameraId("test".into()),
+                mode: CameraMode::FirstPerson,
+                projection: ProjectionDef { fov_deg: 75.0, near: 0.1, far: 1000.0, aspect_ratio: 16.0/9.0 },
+            }
+            .capability(),
+            Capability::Camera
+        );
+        assert_eq!(
+            ModCommand::SpawnEmitter { def: EmitterDef {
+                id: EmitterId(1),
+                emitter_type: EmitterType::Point,
+                position: Default::default(),
+                rotation: Default::default(),
+                rate: 1.0,
+                initial_props: ParticleProps { position: Default::default(), velocity: Default::default(), color: [1.0,1.0,1.0,1.0], size: 1.0, life_sec: 1.0, max_life_sec: 1.0, gravity: 0.0, friction: 0.0 },
+                variance: Default::default(),
+                max_particles: 10,
+                attach_entity: None,
+                attach_node: None,
+            } }.capability(),
+            Capability::Particles
+        );
+        assert_eq!(
+            ModCommand::RemoveEmitter { id: EmitterId(1) }.capability(),
+            Capability::Particles
+        );
+        assert_eq!(
+            ModCommand::OpenForm { form_id: FormId("test".into()), player: "alice".into() }.capability(),
+            Capability::Ui
+        );
+        assert_eq!(
+            ModCommand::CloseForm { form_id: FormId("test".into()), player: "alice".into() }.capability(),
+            Capability::Ui
+        );
+        assert_eq!(
+            ModCommand::UpdateCamera { id: CameraId("test".into()), position: V3F::ZERO, rotation: [1.0, 0.0, 0.0, 0.0] }.capability(),
+            Capability::Camera
+        );
+        assert_eq!(
+            ModCommand::BindCameraToEntity { id: CameraId("test".into()), entity: "e1".into(), distance: 3.0 }.capability(),
+            Capability::Camera
+        );
+        assert_eq!(
+            ModCommand::StartCameraSequence { id: CameraId("test".into()), sequence_name: "intro".into() }.capability(),
+            Capability::Camera
+        );
+    }
+
+    #[test]
+    fn visual_layer_event_names_and_caps() {
+        assert_eq!(
+            ModEvent::TextureLoaded { pack: TexturePackId("test".into()) }.name(),
+            "TextureLoaded"
+        );
+        assert_eq!(
+            ModEvent::ModelLoaded { id: ModelId("test".into()) }.name(),
+            "ModelLoaded"
+        );
+        assert_eq!(
+            ModEvent::ParticleEmitted { id: EmitterId(1) }.name(),
+            "ParticleEmitted"
+        );
+        assert_eq!(
+            ModEvent::FormEvent { form_id: FormId("test".into()), element: UiElementId("btn".into()) }.name(),
+            "FormEvent"
+        );
+        assert_eq!(
+            ModEvent::CameraMoved { id: CameraId("test".into()) }.name(),
+            "CameraMoved"
+        );
+
+        assert_eq!(
+            ModEvent::TextureLoaded { pack: TexturePackId("test".into()) }.required_capability(),
+            Some(Capability::TexturePacks)
+        );
+        assert_eq!(
+            ModEvent::ModelLoaded { id: ModelId("test".into()) }.required_capability(),
+            Some(Capability::Models)
+        );
+        assert_eq!(
+            ModEvent::ParticleEmitted { id: EmitterId(1) }.required_capability(),
+            Some(Capability::Particles)
+        );
+        assert_eq!(
+            ModEvent::FormEvent { form_id: FormId("test".into()), element: UiElementId("btn".into()) }.required_capability(),
+            Some(Capability::Ui)
+        );
+        assert_eq!(
+            ModEvent::CameraMoved { id: CameraId("test".into()) }.required_capability(),
+            Some(Capability::Camera)
+        );
     }
 }

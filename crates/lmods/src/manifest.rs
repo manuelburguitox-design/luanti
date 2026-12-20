@@ -86,11 +86,21 @@ pub enum Capability {
     /// La superficie de shaders (DSL curado → WGSL con consentimiento) llega
     /// con la capa avanzada 3; esta capacidad queda reservada y gated.
     RawShaders,
+    /// Registrar y usar paquetes de texturas (ola A4, capa visual 2).
+    TexturePacks,
+    /// Registrar y usar modelos 3D y animaciones (ola A4, capa visual 2).
+    Models,
+    /// Crear y controlar emisores de partículas (ola A4, capa visual 2).
+    Particles,
+    /// Abrir y controlar formularios de UI / formspecs (ola A4, capa visual 2).
+    Ui,
+    /// Crear y controlar cámaras y secuencias cinemáticas (ola A4, capa visual 2).
+    Camera,
 }
 
 impl Capability {
     /// Todas las capacidades en orden canónico.
-    pub const ALL: [Capability; 13] = [
+    pub const ALL: [Capability; 18] = [
         Capability::NodeRead,
         Capability::NodeEdit,
         Capability::Chat,
@@ -104,6 +114,11 @@ impl Capability {
         Capability::Entities,
         Capability::EngineHooks,
         Capability::RawShaders,
+        Capability::TexturePacks,
+        Capability::Models,
+        Capability::Particles,
+        Capability::Ui,
+        Capability::Camera,
     ];
 
     /// Nombre en el cable (manifiestos TOML y errores), en `snake_case`.
@@ -122,6 +137,11 @@ impl Capability {
             Self::Entities => "entities",
             Self::EngineHooks => "engine_hooks",
             Self::RawShaders => "raw_shaders",
+            Self::TexturePacks => "texture_packs",
+            Self::Models => "models",
+            Self::Particles => "particles",
+            Self::Ui => "ui",
+            Self::Camera => "camera",
         }
     }
 
