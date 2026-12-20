@@ -1711,6 +1711,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lshader"
+version = "0.1.0"
+dependencies = [
+ "naga",
+ "serde",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "luau"
 version = "0.739.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
