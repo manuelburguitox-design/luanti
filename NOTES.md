@@ -1325,6 +1325,76 @@ A1/A2a. Detalle:
   de Actions). Los push events anteriores al re-habilitar se perdieron; los
   posteriores funcionan.
 
+## 2026-12-20 — Ola A2c: mods en el modo solo Android + controles por datos
+
+Cuarta ola de la ruta crítica. `landroid` (la app del teléfono) pasa a
+ejecutar mods Luau dentro del modo solo, y los controles se vuelven
+configurables por datos. Detalle:
+
+- **`lmods` con backend WASM opcional** (feature `wasm`, default ON):
+  `landroid` lo consume con `default-features = false` para no arrastrar
+  wasmtime al target `aarch64-linux-android` (verificado: `cargo check
+  --target aarch64-linux-android` verde). `lserver` mantiene el default
+  (sus tests WASM siguen corriendo).
+- **`landroid/src/solo_mods.rs` (nuevo, puro y testeable en host)**:
+  `SoloMods` orquesta lmods dentro del modo solo — el registro Luau vive en
+  el **hilo del event loop** (decisión documentada: `ModInstance` no es
+  `Send`; un script con presupuesto agotado retrasa el frame en curso pero
+  no tumba la app; el aislamiento por hilo llega si el juego por defecto lo
+  pide). Carga los mods de `/sdcard/Download/luanti-mods` (directorio
+  ausente/roto = sin mods, nunca falla el arranque — política de `lserver`),
+  registra el contenido declarado por mods en el `WorldState` (pre-asignación
+  de ids + drops por nombre, espejo de `lserver::register_mod_contents`:
+  lmods no puede depender de lmap/lnet por capas, cada host adapta sus
+  specs), y expone los hooks: `on_blocks_generated` (on_generate por bloque,
+  ANTES de luz/mallado — las decoraciones quedan dentro de los datos del
+  bloque, igual que el ack del streaming de lserver), `on_node_changed`
+  (on_node_change tras ediciones del jugador), `tick` (node timers de
+  `lmap::NodeTimers` + hot reload del watcher con fallback a polling). El
+  drenaje aplica los comandos con **segunda barrera de capacidades**
+  (espejo de lserver). Subset documentado: `host.query` solo responde
+  `GetTime` (el host no ve el `WorldState`); inventario/crafteo no están
+  disponibles (viven en lserver, `pub(crate)`).
+- **Cableado en `app.rs`** (cfg android): `App::new` carga mods +
+  `controls.toml`; `generate_solo_world` por fases (`apply_chunks` →
+  on_generate → `light_and_mesh` — `solo.rs` separa las fases,
+  `generate_into` queda como atajo); `update()` con tick de mods + flush de
+  mallas sucias; `handle_tap_actions` lee el contenido anterior
+  (`WorldState::node_content_at`, nuevo) y despacha on_node_change.
+- **Mod de ejemplo sembrado en el primer arranque**
+  (`solo_mods::seed_example_mod`): si el directorio de mods NO existe, se
+  siembra un mod `example` que loguea al cargar (legible desde Termux en
+  `~/storage/downloads/luanti-log.txt`) y coloca un marcador magenta en
+  (8,46,8) —aire garantizado sobre el spawn con la semilla fija 2026— vía
+  on_generate. Un directorio existente NUNCA se pisa. Así la integración
+  queda verificable en el Gate 3 del propietario sin que escriba nada.
+- **Controles por datos** (`controls.rs`): `ControlsConfig` (TOML opcional
+  `controls.toml` junto a los mods: `move_speed`, sensibilidad de mirada,
+  slop y duración máxima de tap). Defaults = constantes históricas 7b
+  (comportamiento idéntico sin fichero); `TouchControls::apply_config`
+  sanitiza valores nonsense (NaN/negativos se ignoran); el arranque nunca
+  falla por la config. Geometría de botones/joystick: fases posteriores.
+- **Tests**: 10 en `solo_mods` (carga segura sin directorio, contenido+init,
+  generate decora el mundo real de 100 chunks, node_change reacciona, timers
+  disparan, capacidad denegada por el VM, query subset, pre-asignación de
+  ids/drops, seed del mod de ejemplo + nunca pisa directorios existentes),
+  5 de `ControlsConfig`, 1 de `node_content_at`. Workspace completo verde
+  (36 suites).
+- **Gates y release**: CI master `2e22c3715` (run 50574408860) verde —
+  fmt+clippy+build+test, android-check, APK y emulador Gate 2 (app viva,
+  logcat limpio, first frame confirmado). Gate 1 PASS vs oficial 5.18.1.
+  Merge ff a master con árbol idéntico (diff 0). Release público
+  **`apk-2026-12-20-a2c`**: asset `luanti-ola-a2c-2026-12-20-arm64.apk`,
+  **md5 `be77799a3d2e05951f95abe7783d7bc0`** (8.742.835 bytes — mayor que
+  a2b: incluye el VM Luau + lmods; descarga pública verificada md5-a-md5
+  contra el artifact de CI).
+- **Gate 3 pendiente del propietario**: instalar el APK a2c. Debe ver:
+  mundo IGUAL que a2a/a2b (sin regresión) + en el primer arranque el log
+  `mods: mod de ejemplo escrito...` y `mod de ejemplo cargado` + un bloque
+  magenta flotante sobre el spawn (mirar hacia arriba). El log completo está
+  en `/sdcard/Download/luanti-log.txt` (Termux:
+  `~/storage/downloads/luanti-log.txt`).
+
 ## Flujo de compilación (decisión del propietario, 2026-12-17)
 
 Modo elegido para los agentes de implementación (a partir de la ola 2 de la
