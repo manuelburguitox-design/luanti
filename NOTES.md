@@ -1443,3 +1443,104 @@ anterior; este cambio aplica de la ola 2 en adelante.)
       SRP-6a + transporte seguro (TLS).
 - [ ] Futuro opcional (fuera de la ruta crítica): compatibilidad de cable
       MTP/UDP con el cliente/servidor oficial de Luanti (interop C++).
+
+## 2026-12-20 — Ola A3: física de vóxeles, entidades y hooks de motor (en rama wip/ola-a3-fisica, NO en master)
+
+Quinta ola de la ruta crítica (API de mods con poder total). Implementada y
+verificada en `wip/ola-a3-fisica` (commits 04149e451..ae88b0b54, 4 commits,
+3.438 líneas netas). **No se mergea a master todavía**: per la Adenda 4 del
+propietario (2026-12-20), el APK final debe llevar TODAS las capas (A3 +
+capa visual 2 + capa 3 shaders + tienda de mods + SRP-6a/TLS + pulido 7b +
+rendimiento máximo) antes de publicar. Por tanto A3 se completa encima de esta
+rama y se mergea junto con el resto del alcance del APK final (un solo ciclo:
+tests, CI verde con Gate 2 emulador, Gate 1, merge árbol idéntico, release
+APK+md5, NOTES/RESUME actualizados).
+
+- **`crates/lphys` (nuevo)**: núcleo de física de vóxeles determinista
+  (gravedad, colisión AABB eje a eje con substeps anti-tunneling, fricción de
+  suelo, salto, vuelo, daño por caída que satura a 0 vida). `Body` (AABB con
+  pies = centro inferior) + `PhysicsConfig` (defaults jugables: gravedad 9.81,
+  salto 5.0, caminata 4.0, salud 20; `sanitized()` reconduce NaN/rango a
+  defaults seguros) + `MoveInput` + `StepResult` + `SolidProvider` (el host lo
+  adapta a su mundo) + `MapSolid` (adaptador a `lmap::Map`+`ContentDefinitions`).
+  Determinista (mismo estado+dtime+mundo → misma salida; sin azar/reloj) y sin
+  pánicos. 22 tests + doctest.
+- **`crates/lserver/src/entities.rs` (nuevo)**: `EntityRegistry` (autoridad
+  server-side, `BTreeMap` por nombre para orden determinista) con
+  `spawn`/`remove`/`teleport`/`set_velocity`/`set_physics`/`damage`/`heal`/
+  `snapshot`/`tick` contra un `SolidProvider` (`lphys::MapSolid` sobre el
+  `Map` del servidor). Las entidades muertas (vida 0) quedan inertes. Sin
+  persistencia (efímero por sesión). 13 tests.
+- **`crates/lmods`**: `ModCommand::RegisterEngineHook` + `ModEvent::EngineHook`
+  (capacidad `EngineHooks`, peligrosa, gated por consentimiento explícito
+  vía `[mods].dangerous_capabilities` default `false`); handlers Luau
+  `on_engine_hook(subsystem, hook, target)`; `ModQuery::GetEntity` +
+  `EntityState` (posición/velocidad/vida/suelo); WASM recibe `EngineHook` como
+  no-op seguro (ABI WASM diferido); budget de instrucciones Luau (10M) y fuel
+  WASM (10M) en todos los callbacks/hooks. Tests de能力/name/required_capability
+  + round-trip de las 13 capacidades + las 2 peligrosas flaggeadas.
+- **`crates/lserver`**: `Inner.entities: Mutex<EntityRegistry>` +
+  `lock_entities`; `simulate_entities` avanza las entidades con `lphys` en el
+  `world_tick_loop` (10 Hz) y despacha `ModTask::EntityTick`/`EntityDamage`/
+  `EngineHook` al hilo de mods; `execute_command` cablea
+  SpawnEntity/RemoveEntity/TeleportEntity/SetEntityVelocity/SetPhysics/
+  DamageEntity/RegisterEngineHook con segunda barrera de capacidades.
+  `ServerConfig.dangerous_capabilities` + `with_dangerous_capabilities`.
+  4 tests nuevos de simulate_entities (caída/aterrizaje, sin entidades, daño
+  por caída, despacho por canal). Total lserver: 178 tests.
+- **`crates/lsettings`**: `ModsSettings.dangerous_capabilities` (default
+  `false`, `default_dangerous_capabilities()`), mapeado a `ServerConfig`.
+- **`crates/landroid`**: depende de `lphys`; `app.rs` reemplaza el vuelo libre
+  (v1, sin física) por el cuerpo físico del jugador (`player_body`) simulado
+  con `lphys` cada frame (gravedad, colisión contra el `WorldState` vía
+  `WorldSolid: SolidProvider`, salto, daño por caída logueado); la cámara
+  sigue al cuerpo (`position + eye_height`). `solo_mods.rs`: `WorldSolid`
+  (`pub(crate)`), `SoloEntity` + `PhysicsOverride` locales, registro de
+  entidades en `SoloMods`, comandos SpawnEntity/RemoveEntity/TeleportEntity/
+  SetEntityVelocity/SetPhysics/DamageEntity cableados en `drain()`,
+  simulación con `lphys` en `tick()` y despacho de `EntityTick`/`EntityDamage`;
+  `GetEntity` en `host.query` (NotFound en el subset actual del modo solo).
+  Tests de `solo_mods` existentes (10) intactos.
+- **Capa visual 2 (base, colores)**: `ContentDefinition.color` (lmap) ya
+  conectada a `MeshVertex.color` (lmesh, 37 bytes, offset 36 con alineación 4
+  por requerimiento de wgpu 31 —offset 34 rechazado: sin Uint8x3—); shader
+  `lit = base_color × vertex_color × shaded`, `base_color` default blanco.
+  lmesh tests: 26 + 2 doctests, todos verdes.
+- **Filtro de calidad**: fmt `--all --check` OK; `cargo clippy --workspace
+  --all-targets -- -D warnings` OK (0 warnings); `cargo test --workspace
+  --no-fail-fast` OK (0 fallos, ~35 suites). CI de `wip/ola-a3-fisica`
+  run 50618726719 **success** (fmt+clippy+build+test + android-check + APK +
+  **Gate 2 emulador success**).
+- **Estado de ramas**: `master` = `c6d602a26` (release a2c, limpio, sin A3).
+  `wip/ola-a3-fisica` = `ae88b0b54` (A3 completo, pusheado, CI verde).
+  `origin/master` == `master` (revertido tras un intento de merge prematuro
+  que fue deshecho con `git push --force` para no publicar un APK parcial).
+- **Siguiente paso (Adenda 4)**: continuar sobre `wip/ola-a3-fisica` con
+  capa visual 2 completa (texturas/packs, modelos 3D+animaciones, partículas,
+  UI avanzada, cámaras cinemáticas), capa 3 (shaders opt-in: curados → DSL
+  sandboxed → WGSL crudo con consentimiento), tienda de mods dentro del APK
+  (ContentDB + importar externos verificados), SRP-6a+TLS, pulido 7b,
+  rendimiento máximo (LTO/codegen-units=1/strip/panic=abort, benchmarks en
+  CI) y API validada con mod escala Technic; evolución segura (api_version,
+  tests de contrato con mods de ejemplo en CI, LRS1 con migraciones+backup,
+  sin regresiones). Al finalizar: un solo ciclo CI verde + Gate 2 + Gate 1 +
+  merge árbol idéntico + release APK final + md5 + NOTES/RESUME.
+
+## Flujo de compilación (decisión del propietario, 2026-12-17)
+
+Modo elegido para los agentes de implementación (a partir de la ola 2 de la
+fase 6):
+
+- **Durante el desarrollo, el agente SOLO compila local y liviano**:
+  `cargo check -p <crate>` + `cargo clippy -p <crate>` (verificación de tipos,
+  borrow-checker y lints — segundos). **NO** corre `cargo test` ni builds
+  pesados en el celular (el propietario no quiere carga pesada ahí).
+- El agente se autocorrige con ese check liviano hasta que compile limpio y te
+  lo entrega.
+- **El orquestador lo envía a la nube (CI)**: GitHub Actions hace la
+  verificación pesada completa (build + test) como puerta final. El CI queda
+  activo.
+
+Así el celular solo hace trabajo ligero (check/clippy) y la compilación pesada
++ los tests corren en la nube. (La ola 1 cerró bajo el modo cloud-first
+anterior; este cambio aplica de la ola 2 en adelante.)
