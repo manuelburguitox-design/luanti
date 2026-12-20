@@ -28,6 +28,10 @@ lpersist = { path = "../lpersist" }
 # credenciales con lauth::AuthManager (hash salteado en reposo; la password
 # viaja EN CLARO por TCP hasta la fase 7, SRP-6a/TLS — ver ServerConfig).
 lauth = { path = "../lauth" }
+# Física de vóxeles (crate hermano de la ola A3; ver NOTES.md): el servidor
+# simula las entidades (gravedad + colisión + caída) con lphys en el tick de
+# mundo y expone su control a los mods por comandos/consultas/eventos.
+lphys = { path = "../lphys" }
 # Paralelismo de datos (fase 3): el servidor paraleliza la iluminación entre
 # bloques sobre el mismo pool global de rayon que usan lworldgen/llight.
 rayon = { workspace = true }

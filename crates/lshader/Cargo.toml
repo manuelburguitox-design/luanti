@@ -1,0 +1,24 @@
+[package]
+name = "lshader"
+description = "Capa 3 de shaders opt-in del APK final: efectos curados, DSL sandboxed y WGSL crudo con consentimiento explícito"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Errores tipados (política AGENTS.md §3.7).
+thiserror = { workspace = true }
+# Serialización de efectos/política (TOML, para integración futura con lsettings).
+serde = { workspace = true, features = ["derive"] }
+# Validación real de WGSL (naga 31.0.1 ya está en Cargo.lock vía wgpu: no
+# infla el grafo de dependencias). Versión explícita porque no está en
+# [workspace.dependencies] de la raíz (no se edita Cargo.toml raíz).
+# naga 31.0.1 ya está en Cargo.lock vía wgpu: no infla deps. La feature
+# `wgsl-in` activa el frontend WGSL (`naga::front::wgsl::parse_str`) que
+# usamos para validar el WGSL generado y el crudo.
+naga = { version = "31.0.1", features = ["wgsl-in"] }
+# Logging de errores de fallback y denegaciones (sin pánicos).
+tracing = { workspace = true }
+
+[dev-dependencies]

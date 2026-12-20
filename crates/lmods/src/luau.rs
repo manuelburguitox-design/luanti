@@ -270,12 +270,17 @@ struct ScriptHandlers {
     on_timer: Option<RegistryKey>,
     on_generate: Option<RegistryKey>,
     on_node_change: Option<RegistryKey>,
+    on_entity_tick: Option<RegistryKey>,
+    on_damage: Option<RegistryKey>,
+    /// Handler de engine hook (ola A3): el motor dispara `ModEvent::EngineHook`
+    /// y este handler lo recibe con `(subsystem, hook, target)`.
+    on_engine_hook: Option<RegistryKey>,
 }
 
 impl ScriptHandlers {
-    /// Extrae los cuatro handlers conocidos de la tabla devuelta por un
-    /// script y los enraíza. Los campos ausentes (o `nil`) se ignoran; un
-    /// campo presente que no es función es error (fallo claro y pronto).
+    /// Extrae los handlers conocidos de la tabla devuelta por un script y los
+    /// enraíza. Los campos ausentes (o `nil`) se ignoran; un campo presente
+    /// que no es función es error (fallo claro y pronto).
     fn install<'lua>(
         &mut self,
         lua: &'lua Lua,
@@ -290,6 +295,9 @@ impl ScriptHandlers {
             ("on_timer", &mut self.on_timer),
             ("on_generate", &mut self.on_generate),
             ("on_node_change", &mut self.on_node_change),
+            ("on_entity_tick", &mut self.on_entity_tick),
+            ("on_damage", &mut self.on_damage),
+            ("on_engine_hook", &mut self.on_engine_hook),
         ];
         for (field, slot) in fields {
             let context = format!("script '{script}' handler '{field}'");
@@ -318,6 +326,9 @@ impl ScriptHandlers {
             ModEvent::Timer { .. } => self.on_timer.as_ref(),
             ModEvent::Generate { .. } => self.on_generate.as_ref(),
             ModEvent::NodeChange { .. } => self.on_node_change.as_ref(),
+            ModEvent::EntityTick { .. } => self.on_entity_tick.as_ref(),
+            ModEvent::EntityDamage { .. } => self.on_damage.as_ref(),
+            ModEvent::EngineHook { .. } => self.on_engine_hook.as_ref(),
         }
     }
 }
@@ -469,6 +480,24 @@ impl LuauInstance {
                                 }
                                 Ok(Value::Table(table))
                             }
+                            // Ola A3: el estado de la entidad se entrega como
+                            // una tabla de campos planos (name/kind/x/y/z/
+                            // vx/vy/vz/health/on_ground), legible directo
+                            // desde el script.
+                            ModQueryResult::Entity(state) => {
+                                let table = lua.create_table()?;
+                                table.set("name", state.name.as_str())?;
+                                table.set("kind", state.kind.as_str())?;
+                                table.set("x", i64::from(state.pos.x))?;
+                                table.set("y", i64::from(state.pos.y))?;
+                                table.set("z", i64::from(state.pos.z))?;
+                                table.set("vx", f64::from(state.vel.x))?;
+                                table.set("vy", f64::from(state.vel.y))?;
+                                table.set("vz", f64::from(state.vel.z))?;
+                                table.set("health", i64::from(state.health))?;
+                                table.set("on_ground", state.on_ground)?;
+                                Ok(Value::Table(table))
+                            }
                         }
                     }),
                 )
@@ -598,12 +627,35 @@ impl LuauInstance {
             } => {
                 thread.resume::<()>((x as f64, y as f64, z as f64, old as f64, new as f64, player))
             }
+            // Ola A3: on_entity_tick(name, x, y, z, on_ground, health).
+            HandlerArgs::EntityTick {
+                name,
+                x,
+                y,
+                z,
+                on_ground,
+                health,
+            } => {
+                thread.resume::<()>((name, x as f64, y as f64, z as f64, on_ground, health as f64))
+            }
+            // Ola A3: on_damage(name, amount, health).
+            HandlerArgs::EntityDamage {
+                name,
+                amount,
+                health,
+            } => thread.resume::<()>((name, amount as f64, health as f64)),
+            // Ola A3: on_engine_hook(subsystem, hook, target).
+            HandlerArgs::EngineHook {
+                subsystem,
+                hook,
+                target,
+            } => thread.resume::<()>((subsystem, hook, target)),
         };
         result.map_err(|error| map_luau_error(&self.mod_name, &context, error))
     }
 }
 
-/// Argumentos con los que se invoca un handler de evento (ola A2b).
+/// Argumentos con los que se invoca un handler de evento (ola A2b/A3).
 ///
 /// Los campos numéricos son `i64` (ancho del origen: coords `i16`/`i32` y
 /// ids `u16` caben exactos); [`LuauInstance::call_handler`] los convierte a
@@ -618,6 +670,25 @@ enum HandlerArgs {
         old: i64,
         new: i64,
         player: String,
+    },
+    EntityTick {
+        name: String,
+        x: i64,
+        y: i64,
+        z: i64,
+        on_ground: bool,
+        health: u16,
+    },
+    EntityDamage {
+        name: String,
+        amount: u16,
+        health: u16,
+    },
+    /// Ola A3: engine hook (subsystem, hook, target).
+    EngineHook {
+        subsystem: String,
+        hook: String,
+        target: Option<String>,
     },
 }
 
@@ -642,6 +713,47 @@ impl ModInstance for LuauInstance {
                     old: i64::from(*old),
                     new: i64::from(*new),
                     player: player.clone(),
+                },
+            ),
+            // Ola A3: eventos de entidad (IA / daño).
+            ModEvent::EntityTick {
+                name,
+                pos,
+                on_ground,
+                health,
+            } => self.call_handler(
+                event,
+                HandlerArgs::EntityTick {
+                    name: name.clone(),
+                    x: i64::from(pos.x),
+                    y: i64::from(pos.y),
+                    z: i64::from(pos.z),
+                    on_ground: *on_ground,
+                    health: *health,
+                },
+            ),
+            ModEvent::EntityDamage {
+                name,
+                amount,
+                health,
+            } => self.call_handler(
+                event,
+                HandlerArgs::EntityDamage {
+                    name: name.clone(),
+                    amount: *amount,
+                    health: *health,
+                },
+            ),
+            ModEvent::EngineHook {
+                subsystem,
+                hook,
+                target,
+            } => self.call_handler(
+                event,
+                HandlerArgs::EngineHook {
+                    subsystem: subsystem.clone(),
+                    hook: hook.clone(),
+                    target: target.clone(),
                 },
             ),
             _ => self.call_handler(event, HandlerArgs::None),
@@ -756,6 +868,51 @@ fn parse_command(name: &str, args: &[Value<'_>]) -> std::result::Result<ModComma
         "craft" => Ok(ModCommand::Craft {
             player: parse_string(args, 0, "craft")?,
         }),
+        // Ola A3: física y entidades (host: lserver / landroid contra lphys).
+        "set_physics" => {
+            let target = parse_string(args, 0, "set_physics")?;
+            let gravity = parse_f32(args, 1, "set_physics")?;
+            let jump = parse_f32(args, 2, "set_physics")?;
+            let speed = parse_f32(args, 3, "set_physics")?;
+            let flying = parse_bool(args, 4, "set_physics")?;
+            Ok(ModCommand::SetPhysics {
+                target,
+                gravity,
+                jump,
+                speed,
+                flying,
+            })
+        }
+        "spawn_entity" => {
+            let name = parse_string(args, 0, "spawn_entity")?;
+            let kind = parse_string(args, 1, "spawn_entity")?;
+            let pos = parse_pos(args, 2)?;
+            Ok(ModCommand::SpawnEntity { name, kind, pos })
+        }
+        "remove_entity" => Ok(ModCommand::RemoveEntity {
+            name: parse_string(args, 0, "remove_entity")?,
+        }),
+        "teleport_entity" => {
+            let name = parse_string(args, 0, "teleport_entity")?;
+            let pos = parse_pos(args, 1)?;
+            Ok(ModCommand::TeleportEntity { name, pos })
+        }
+        "set_entity_velocity" => {
+            let name = parse_string(args, 0, "set_entity_velocity")?;
+            let (vx, vy, vz) = parse_vec3(args, 1, "set_entity_velocity")?;
+            Ok(ModCommand::SetEntityVelocity { name, vx, vy, vz })
+        }
+        "damage_entity" => {
+            let name = parse_string(args, 0, "damage_entity")?;
+            let amount = parse_count(args, 1, "damage_entity")?;
+            Ok(ModCommand::DamageEntity { name, amount })
+        }
+        // Ola A3: engine hooks (peligrosas, gated por consentimiento).
+        "register_engine_hook" => {
+            let subsystem = parse_string(args, 0, "register_engine_hook")?;
+            let hook = parse_string(args, 1, "register_engine_hook")?;
+            Ok(ModCommand::RegisterEngineHook { subsystem, hook })
+        }
         other => Err(format!("unknown command '{other}'")),
     }
 }
@@ -770,6 +927,10 @@ fn parse_query(name: &str, args: &[Value<'_>]) -> std::result::Result<ModQuery, 
         "get_time" => Ok(ModQuery::GetTime),
         "get_inventory" => Ok(ModQuery::GetInventory {
             player: parse_string(args, 0, "get_inventory")?,
+        }),
+        // Ola A3: estado de una entidad.
+        "get_entity" => Ok(ModQuery::GetEntity {
+            name: parse_string(args, 0, "get_entity")?,
         }),
         other => Err(format!("unknown query '{other}'")),
     }
@@ -838,6 +999,37 @@ fn value_to_f32(value: &Value<'_>) -> Option<f32> {
         Value::Number(float) => Some(*float as f32),
         _ => None,
     }
+}
+
+/// Lee un número finito (`f32`) desde `args[at..]` (ola A3: física/velocidad).
+fn parse_f32(args: &[Value<'_>], at: usize, what: &str) -> std::result::Result<f32, String> {
+    let value = args
+        .get(at)
+        .and_then(value_to_f32)
+        .filter(|f| f.is_finite())
+        .ok_or_else(|| format!("{what} expects a finite number at argument {}", at + 1))?;
+    Ok(value)
+}
+
+/// Lee un booleano desde `args[at..]` (ola A3: `flying`).
+fn parse_bool(args: &[Value<'_>], at: usize, what: &str) -> std::result::Result<bool, String> {
+    match args.get(at) {
+        Some(Value::Boolean(b)) => Ok(*b),
+        _ => Err(format!("{what} expects a boolean at argument {}", at + 1)),
+    }
+}
+
+/// Lee tres números finitos (un vector `f32`) desde `args[at..]` (ola A3:
+/// velocidad de entidad).
+fn parse_vec3(
+    args: &[Value<'_>],
+    at: usize,
+    what: &str,
+) -> std::result::Result<(f32, f32, f32), String> {
+    let x = parse_f32(args, at, what)?;
+    let y = parse_f32(args, at + 1, what)?;
+    let z = parse_f32(args, at + 2, what)?;
+    Ok((x, y, z))
 }
 
 /// Convierte un valor Luau a `i64` solo si es exactamente entero

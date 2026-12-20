@@ -83,7 +83,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use wasmtime::{Caller, Config, Engine, Func, Instance, Linker, Module, Store, Trap, TypedFunc};
+use wasmtime::{
+    Caller, Config, Engine, Func, Instance, Linker, Module, ResourceLimiter, Store, Trap, TypedFunc,
+};
 
 use lcore::V3S;
 
@@ -274,13 +276,21 @@ struct WasmHandlers {
 /// Configuración de [`WasmRuntime`].
 #[derive(Clone, Debug)]
 pub struct WasmConfig {
+    /// Presupuesto de fuel (instrucciones wasm) por llamada de nivel superior.
     instruction_budget: u64,
+    /// Límite de memoria lineal del módulo, en páginas de wasmtime (1 página =
+    /// 64 KiB). `None` = sin límite adicional más allá del tamaño declarado
+    /// por el módulo. Capacidad peligrosa: se combina con el consentimiento
+    /// de `raw_shaders`/`engine_hooks` del host para acotar el uso de memoria
+    /// de un mod WASM.
+    memory_max_pages: Option<u32>,
 }
 
 impl Default for WasmConfig {
     fn default() -> Self {
         Self {
             instruction_budget: WasmConfig::DEFAULT_INSTRUCTION_BUDGET,
+            memory_max_pages: None,
         }
     }
 }
@@ -310,6 +320,21 @@ impl WasmConfig {
     /// Presupuesto de instrucciones por llamada actual.
     pub fn instruction_budget(&self) -> u64 {
         self.instruction_budget
+    }
+
+    /// Fija el límite de memoria lineal del módulo, en páginas de wasmtime
+    /// (1 página = 64 KiB). Un módulo que intente crecer su memoria más allá
+    /// de este tope recibe un trap (línea de defensa contra memoria
+    /// desbocada). `None` desactiva el límite adicional.
+    #[must_use]
+    pub fn with_memory_max_pages(mut self, pages: u32) -> Self {
+        self.memory_max_pages = Some(pages);
+        self
+    }
+
+    /// Límite de memoria actual, en páginas (None = sin límite adicional).
+    pub fn memory_max_pages(&self) -> Option<u32> {
+        self.memory_max_pages
     }
 }
 
@@ -365,6 +390,49 @@ impl WasmConfig {
 /// assert!(matches!(error, lmods::Error::Wasm { .. }));
 /// # Ok::<_, lmods::Error>(())
 /// ```
+/// Estado del `Store` de wasmtime que lleva los límites de recursos
+/// (memoria lineal) de un módulo WASM. Implementa [`ResourceLimiter`] para
+/// rechazar el crecimiento de memoria más allá de `memory_max_pages`.
+#[derive(Clone, Default)]
+struct WasmStoreState {
+    limits: wasmtime::StoreLimits,
+}
+
+impl WasmStoreState {
+    fn new(memory_max_pages: Option<u32>) -> Self {
+        let mut builder = wasmtime::StoreLimitsBuilder::new();
+        if let Some(pages) = memory_max_pages {
+            // 1 página de wasmtime = 64 KiB = 65536 bytes.
+            builder = builder.memory_size(pages as usize * 65536);
+        }
+        Self {
+            limits: builder.build(),
+        }
+    }
+}
+
+impl ResourceLimiter for WasmStoreState {
+    fn memory_growing(
+        &mut self,
+        _current: usize,
+        _desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        // El `StoreLimits` (configurado vía `memory_size` en el builder) ya
+        // rechaza el crecimiento más allá del tope.
+        Ok(true)
+    }
+
+    fn table_growing(
+        &mut self,
+        _current: usize,
+        _desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        Ok(true)
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct WasmRuntime {
     config: WasmConfig,
@@ -413,7 +481,7 @@ impl ModRuntime for WasmRuntime {
 pub struct WasmInstance {
     mod_name: String,
     capabilities: Vec<Capability>,
-    store: Store<()>,
+    store: Store<WasmStoreState>,
     handlers: WasmHandlers,
     /// Cola de órdenes encoladas por `host_command` (compartida con los
     /// callbacks del módulo).
@@ -469,11 +537,11 @@ impl WasmInstance {
         });
 
         // 4. Linker con las dos funciones host del ABI (ver `abi`).
-        let mut linker: Linker<()> = Linker::new(&engine);
+        let mut linker: Linker<WasmStoreState> = Linker::new(&engine);
         linker
             .func_wrap(abi::IMPORT_MODULE, abi::HOST_COMMAND, {
                 let state = Arc::clone(&state);
-                move |caller: Caller<'_, ()>,
+                move |caller: Caller<'_, WasmStoreState>,
                       name_ptr: i32,
                       name_len: i32,
                       args_ptr: i32,
@@ -489,7 +557,7 @@ impl WasmInstance {
         linker
             .func_wrap(abi::IMPORT_MODULE, abi::HOST_QUERY, {
                 let state = Arc::clone(&state);
-                move |caller: Caller<'_, ()>,
+                move |caller: Caller<'_, WasmStoreState>,
                       name_ptr: i32,
                       name_len: i32,
                       args_ptr: i32,
@@ -512,7 +580,9 @@ impl WasmInstance {
         //    archivo). Varios scripts del mismo mod pueden definir el mismo
         //    handler: el último gana (igual que Luau; se loguea).
         let budget = config.instruction_budget;
-        let mut store = Store::new(&engine, ());
+        let store_state = WasmStoreState::new(config.memory_max_pages);
+        let mut store = Store::new(&engine, store_state);
+        store.limiter(|state| &mut state.limits);
         let mut handlers = WasmHandlers::default();
         for (script_name, bytes) in modules {
             let module_context = format!("module '{script_name}'");
@@ -682,6 +752,15 @@ impl ModInstance for WasmInstance {
             // ABI WASM (el backend Luau los soporta). No-op seguro: el mod
             // WASM sigue vivo y el resto de eventos funcionan igual.
             ModEvent::Generate { .. } | ModEvent::NodeChange { .. } => Ok(()),
+            // Ola A3: los eventos de entidad (IA/daño) tampoco tienen ABI
+            // WASM todavía (el backend Luau los soporta; los comandos de
+            // entidad/sonido tampoco están en el ABI binario, ver la doc del
+            // módulo). No-op seguro.
+            ModEvent::EntityTick { .. } | ModEvent::EntityDamage { .. } => Ok(()),
+            // Ola A3: engine hooks tampoco tienen ABI WASM todavía (el
+            // backend Luau las soporta). No-op seguro: el módulo WASM sigue
+            // vivo y el resto de eventos funcionan igual.
+            ModEvent::EngineHook { .. } => Ok(()),
         }
     }
 
@@ -713,7 +792,7 @@ impl ModInstance for WasmInstance {
 /// Fija el presupuesto (fuel) antes de la llamada: el `Store` arranca con 0
 /// fuel (trap inmediato), así que esta fijación es obligatoria.
 fn call_plain_handler(
-    store: &mut Store<()>,
+    store: &mut Store<WasmStoreState>,
     handler: Option<&TypedFunc<(), i32>>,
     mod_name: &str,
     context: &str,
@@ -749,7 +828,7 @@ fn check_handler_code(mod_name: &str, context: &str, code: i32) -> Result<()> {
 /// Busca un export de función en la instancia (sin validar la firma).
 ///
 /// `None` si el módulo no exporta ese nombre (handlers opcionales).
-fn find_func(instance: &Instance, store: &mut Store<()>, field: &str) -> Option<Func> {
+fn find_func(instance: &Instance, store: &mut Store<WasmStoreState>, field: &str) -> Option<Func> {
     instance.get_func(store, field)
 }
 
@@ -793,7 +872,7 @@ fn install<T>(slot: &mut Option<T>, handler: Option<T>, mod_name: &str, script: 
 /// [`abi::HOST_COMMAND`]).
 fn handle_host_command(
     state: &HostState,
-    mut caller: Caller<'_, ()>,
+    mut caller: Caller<'_, WasmStoreState>,
     name_ptr: i32,
     name_len: i32,
     args_ptr: i32,
@@ -853,7 +932,7 @@ fn handle_host_command(
 #[allow(clippy::too_many_arguments)]
 fn handle_host_query(
     state: &HostState,
-    mut caller: Caller<'_, ()>,
+    mut caller: Caller<'_, WasmStoreState>,
     name_ptr: i32,
     name_len: i32,
     args_ptr: i32,
@@ -939,6 +1018,9 @@ fn handle_host_query(
         // el brazo es defensa (el match es exhaustivo) y reporta la
         // petición como no soportada en vez de paniquear.
         ModQueryResult::Inventory(_) => abi::QUERY_BAD_REQUEST,
+        // Ola A3: `get_entity` tampoco está en el ABI WASM (mismo patrón que
+        // Inventory): el host WASM nunca devuelve Entity; brazo defensivo.
+        ModQueryResult::Entity(_) => abi::QUERY_BAD_REQUEST,
     }
 }
 
@@ -947,7 +1029,11 @@ fn handle_host_query(
 /// `None` si el módulo no exporta la memoria [`abi::MEMORY`], si `ptr` es
 /// negativo, o si `ptr..ptr+len` queda fuera de los límites actuales de la
 /// memoria (chequeo seguro de wasmtime; sin `unsafe`).
-fn read_caller_memory(caller: &mut Caller<'_, ()>, ptr: i32, len: usize) -> Option<Vec<u8>> {
+fn read_caller_memory(
+    caller: &mut Caller<'_, WasmStoreState>,
+    ptr: i32,
+    len: usize,
+) -> Option<Vec<u8>> {
     if ptr < 0 {
         return None;
     }
@@ -963,7 +1049,7 @@ fn read_caller_memory(caller: &mut Caller<'_, ()>, ptr: i32, len: usize) -> Opti
 ///
 /// `false` si no hay memoria exportada, `ptr` es negativo, o el destino
 /// queda fuera de los límites actuales de la memoria.
-fn write_caller_memory(caller: &mut Caller<'_, ()>, ptr: i32, bytes: &[u8]) -> bool {
+fn write_caller_memory(caller: &mut Caller<'_, WasmStoreState>, ptr: i32, bytes: &[u8]) -> bool {
     if ptr < 0 {
         return false;
     }
@@ -1127,6 +1213,7 @@ fn is_out_of_fuel(error: &wasmtime::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn config_builder() {
@@ -1256,5 +1343,46 @@ mod tests {
         let error = check_handler_code("demo", "event Init", 7).expect_err("code != 0");
         assert!(matches!(error, Error::Wasm { .. }), "{error}");
         assert!(check_handler_code("demo", "event Init", 0).is_ok());
+    }
+
+    /// Host nulo para los tests de WASM (no ejecuta comandos ni consultas).
+    struct NullHost;
+
+    impl ModHostAccess for NullHost {
+        fn execute_command(&self, _mod_name: &str, _cmd: ModCommand) -> Result<()> {
+            Ok(())
+        }
+        fn query(&self, _mod_name: &str, _q: &ModQuery) -> ModQueryResult {
+            ModQueryResult::NotFound
+        }
+    }
+
+    #[test]
+    fn wasm_memory_max_pages_round_trip() {
+        let config = WasmConfig::new().with_memory_max_pages(4);
+        assert_eq!(config.memory_max_pages(), Some(4));
+        assert_eq!(WasmConfig::default().memory_max_pages(), None);
+    }
+
+    #[test]
+    fn wasm_memory_max_rejects_oversized_initial_memory() {
+        // Un módulo que declara 100 páginas (6.4 MiB) de memoria inicial con
+        // un tope de 1 página (64 KiB) debe fallar al instanciar.
+        let wat = r#"(module (memory (export "memory") 100))"#;
+        let wasm = wat::parse_str(wat).expect("WAT válido");
+        let manifest = ModManifest::from_toml("name = \"demo\"\nscripts = [\"init.wasm\"]")
+            .expect("manifiesto válido");
+        let config = WasmConfig::new().with_memory_max_pages(1);
+        let runtime = WasmRuntime::with_config(config);
+        let result = runtime.create_instance(
+            &manifest,
+            &[("init.wasm".into(), ScriptSource::Wasm(wasm))],
+            Arc::new(NullHost),
+        );
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("esperaba error por exceder el tope de memoria, se obtuvo Ok"),
+        };
+        assert!(matches!(error, Error::Wasm { .. }), "{error}");
     }
 }

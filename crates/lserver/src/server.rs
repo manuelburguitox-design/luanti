@@ -99,6 +99,7 @@ use crate::config::{ServerConfig, DEFAULT_RECOMMENDED_SEND_INTERVAL};
 use crate::crafting::{
     CraftError, CraftRegistry, CraftStatus, RecipeId, ShapedRecipe, ShapelessRecipe,
 };
+use crate::entities::EntityRegistry;
 use crate::framing;
 use crate::gameplay;
 use crate::inventory::{InventoryError, InventoryListId, ItemStackLimits, PlayerInventory};
@@ -133,6 +134,11 @@ pub(crate) fn lock_map(map: &Mutex<Map>) -> MutexGuard<'_, Map> {
 /// Bloquea el registro de node timers, recuperándose de un veneno.
 pub(crate) fn lock_timers(timers: &Mutex<NodeTimers>) -> MutexGuard<'_, NodeTimers> {
     lock_shared("node timers", timers)
+}
+
+/// Bloquea el registro de entidades (ola A3), recuperándose de un veneno.
+pub(crate) fn lock_entities(entities: &Mutex<EntityRegistry>) -> MutexGuard<'_, EntityRegistry> {
+    lock_shared("registro de entidades", entities)
 }
 
 /// Bloquea el registro de máscaras de luz solar, recuperándose de un veneno.
@@ -270,6 +276,12 @@ pub(crate) struct Inner {
     /// (verificado en `src/itemdef.cpp` upstream), sobrescribible por item
     /// (ver [`ItemStackLimits`]).
     pub(crate) stack_limits: Mutex<ItemStackLimits>,
+    /// Registro de entidades nombradas con cuerpo físico (ola A3): el tick
+    /// de mundo las simula con `lphys` y despacha sus eventos de IA al hilo
+    /// de mods. Detrás de `Mutex` (veneno recuperado, [`lock_entities`]);
+    /// los mods lo controlan por comandos/consultas validados, nunca tocan
+    /// los `Body` directamente.
+    pub(crate) entities: Mutex<EntityRegistry>,
     /// Registro conexión↔jugador para el push de inventario (ola 3):
     /// identidad de la conexión → canales DIRECTOS de sus conexiones
     /// activas. Lo llena [`serve_client`] tras conocer la identidad (login
@@ -384,6 +396,9 @@ impl Inner {
             inventories: Mutex::new(HashMap::new()),
             crafts: Mutex::new(CraftRegistry::new()),
             stack_limits: Mutex::new(ItemStackLimits::new()),
+            // Ola A3: registro de entidades vacío (lo pueblan los mods por
+            // comandos; el tick de mundo lo simula con lphys).
+            entities: Mutex::new(EntityRegistry::default()),
             // Ola 3 (cable de inventario): registro conexión↔jugador vacío
             // (las conexiones se registran en serve_client tras el login /
             // INIT) y contador de identificadores de conexión en cero.

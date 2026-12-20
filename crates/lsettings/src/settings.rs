@@ -233,6 +233,19 @@ pub struct ModsSettings {
     /// `default_mod_runtime` (valor de política).
     #[serde(default = "default_mod_runtime")]
     pub runtime: String,
+    /// Consentimiento EXPLÍCITO para capacidades peligrosas de mods (ola
+    /// A3): `engine_hooks` (sustituir el bucle de un subsistema del motor)
+    /// y `raw_shaders` (inyectar WGSL crudo).
+    ///
+    /// Default `false` (seguro): sin este consentimiento, un mod que declare
+    /// una capacidad peligrosa se RECHAZA al cargar
+    /// (`lmods::Error::DangerousCapabilityDenied`, logueado y saltado; el
+    /// resto de mods no se ve afectado). Al activarlo (el usuario/servidor
+    /// asume la responsabilidad), esos mods sí cargan. La seguridad no se
+    /// negocia: es un opt-in consciente y registrado (el servidor loguea un
+    /// `warn` al arrancar con el flag activo).
+    #[serde(default = "default_dangerous_capabilities")]
+    pub dangerous_capabilities: bool,
 }
 
 /// Default de serde para `ModsSettings::dir` (fuente única del valor de
@@ -247,11 +260,18 @@ fn default_mod_runtime() -> String {
     "luau".to_string()
 }
 
+/// Default de serde para `ModsSettings::dangerous_capabilities` (fuente
+/// única del valor de política): apagado (seguro por defecto).
+fn default_dangerous_capabilities() -> bool {
+    false
+}
+
 impl Default for ModsSettings {
     fn default() -> Self {
         Self {
             dir: default_mods_dir(),
             runtime: default_mod_runtime(),
+            dangerous_capabilities: default_dangerous_capabilities(),
         }
     }
 }
@@ -477,6 +497,7 @@ mod tests {
             mods: ModsSettings {
                 dir: "mis_mods".to_string(),
                 runtime: "wasm".to_string(),
+                dangerous_capabilities: true,
             },
         }
     }

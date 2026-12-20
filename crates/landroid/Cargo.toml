@@ -28,6 +28,9 @@ lworldgen = { path = "../lworldgen" }
 # `propagate_light` escribe la luz diurna en param1 antes del mallado, igual
 # que hace lserver con sus bloques de spawn (gate lighting.enabled).
 llight = { path = "../llight" }
+# Física de vóxeles determinista (ola A3): el jugador y las entidades del
+# modo solo se simulan con lphys (gravedad, colisión, salto, daño por caída).
+lphys = { path = "../lphys" }
 # Runtime de mods sandboxed en el modo solo (ola A2c): Luau + cola de
 # comandos + capacidades. `default-features = false` DESCARTA el backend
 # WASM (wasmtime) para no arrastrarlo al target aarch64-linux-android; el

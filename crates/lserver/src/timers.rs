@@ -45,7 +45,8 @@ use tracing::{debug, info, warn};
 use crate::config::DEFAULT_WORLD_TICK_INTERVAL;
 use crate::mods::ModTask;
 use crate::server::{
-    broadcast_time_of_day, lock_daynight, lock_timers, Inner, TIME_OF_DAY_BROADCAST_INTERVAL,
+    broadcast_time_of_day, lock_daynight, lock_entities, lock_map, lock_timers, Inner,
+    TIME_OF_DAY_BROADCAST_INTERVAL,
 };
 
 /// Factor de referencia del `time_speed` upstream: con `time_speed = 72`
@@ -92,6 +93,69 @@ pub(crate) fn tick(inner: &Inner, dtime: f32) -> lmap::Result<Vec<V3S>> {
         lock_daynight(&inner.daynight).advance(dtime * scale);
     }
     Ok(timers.step())
+}
+
+/// Simula las entidades del servidor un paso de `dtime` segundos (ola A3) y
+/// despacha sus eventos de IA al hilo de mods.
+///
+/// Bloquea el registro de entidades (si está vacío, sale sin tocar el mapa)
+/// y el mapa del mundo, construye un [`lphys::MapSolid`] sobre él y avanza
+/// cada entidad con [`lphys::Body::simulate`] (gravedad + colisión + caída;
+/// el movimiento lo dan los mods vía `set_entity_velocity` en respuesta a
+/// `on_entity_tick`). Por cada entidad envía [`ModTask::EntityTick`]; si
+/// sufrió daño por caída, además [`ModTask::EntityDamage`]. `mod_tx = None`
+/// (tests sin mods) desactiva el despacho (la simulación aún corre).
+///
+/// Orden de locks: entidades → mapa (único camino que los toma juntos; el
+/// resto de comandos toma uno solo, sin deadlock). Locks cortos, sin `.await`
+/// dentro (veneno recuperado vía [`lock_entities`]/[`lock_map`]).
+pub(crate) fn simulate_entities(inner: &Inner, dtime: f32, mod_tx: Option<&Sender<ModTask>>) {
+    // Snapshot rápido: si no hay entidades, no se toca el mapa.
+    if lock_entities(&inner.entities).is_empty() {
+        return;
+    }
+    let infos = {
+        let mut entities = lock_entities(&inner.entities);
+        let map = lock_map(&inner.map);
+        let contents: &lmap::ContentDefinitions = &inner.contents;
+        let solid = crate::entities::solid_provider(&map, contents);
+        entities.tick(dtime, &solid)
+    };
+    let Some(tx) = mod_tx else {
+        return;
+    };
+    for info in infos {
+        if let Err(err) = tx.send(ModTask::EntityTick {
+            name: info.name.clone(),
+            pos: info.pos,
+            on_ground: info.on_ground,
+            health: info.health,
+        }) {
+            warn!(%err, "el hilo de mods ya no acepta eventos EntityTick");
+            return;
+        }
+        // Ola A3: disparar el hook de motor "physics/on_step" para esta
+        // entidad (mods con capacidad `engine_hooks` pueden sobrescribir la
+        // física en la próxima iteración mediante comandos válidos).
+        if let Err(err) = tx.send(ModTask::EngineHook {
+            subsystem: "physics".into(),
+            hook: "on_step".into(),
+            target: Some(info.name.clone()),
+        }) {
+            warn!(%err, "el hilo de mods ya no acepta eventos EngineHook");
+            return;
+        }
+        if info.damage > 0 {
+            if let Err(err) = tx.send(ModTask::EntityDamage {
+                name: info.name,
+                amount: info.damage,
+                health: info.health,
+            }) {
+                warn!(%err, "el hilo de mods ya no acepta eventos EntityDamage");
+                return;
+            }
+        }
+    }
 }
 
 /// Loop de tick de mundo: avanza el reloj de node timers a
@@ -165,6 +229,10 @@ pub(crate) async fn world_tick_loop(inner: Arc<Inner>, mod_tx: Option<Sender<Mod
                     Ok(_) => {}
                     Err(err) => warn!(%err, "fallo avanzando el reloj de node timers"),
                 }
+                // Ola A3: simular las entidades (física lphys) y despachar sus
+                // eventos de IA al hilo de mods. `mod_tx = None` (tests sin
+                // mods) desactiva el despacho.
+                simulate_entities(&inner, dtime, mod_tx.as_ref());
                 // Fase 6 (gate daynight_enabled): difusión periódica de la
                 // hora del día (constante documentada
                 // TIME_OF_DAY_BROADCAST_INTERVAL).
@@ -187,11 +255,29 @@ pub(crate) async fn world_tick_loop(inner: Arc<Inner>, mod_tx: Option<Sender<Mod
 mod tests {
     use super::*;
     use crate::config::ServerConfig;
+    use lmap::MapNode;
+    use lworldgen::ID_STONE;
     use tokio::time::{timeout, Duration};
 
     /// `Inner` mínimo de prueba (sin listener).
     fn test_inner() -> Arc<Inner> {
         Arc::new(Inner::new(ServerConfig::with_port(0)))
+    }
+
+    /// Pone un piso de piedra en `y=0` bajo `(cx, cz)` (radio 2) para que una
+    /// entidad que cae desde arriba tenga suelo sólido donde aterrizar.
+    fn place_stone_floor(inner: &Arc<Inner>, cx: i16, cz: i16) {
+        let mut map = lock_map(&inner.map);
+        for x in cx - 2..=cx + 2 {
+            for z in cz - 2..=cz + 2 {
+                let block = map.get_or_create_block(V3S::new(x, 0, z));
+                block
+                    .write()
+                    .expect("lock de bloque de prueba")
+                    .set_node(V3S::new(0, 0, 0), MapNode::new(ID_STONE))
+                    .expect("piso de piedra");
+            }
+        }
     }
 
     /// Programa con delay pequeño, avanza el reloj inyectable y asiértla las
@@ -364,5 +450,102 @@ mod tests {
         assert_eq!(lock_timers(&inner.timers).len(), 0);
         assert!(lock_timers(&inner.timers).is_empty());
         assert!(!inner.shutting_down.load(Ordering::Relaxed));
+    }
+
+    /// `simulate_entities` hace caer una entidad sobre suelo sólido y la deja
+    /// en el suelo (ola A3: física lphys en el tick de mundo). Suelo infinito
+    /// en `y=0` (cara superior `y=1`): los pies aterrizan en `y≈1` → bloque
+    /// `y=1`.
+    #[test]
+    fn simulate_entities_cae_y_aterriza() {
+        let inner = test_inner();
+        place_stone_floor(&inner, 0, 0);
+        lock_entities(&inner.entities)
+            .spawn("golem", "mobs:stone", V3S::new(0, 30, 0))
+            .expect("spawn");
+        let mut landed = false;
+        for _ in 0..400 {
+            simulate_entities(&inner, 0.05, None);
+            if lock_entities(&inner.entities)
+                .snapshot("golem")
+                .is_some_and(|s| s.on_ground)
+            {
+                landed = true;
+                break;
+            }
+        }
+        assert!(landed, "la entidad debe caer y aterrizar");
+        let snap = lock_entities(&inner.entities)
+            .snapshot("golem")
+            .expect("la entidad existe");
+        assert_eq!(snap.pos.y, 1, "pies sobre el suelo (bloque y=1)");
+    }
+
+    /// `simulate_entities` sin entidades no toca nada ni paniquea.
+    #[test]
+    fn simulate_entities_sin_entidades_no_opera() {
+        let inner = test_inner();
+        simulate_entities(&inner, 0.05, None);
+        assert!(lock_entities(&inner.entities).is_empty());
+    }
+
+    /// Una caída larga quita vida (daño por caída, satura a 0).
+    #[test]
+    fn simulate_entities_caida_larga_quita_vida() {
+        let inner = test_inner();
+        place_stone_floor(&inner, 0, 0);
+        lock_entities(&inner.entities)
+            .spawn("golem", "mobs:stone", V3S::new(0, 60, 0))
+            .expect("spawn");
+        let max_hp = lock_entities(&inner.entities)
+            .snapshot("golem")
+            .expect("existe")
+            .health;
+        for _ in 0..400 {
+            simulate_entities(&inner, 0.05, None);
+            if lock_entities(&inner.entities)
+                .snapshot("golem")
+                .is_some_and(|s| s.on_ground)
+            {
+                break;
+            }
+        }
+        let snap = lock_entities(&inner.entities)
+            .snapshot("golem")
+            .expect("existe");
+        assert!(
+            snap.health < max_hp,
+            "caída larga reduce la vida ({} < {})",
+            snap.health,
+            max_hp
+        );
+    }
+
+    /// Con `mod_tx` se despacha `ModTask::EntityTick` por entidad (y
+    /// `ModTask::EntityDamage` si hay daño por caída en ese tick).
+    #[test]
+    fn simulate_entities_despacha_entitytick_por_canal() {
+        let inner = test_inner();
+        lock_entities(&inner.entities)
+            .spawn("golem", "mobs:stone", V3S::new(0, 30, 0))
+            .expect("spawn");
+        let (tx, rx) = std::sync::mpsc::channel();
+        simulate_entities(&inner, 0.05, Some(&tx));
+        let mut saw_tick = false;
+        for _ in 0..8 {
+            match rx.try_recv() {
+                Ok(ModTask::EntityTick { name, .. }) => {
+                    assert_eq!(name, "golem");
+                    saw_tick = true;
+                }
+                Ok(ModTask::EntityDamage { name, .. }) => {
+                    assert_eq!(name, "golem");
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(err) => panic!("canal inesperado: {err}"),
+                _ => {} // Timer/Generate/NodeChange/Shutdown no se esperan aquí
+            }
+        }
+        assert!(saw_tick, "debe despachar al menos un EntityTick");
     }
 }

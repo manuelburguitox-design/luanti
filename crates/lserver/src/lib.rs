@@ -261,6 +261,14 @@ pub mod config;
 /// Sistema de crafteo (sistemas de gameplay): recetas shaped/shapeless,
 /// [`CraftRegistry`] y [`CraftStatus`].
 pub mod crafting;
+/// Registro de entidades del servidor (ola A3): entidades nombradas con
+/// cuerpo físico ([`lphys`]) que el tick de mundo simula y cuyo estado
+/// despacha a los mods como eventos de IA. La vía normal de uso son los
+/// comandos/consultas/eventos de mods (`lmods`) + el ajuste de consentimiento
+/// `[mods].dangerous_capabilities`; el registro también es público para
+/// diagnósticos y game layers que necesiten inspeccionar/poblar entidades
+/// directamente.
+pub mod entities;
 /// Delimitación de frames de `lnet` sobre el stream TCP ([`framing`]).
 pub mod framing;
 /// Modelo de inventario por jugador (sistemas de gameplay): [`ItemStack`],
