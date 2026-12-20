@@ -1689,6 +1689,7 @@ dependencies = [
  "lmods",
  "lnet",
  "lpersist",
+ "lphys",
  "lsettings",
  "lworldgen",
  "rayon",

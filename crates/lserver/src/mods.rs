@@ -131,11 +131,12 @@ use lmods::watcher::{ModWatcher, DEFAULT_POLL_INTERVAL};
 use tracing::{debug, info, warn};
 
 use crate::crafting::CraftStatus;
+use crate::entities::PhysicsOverride;
 use crate::gameplay;
 use crate::inventory::InventoryListId;
 use crate::server::{
-    apply_node, broadcast_node, lock_map, lock_shared, lock_timers, read_block, resolve_content,
-    split_node_position, Inner,
+    apply_node, broadcast_node, lock_entities, lock_map, lock_shared, lock_timers, read_block,
+    resolve_content, split_node_position, Inner,
 };
 use crate::timers;
 
@@ -176,6 +177,29 @@ pub(crate) enum ModTask {
         new: u16,
         /// Jugador autor del cambio.
         player: String,
+    },
+    /// Una entidad fue simulada en el tick de mundo (ola A3): despacha
+    /// [`ModEvent::EntityTick`] a los mods con capacidad `entities` (su IA
+    /// reacciona y puede encolar comandos de entidad).
+    EntityTick {
+        /// Nombre de la entidad.
+        name: String,
+        /// Posición de los pies (bloque).
+        pos: V3S,
+        /// ¿Apoyada en el suelo?
+        on_ground: bool,
+        /// Vida actual.
+        health: u16,
+    },
+    /// Una entidad recibió daño (ola A3): despacha
+    /// [`ModEvent::EntityDamage`] a los mods con capacidad `entities`.
+    EntityDamage {
+        /// Nombre de la entidad dañada.
+        name: String,
+        /// Punto de vida quitado.
+        amount: u16,
+        /// Vida restante.
+        health: u16,
     },
     /// Apagado: despachar [`ModEvent::Shutdown`] a los mods y terminar.
     Shutdown,
@@ -490,21 +514,110 @@ impl ModHostAccess for ServerHost {
                     ),
                 }
             }
-            // Ola A3 (pieza B pendiente): física/entidades. La capacidad ya
-            // se validó (segunda barrera arriba); la simulación del servidor
-            // (registro de entidades + `lphys` en el tick de mundo) se cablea
-            // en la siguiente pieza. Mientras, se deniega con log (aislamiento:
+            // Ola A3: entidades + física. La capacidad (entities/physics) ya
+            // se validó (segunda barrera arriba). El registro de entidades es
+            // la autoridad server-side; los mods lo controlan por estas órdenes
+            // y leen por `get_entity`. Las denegaciones se loguean (aislamiento:
             // el mod sigue vivo).
-            ModCommand::SetPhysics { .. }
-            | ModCommand::SpawnEntity { .. }
-            | ModCommand::RemoveEntity { .. }
-            | ModCommand::TeleportEntity { .. }
-            | ModCommand::SetEntityVelocity { .. }
-            | ModCommand::DamageEntity { .. } => {
-                warn!(
-                    mod = mod_name,
-                    "comando de física/entidades: la simulación del servidor aún no está cableada (ola A3)"
-                );
+            ModCommand::SpawnEntity { name, kind, pos } => {
+                let mut entities = lock_entities(&self.inner.entities);
+                match entities.spawn(&name, &kind, pos) {
+                    Ok(()) => info!(
+                        mod = mod_name,
+                        %name,
+                        %kind,
+                        ?pos,
+                        "entidad spawnneada (ola A3)"
+                    ),
+                    Err(reason) => warn!(
+                        mod = mod_name,
+                        %name,
+                        %reason,
+                        "spawn_entity denegado"
+                    ),
+                }
+            }
+            ModCommand::RemoveEntity { name } => {
+                let mut entities = lock_entities(&self.inner.entities);
+                if entities.remove(&name) {
+                    info!(mod = mod_name, %name, "entidad eliminada (ola A3)");
+                } else {
+                    warn!(mod = mod_name, %name, "remove_entity: la entidad no existe");
+                }
+            }
+            ModCommand::TeleportEntity { name, pos } => {
+                let mut entities = lock_entities(&self.inner.entities);
+                if entities.teleport(&name, pos) {
+                    debug!(mod = mod_name, %name, ?pos, "entidad teletransportada");
+                } else {
+                    warn!(mod = mod_name, %name, "teleport_entity: la entidad no existe");
+                }
+            }
+            ModCommand::SetEntityVelocity { name, vx, vy, vz } => {
+                let mut entities = lock_entities(&self.inner.entities);
+                if entities.set_velocity(&name, vx, vy, vz) {
+                    debug!(mod = mod_name, %name, vx, vy, vz, "velocidad de entidad fijada");
+                } else {
+                    warn!(mod = mod_name, %name, "set_entity_velocity: la entidad no existe");
+                }
+            }
+            ModCommand::SetPhysics {
+                target,
+                gravity,
+                jump,
+                speed,
+                flying,
+            } => {
+                // El override se aplica a ENTIDADES. Los jugadores no tienen
+                // cuerpo server-side en este subset (se mueven en su cliente),
+                // así que un target que no sea entidad se deniega con log.
+                let mut entities = lock_entities(&self.inner.entities);
+                if entities.get(&target).is_some() {
+                    let physics = PhysicsOverride {
+                        gravity,
+                        jump,
+                        speed,
+                        flying,
+                    };
+                    entities.set_physics(&target, physics);
+                    debug!(
+                        mod = mod_name,
+                        %target,
+                        gravity,
+                        jump,
+                        speed,
+                        flying,
+                        "física de entidad ajustada"
+                    );
+                } else {
+                    warn!(
+                        mod = mod_name,
+                        %target,
+                        "set_physics: el target no es una entidad (los jugadores no tienen \
+                         cuerpo server-side en este subset)"
+                    );
+                }
+            }
+            ModCommand::DamageEntity { name, amount } => {
+                let health = {
+                    let mut entities = lock_entities(&self.inner.entities);
+                    match entities.damage(&name, amount) {
+                        Some(health) => Some(health),
+                        None => {
+                            warn!(
+                                mod = mod_name,
+                                %name,
+                                "damage_entity: la entidad no existe"
+                            );
+                            None
+                        }
+                    }
+                };
+                // Evento de daño a los mods con capacidad `entities` (vía el
+                // canal del hilo de mods; se despacha en la próxima iteración).
+                if let Some(health) = health {
+                    send_entity_damage(&self.inner, &name, amount, health);
+                }
             }
         }
         Ok(())
@@ -524,9 +637,12 @@ impl ModHostAccess for ServerHost {
                 // NO crea inventarios).
                 ModQueryResult::Inventory(gameplay::inventory_listing(&self.inner, player))
             }
-            // Ola A3 (pieza B pendiente): el registro de entidades del
-            // servidor aún no existe; NotFound honesto.
-            ModQuery::GetEntity { .. } => ModQueryResult::NotFound,
+            // Ola A3: snapshot de una entidad (posición/velocidad/vida/suelo).
+            ModQuery::GetEntity { name } => lock_entities(&self.inner.entities)
+                .snapshot(name)
+                .map_or(ModQueryResult::NotFound, |state| {
+                    ModQueryResult::Entity(Box::new(state))
+                }),
         };
         // Traza de auditoría de las consultas síncronas de los mods.
         debug!(mod = mod_name, ?result, "consulta de mod resuelta");
@@ -668,6 +784,18 @@ fn mod_thread_loop(
         Arc::clone(&host) as Arc<dyn ModHostAccess>,
         dir.clone(),
     );
+    // Ola A3: consentimiento explícito para capacidades peligrosas
+    // (engine_hooks / raw_shaders), alimentado por el ajuste del usuario /
+    // servidor `[mods].dangerous_capabilities` (default apagado = seguro).
+    // Sin él, un mod que declare una capacidad peligrosa se rechaza al
+    // cargar (Error::DangerousCapabilityDenied, logueado y saltado).
+    registry.set_dangerous_consent(host.inner.config.dangerous_capabilities);
+    if host.inner.config.dangerous_capabilities {
+        warn!(
+            "consentimiento de capacidades PELIGROSAS de mods ACTIVADO \
+             ([mods].dangerous_capabilities): los mods con engine_hooks/raw_shaders cargarán"
+        );
+    }
 
     // Carga inicial: un directorio ausente/ilegible o un mod roto se
     // loguean y el servidor sigue (con los mods que sí cargaron).
@@ -731,6 +859,39 @@ fn mod_thread_loop(
                     player,
                 }) {
                     warn!(%pos, %err, "errores despachando ModEvent::NodeChange");
+                }
+                drain_and_execute(&mut registry, &host);
+            }
+            // Ola A3: eventos de entidad (IA / daño) a los mods con capacidad
+            // `entities`; el drenaje aplica sus comandos (set_velocity,
+            // damage, teleport…) contra el registro compartido.
+            Ok(ModTask::EntityTick {
+                name,
+                pos,
+                on_ground,
+                health,
+            }) => {
+                if let Err(err) = registry.dispatch_event(&ModEvent::EntityTick {
+                    name,
+                    pos,
+                    on_ground,
+                    health,
+                }) {
+                    warn!(%err, "errores despachando ModEvent::EntityTick");
+                }
+                drain_and_execute(&mut registry, &host);
+            }
+            Ok(ModTask::EntityDamage {
+                name,
+                amount,
+                health,
+            }) => {
+                if let Err(err) = registry.dispatch_event(&ModEvent::EntityDamage {
+                    name,
+                    amount,
+                    health,
+                }) {
+                    warn!(%err, "errores despachando ModEvent::EntityDamage");
                 }
                 drain_and_execute(&mut registry, &host);
             }
@@ -800,6 +961,25 @@ fn drain_and_execute(registry: &mut ModRegistry, host: &ServerHost) {
         if let Err(err) = host.execute_command(&mod_name, cmd) {
             warn!(mod = %mod_name, %capability, %err, "error ejecutando comando de mod");
         }
+    }
+}
+
+/// Envia [`ModTask::EntityDamage`] al hilo de mods (ola A3): el comando
+/// `damage_entity` de un mod aplica el daño al registro y notifica el evento
+/// por el canal (se despacha a los mods con capacidad `entities` en la
+/// próxima iteración del bucle). `mod_tx = None` (tests sin hilo de mods) o
+/// canal caído → no-op logueado (el daño ya está aplicado al registro).
+fn send_entity_damage(inner: &Inner, name: &str, amount: u16, health: u16) {
+    let guard = lock_shared("canal de mods", &inner.mod_tx);
+    let Some(tx) = guard.as_ref() else {
+        return;
+    };
+    if let Err(err) = tx.send(ModTask::EntityDamage {
+        name: name.to_string(),
+        amount,
+        health,
+    }) {
+        debug!(%err, %name, "el hilo de mods ya no acepta eventos EntityDamage");
     }
 }
 

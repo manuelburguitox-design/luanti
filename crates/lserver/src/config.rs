@@ -267,6 +267,12 @@ pub struct ServerConfig {
     /// Por defecto coincide con [`lsettings::ModsSettings::default`]
     /// (`"luau"`): misma fuente de verdad que el archivo de ajustes.
     pub mod_runtime: String,
+    /// Consentimiento explícito para capacidades peligrosas de mods (ola
+    /// A3): `engine_hooks` / `raw_shaders`. Default `false` (seguro): sin
+    /// él, un mod con capacidad peligrosa se rechaza al cargar
+    /// ([`lmods::ModRegistry::set_dangerous_consent`]). Misma fuente de
+    /// verdad que [`lsettings::ModsSettings::dangerous_capabilities`].
+    pub dangerous_capabilities: bool,
 }
 
 impl Default for ServerConfig {
@@ -302,6 +308,8 @@ impl Default for ServerConfig {
             daynight_time_speed: lsettings::DayNightSettings::default().time_speed,
             // Misma fuente de verdad que el archivo de ajustes.
             mod_runtime: lsettings::ModsSettings::default().runtime,
+            // Misma fuente de verdad que el archivo de ajustes (apagado).
+            dangerous_capabilities: lsettings::ModsSettings::default().dangerous_capabilities,
         }
     }
 }
@@ -427,6 +435,16 @@ impl ServerConfig {
         self
     }
 
+    /// Concede (o revoca) el consentimiento para capacidades peligrosas de
+    /// mods (ola A3: `engine_hooks` / `raw_shaders`) y devuelve la
+    /// configuración para encadenar. Default `false` (seguro). Útil en
+    /// tests; en producción lo fija [`lsettings::ModsSettings::
+    /// dangerous_capabilities`].
+    pub fn with_dangerous_capabilities(mut self, consent: bool) -> Self {
+        self.dangerous_capabilities = consent;
+        self
+    }
+
     /// Proyecta los ajustes del motor ([`lsettings::Settings`]) sobre la
     /// configuración del servidor (fase 5).
     ///
@@ -486,6 +504,7 @@ impl ServerConfig {
             daynight_enabled: settings.daynight.enabled,
             daynight_time_speed: settings.daynight.time_speed,
             mod_runtime: settings.mods.runtime.clone(),
+            dangerous_capabilities: settings.mods.dangerous_capabilities,
         }
     }
 }
@@ -676,6 +695,7 @@ mod tests {
             mods: lsettings::ModsSettings {
                 dir: "mis_mods".to_owned(),
                 runtime: "wasm".to_owned(),
+                dangerous_capabilities: true,
             },
         };
         let config = ServerConfig::from_settings(&settings);
@@ -692,6 +712,8 @@ mod tests {
         assert!(config.daynight_enabled);
         assert_eq!(config.daynight_time_speed, 144);
         assert_eq!(config.mod_runtime, "wasm");
+        // Ola A3: consentimiento de capacidades peligrosas mapeado.
+        assert!(config.dangerous_capabilities);
         // Los campos de protocolo conservan sus defaults.
         assert_eq!(config.proto_min, DEFAULT_PROTO_MIN);
         assert_eq!(config.proto_max, DEFAULT_PROTO_MAX);
