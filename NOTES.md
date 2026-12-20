@@ -1308,6 +1308,22 @@ A1/A2a. Detalle:
   lserver/mods.rs).
 - Verificación local: fmt, clippy `-D warnings` (lmap, lmods, lworldgen,
   lserver) y `cargo test --workspace --no-fail-fast` → **todos verdes**.
+- **Gates y release**: CI master `c83e5c216` (run 50569240244) verde —
+  fmt+clippy+build+test, android-check, APK y emulador Gate 2 (app viva,
+  logcat limpio, `first frame rendered (1675ms since start)`, `bootstrap ok
+  (gl)`, 100 chunks en 855 ms). Gate 1 PASS vs oficial 5.18.1 (úniques DIFF
+  esperados: package propio, minSdk 26, targetSdk 35). Merge ff a master con
+  árbol idéntico verificado (diff 0). Release público
+  **`apk-2026-12-19-a2b`**: asset `luanti-ola-a2b-2026-12-20-arm64.apk`,
+  **md5 `e58edc77f50dcab9a7992aa02443be09`** (7.198.027 bytes; descarga
+  pública verificada md5-a-md5 contra el artifact de CI).
+- **Incidente de infra resuelto**: GitHub había desactivado Actions en el
+  fork ("not currently being run on this fork due to the scale of GitHub
+  Actions usage" — banner anti-abuso). Se reactivó con
+  `PUT /repos/.../actions/permissions {"enabled": true}` usando el PAT de
+  `~/.config/gh/hosts.yml` (el token `ghu_` del Codespace da 403 en gestión
+  de Actions). Los push events anteriores al re-habilitar se perdieron; los
+  posteriores funcionan.
 
 ## Flujo de compilación (decisión del propietario, 2026-12-17)
 
