@@ -689,11 +689,6 @@ fn mod_thread_loop(
                 drain_and_execute(&mut registry, &host);
             }
             Ok(ModTask::Generate { positions, ack }) => {
-                eprintln!(
-                    "DBG Generate positions={} mods={:?}",
-                    positions.len(),
-                    registry.loaded_names()
-                );
                 for pos in &positions {
                     if let Err(err) = registry.dispatch_event(&ModEvent::Generate { pos: *pos }) {
                         warn!(%pos, %err, "errores despachando ModEvent::Generate");
@@ -782,9 +777,7 @@ fn reload_mod(registry: &mut ModRegistry, host: &ServerHost, name: &str) {
 /// Drena la cola de comandos de todos los mods y ejecuta cada orden con el
 /// host (que revalida la capacidad: segunda barrera).
 fn drain_and_execute(registry: &mut ModRegistry, host: &ServerHost) {
-    eprintln!("DBG drain enter");
     for (mod_name, cmd, capability) in registry.drain_all_commands() {
-        eprintln!("DBG command {mod_name} {cmd:?}");
         if let Err(err) = host.execute_command(&mod_name, cmd) {
             warn!(mod = %mod_name, %capability, %err, "error ejecutando comando de mod");
         }
@@ -840,7 +833,11 @@ pub(crate) fn register_mod_contents(
         .unwrap_or(1);
     let mut mod_id_by_name: HashMap<String, NodeId> = HashMap::new();
     let mut planned: Vec<(NodeId, String, lmods::manifest::ContentSpec)> = Vec::new();
-    for manifest in &manifests {
+    // Break etiquetado: con los ids agotados se detiene TODO el barrido
+    // (un `break` sin etiquetar solo saldría del bucle interno y el
+    // externo seguiría reintentando manifiestos que ya no pueden
+    // registrar nada).
+    'content_sweep: for manifest in &manifests {
         for (name, spec) in &manifest.contents {
             if contents.find_by_name(name).is_some() || mod_id_by_name.contains_key(name) {
                 warn!(
@@ -852,7 +849,7 @@ pub(crate) fn register_mod_contents(
             }
             let Ok(id_u16) = u16::try_from(next_id) else {
                 warn!("ids de contenido agotados (u16); el resto del contenido de mods se ignora");
-                break;
+                break 'content_sweep;
             };
             let id = NodeId(id_u16);
             next_id += 1;
@@ -991,6 +988,132 @@ color = "#ff0000"
         let (_, stone) = contents.find_by_name("stone").expect("stone de worldgen");
         assert_ne!(stone.color, [0xff, 0x00, 0x00]);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn register_mod_contents_defaults_pin_lmap_default_hardness() {
+        // Hallazgo QA: la dureza por defecto de un contenido de mod sin
+        // `hardness` declarada (serde default en lmods, 1.0) debe coincidir
+        // con `lmap::DEFAULT_HARDNESS` — lmods no puede depender de lmap
+        // (capas), así que este test (lserver ve los dos) fija la
+        // consistencia: si alguien cambia uno de los dos valores, falla aquí.
+        let dir = std::env::temp_dir().join("lserver-mods-hardness-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("soft")).expect("dir soft");
+        std::fs::write(
+            dir.join("soft/mod.toml"),
+            r##"name = "soft"
+scripts = []
+
+[contents.pillow]
+color = "#ffffff"
+"##,
+        )
+        .expect("write mod.toml");
+
+        let mut contents = ContentDefinitions::new();
+        lworldgen::register_contents(&mut contents).expect("worldgen contents");
+        assert_eq!(
+            register_mod_contents(&mut contents, &dir),
+            1,
+            "pillow registrado"
+        );
+
+        let (_, pillow) = contents.find_by_name("pillow").expect("pillow");
+        assert!(
+            (pillow.hardness - lmap::DEFAULT_HARDNESS).abs() < f32::EPSILON,
+            "hardness por defecto {} debe ser lmap::DEFAULT_HARDNESS {}",
+            pillow.hardness,
+            lmap::DEFAULT_HARDNESS
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn register_mod_contents_accepts_variant_drawtype_names() {
+        // Hallazgo QA: `drawtype` acepta los nombres serde de variante
+        // (PascalCase), no solo el cable snake_case — `"GlasslikeFramed"`
+        // y `"PlantlikeRooted"` parsean (vía `DrawType::from_name`).
+        let dir = std::env::temp_dir().join("lserver-mods-drawtype-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("shapes")).expect("dir shapes");
+        std::fs::write(
+            dir.join("shapes/mod.toml"),
+            r##"name = "shapes"
+scripts = []
+
+[contents.frame]
+color = "#123456"
+drawtype = "GlasslikeFramed"
+
+[contents.root]
+color = "#654321"
+drawtype = "PlantlikeRooted"
+"##,
+        )
+        .expect("write mod.toml");
+
+        let mut contents = ContentDefinitions::new();
+        lworldgen::register_contents(&mut contents).expect("worldgen contents");
+        assert_eq!(register_mod_contents(&mut contents, &dir), 2);
+
+        let (_, frame) = contents.find_by_name("frame").expect("frame");
+        assert_eq!(frame.drawtype, DrawType::GlasslikeFramed);
+        let (_, root) = contents.find_by_name("root").expect("root");
+        assert_eq!(root.drawtype, DrawType::PlantlikeRooted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn register_mod_contents_stops_safely_when_ids_are_exhausted() {
+        // Hallazgo QA (break etiquetado): con el registro lleno hasta el
+        // tope u16, el barrido de contenido de mods se detiene SIN pánico y
+        // sin registrar nada (el `break 'content_sweep` para TODO el
+        // barrido, no solo el manifiesto en curso).
+        let dir = std::env::temp_dir().join("lserver-mods-exhausted-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("aaa")).expect("dir aaa");
+        std::fs::write(
+            dir.join("aaa/mod.toml"),
+            r##"name = "aaa"
+scripts = []
+
+[contents.one]
+color = "#000000"
+"##,
+        )
+        .expect("write aaa");
+        std::fs::create_dir_all(dir.join("bbb")).expect("dir bbb");
+        std::fs::write(
+            dir.join("bbb/mod.toml"),
+            r##"name = "bbb"
+scripts = []
+
+[contents.two]
+color = "#ffffff"
+"##,
+        )
+        .expect("write bbb");
+
+        // Registro lleno: ids 1..=u16::MAX ocupados (el 0 es IGNORE, se
+        // omite a propósito para que el max + 1 desborde u16).
+        let mut contents = ContentDefinitions::new();
+        for id in 1..=u16::MAX {
+            contents
+                .register(
+                    NodeId(id),
+                    ContentDefinition::new(format!("fill_{id}"), "", DrawType::Solid),
+                )
+                .expect("register fill");
+        }
+        assert_eq!(
+            register_mod_contents(&mut contents, &dir),
+            0,
+            "nada registrable"
+        );
+        assert!(contents.find_by_name("one").is_none());
+        assert!(contents.find_by_name("two").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

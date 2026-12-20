@@ -302,30 +302,40 @@ impl TerrainGenerator {
         let base_z = pos.z as i64 * size;
         let sea_level = self.settings.sea_level as i64;
 
-        // Altura del terreno y bioma de cada columna del bloque, cacheados
-        // para no repetir el fBm por cada nodo (`heights[lz][lx]`).
-        let mut heights = [[0i64; MAP_BLOCK_SIZE as usize]; MAP_BLOCK_SIZE as usize];
-        let mut biomes = [[Biome::Plains; MAP_BLOCK_SIZE as usize]; MAP_BLOCK_SIZE as usize];
-        for (lz, row) in heights.iter_mut().enumerate() {
-            for (lx, cell) in row.iter_mut().enumerate() {
-                let wx = base_x + lx as i64;
-                let wz = base_z + lz as i64;
+        // Altura del terreno y bioma de cada columna de la franja cubierta
+        // por el bloque MÁS el margen de `TREE_REACH` (las anclas de árboles
+        // se buscan ahí: un tronco en el bloque vecino puede meter hojas en
+        // este). Todo cacheado en `heights`/`biomes` para calcular el fBm
+        // UNA vez por columna: el bucle de nodos lo lee para las 16×16
+        // interiores y el de árboles para toda la franja (sin el cacheo de
+        // la franja, las 256 columnas interiores se recalculaban dos veces).
+        // Indexación: `[wz - (base_z - TREE_REACH)][wx - (base_x - TREE_REACH)]`.
+        let reach = TREE_REACH as usize;
+        let strip = (MAP_BLOCK_SIZE as usize) + 2 * reach;
+        let mut heights = vec![vec![0i64; strip]; strip];
+        let mut biomes = vec![vec![Biome::Plains; strip]; strip];
+        for (sz, row) in heights.iter_mut().enumerate() {
+            for (sx, cell) in row.iter_mut().enumerate() {
+                let wx = base_x - TREE_REACH + sx as i64;
+                let wz = base_z - TREE_REACH + sz as i64;
                 *cell = self.column_height(wx, wz);
-                biomes[lz][lx] = self.decorations.biome_at(wx, wz);
+                biomes[sz][sx] = self.decorations.biome_at(wx, wz);
             }
         }
 
-        // Ola A2a: anclas de árboles cuya copa puede tocar este bloque. Se
-        // buscan también en el margen de `TREE_REACH` columnas alrededor
-        // (un tronco en el bloque vecino puede meter hojas en este).
+        // Ola A2a: anclas de árboles cuya copa puede tocar este bloque,
+        // leídas del cache de la franja (mismo orden z-major que antes: el
+        // mundo generado es idéntico bit a bit).
         let mut trees: Vec<Tree> = Vec::new();
-        for wz in (base_z - TREE_REACH)..=(base_z + size + TREE_REACH) {
-            for wx in (base_x - TREE_REACH)..=(base_x + size + TREE_REACH) {
-                let biome = self.decorations.biome_at(wx, wz);
+        for sz in 0..strip {
+            for sx in 0..strip {
+                let biome = biomes[sz][sx];
                 if !biome.has_trees() {
                     continue;
                 }
-                let surface = self.column_height(wx, wz);
+                let wx = base_x - TREE_REACH + sx as i64;
+                let wz = base_z - TREE_REACH + sz as i64;
+                let surface = heights[sz][sx];
                 if let Some(tree) = self.decorations.tree_at(wx, wz, surface, biome) {
                     trees.push(tree);
                 }
@@ -337,8 +347,10 @@ impl TerrainGenerator {
             let wy = base_y + ly;
             for lz in 0..size {
                 for lx in 0..size {
-                    let h = heights[lz as usize][lx as usize];
-                    let biome = biomes[lz as usize][lx as usize];
+                    // Columna interior del bloque: índice de la franja
+                    // desplazado por el margen (`reach`).
+                    let h = heights[lz as usize + reach][lx as usize + reach];
+                    let biome = biomes[lz as usize + reach][lx as usize + reach];
                     let wx = base_x + lx;
                     let wz = base_z + lz;
                     let mut content = layer_content(h, wy, sea_level);

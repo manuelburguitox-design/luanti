@@ -44,10 +44,14 @@
 //!
 //! ```lua
 //! return {
-//!     on_init = function() end,            -- ModEvent::Init
-//!     on_shutdown = function() end,        -- ModEvent::Shutdown
-//!     on_reload = function() end,          -- ModEvent::Reload
-//!     on_timer = function(x, y, z) end,    -- ModEvent::Timer { pos }
+//!     on_init = function() end,             -- ModEvent::Init
+//!     on_shutdown = function() end,         -- ModEvent::Shutdown
+//!     on_reload = function() end,           -- ModEvent::Reload
+//!     on_timer = function(x, y, z) end,     -- ModEvent::Timer { pos }
+//!     on_generate = function(x, y, z) end,  -- ModEvent::Generate { pos }
+//!     on_node_change = function(            -- ModEvent::NodeChange { .. }
+//!         x, y, z, old, new, player)
+//!     end,
 //! }
 //! ```
 //!
@@ -55,6 +59,17 @@
 //! también valen). Un handler que no es función hace fallar la carga del mod
 //! (error claro, pronto). Varios scripts del mismo mod pueden definir el
 //! mismo handler: el último gana (se loguea).
+//!
+//! Los argumentos numéricos de los handlers (coords, ids de contenido) llegan
+//! como **números Luau (`f64`)**, no como enteros: en este VM (`luau-vm`
+//! 0.739) el operador `==` es estricto con la etiqueta del valor — los
+//! literales del script (`0`, `8`) se compilan como `NUMBER` (f64) y un
+//! `Value::Integer` de Rust entra como `INTEGER`; etiquetas distintas nunca
+//! son iguales (sin coerción int↔float), así que un argumento `INTEGER`
+//! rompería en silencio todo `x == 3` de los scripts. Verificado en
+//! `luau-vm-0.739.0/src/vm/execute.rs` (`Opcode::JumpIfEq`: `ra.tt() !=
+//! rb.tt()` → no igual, sin rama de coerción). Las coords (`i16`) y los ids
+//! de contenido (`u16`) son exactos en `f64`, no hay pérdida.
 //!
 //! # Sin acceso a disco/red
 //!
@@ -568,7 +583,11 @@ impl LuauInstance {
             .map_err(|error| map_luau_error(&self.mod_name, &context, error))?;
         let result = match args {
             HandlerArgs::None => thread.resume::<()>(()),
-            HandlerArgs::Pos((x, y, z)) => thread.resume::<()>((x, y, z)),
+            // Los numéricos viajan como `f64` (Luau `NUMBER`), no como
+            // enteros: el `==` del VM es estricto con la etiqueta y los
+            // literales de los scripts son `NUMBER` (ver la nota de la
+            // cabecera del módulo). `i16`/`u16` son exactos en `f64`.
+            HandlerArgs::Pos((x, y, z)) => thread.resume::<()>((x as f64, y as f64, z as f64)),
             HandlerArgs::NodeChange {
                 x,
                 y,
@@ -576,13 +595,19 @@ impl LuauInstance {
                 old,
                 new,
                 player,
-            } => thread.resume::<()>((x, y, z, old, new, player)),
+            } => {
+                thread.resume::<()>((x as f64, y as f64, z as f64, old as f64, new as f64, player))
+            }
         };
         result.map_err(|error| map_luau_error(&self.mod_name, &context, error))
     }
 }
 
 /// Argumentos con los que se invoca un handler de evento (ola A2b).
+///
+/// Los campos numéricos son `i64` (ancho del origen: coords `i16`/`i32` y
+/// ids `u16` caben exactos); [`LuauInstance::call_handler`] los convierte a
+/// `f64` al empujarlos a la pila del VM (ver la nota de la cabecera).
 enum HandlerArgs {
     None,
     Pos((i64, i64, i64)),
@@ -598,7 +623,6 @@ enum HandlerArgs {
 
 impl ModInstance for LuauInstance {
     fn dispatch_event(&mut self, event: &ModEvent) -> Result<()> {
-        eprintln!("DBG luau dispatch {} mod={}", event.name(), self.mod_name);
         match event {
             ModEvent::Timer { pos } | ModEvent::Generate { pos } => self.call_handler(
                 event,

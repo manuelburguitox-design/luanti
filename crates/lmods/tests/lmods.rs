@@ -206,6 +206,214 @@ return {
 }
 
 // ---------------------------------------------------------------------------
+// Hooks de generación / cambio de nodo (ola A2b).
+// ---------------------------------------------------------------------------
+
+/// Regresión del bug A2b: en este VM el `==` es estricto con la etiqueta
+/// del valor — los literales de los scripts son `NUMBER` (f64) y un
+/// `Value::Integer` de Rust entra como `INTEGER` —, así que los argumentos
+/// de los handlers deben llegar como `f64`. Si llegaran como enteros, todo
+/// `x == 3` de un script sería falso en silencio y un `host.command`
+/// condicional (p. ej. el `SetNode` de `on_generate` que cava un bloque)
+/// nunca se encolaría. Verificado también full-stack en
+/// `crates/lserver/tests/mods_integration.rs`.
+#[test]
+fn generate_and_node_change_hooks_receive_comparable_numbers() {
+    let dir = temp_mods_dir("hooks-a2b");
+    write_mod(
+        &dir,
+        "hooks",
+        r#"
+name = "hooks"
+capabilities = ["node_edit", "generation", "node_events", "server_log"]
+scripts = ["init.luau"]
+"#,
+        &[(
+            "init.luau",
+            r#"
+return {
+    on_generate = function(bx, by, bz)
+        host.command("log", "GEN " .. tostring(bx) .. "," .. tostring(by) .. "," .. tostring(bz))
+        if bx == 0 and by == 0 and bz == 0 then
+            host.command("set_node", 8, 8, 8, "air")
+        end
+    end,
+    on_node_change = function(x, y, z, old, new, player)
+        if x == 4 and z == 4 then
+            host.command("set_node", 5, 60, 5, "marker")
+            host.command("log", "cambio de " .. player)
+        end
+    end,
+}
+"#,
+        )],
+    );
+
+    let host = Arc::new(TestHost::default());
+    let mut registry = registry(&dir, Arc::clone(&host));
+    assert_eq!(registry.load_all().expect("load_all"), 1);
+
+    // `on_generate` del bloque (0,0,0): la condición `bx == 0 and by == 0
+    // and bz == 0` debe dar true y el SetNode encolarse (además del log).
+    registry
+        .dispatch_event(&ModEvent::Generate { pos: V3S::ZERO })
+        .expect("dispatch Generate");
+    let drained = registry.drain_all_commands();
+    assert_eq!(drained.len(), 2, "log + set_node encolados por on_generate");
+    assert!(matches!(
+        &drained[0].1,
+        ModCommand::Log { message } if message == "GEN 0,0,0"
+    ));
+    assert!(matches!(
+        &drained[1].1,
+        ModCommand::SetNode { pos, content }
+            if *pos == V3S::new(8, 8, 8) && content == "air"
+    ));
+    assert_eq!(drained[1].2, Capability::NodeEdit);
+
+    // Bloque que NO es (0,0,0): solo el log (la condición no aplica).
+    registry
+        .dispatch_event(&ModEvent::Generate {
+            pos: V3S::new(1, 0, 0),
+        })
+        .expect("dispatch Generate");
+    let drained = registry.drain_all_commands();
+    assert_eq!(drained.len(), 1);
+    assert!(matches!(
+        &drained[0].1,
+        ModCommand::Log { message } if message == "GEN 1,0,0"
+    ));
+
+    // `on_node_change` en (4,60,4): el mod reacciona con otro SetNode.
+    registry
+        .dispatch_event(&ModEvent::NodeChange {
+            pos: V3S::new(4, 60, 4),
+            old: 11,
+            new: 12,
+            player: "tester".to_string(),
+        })
+        .expect("dispatch NodeChange");
+    let drained = registry.drain_all_commands();
+    assert_eq!(
+        drained.len(),
+        2,
+        "set_node + log encolados por on_node_change"
+    );
+    assert!(matches!(
+        &drained[0].1,
+        ModCommand::SetNode { pos, content }
+            if *pos == V3S::new(5, 60, 5) && content == "marker"
+    ));
+    assert!(matches!(
+        &drained[1].1,
+        ModCommand::Log { message } if message == "cambio de tester"
+    ));
+
+    // `on_node_change` en otra posición: el mod no reacciona.
+    registry
+        .dispatch_event(&ModEvent::NodeChange {
+            pos: V3S::new(9, 60, 9),
+            old: 10,
+            new: 11,
+            player: "tester".to_string(),
+        })
+        .expect("dispatch NodeChange");
+    assert!(registry.drain_all_commands().is_empty());
+}
+
+/// Ola A2b (filtro por capacidad): `ModRegistry::dispatch_event` solo
+/// despacha `Generate`/`NodeChange` a los mods que declaran `generation`/
+/// `node_events`; los mods sin la capacidad no reciben el evento (su handler
+/// ni se ejecuta).
+#[test]
+fn generate_and_node_change_events_are_filtered_by_capability() {
+    let dir = temp_mods_dir("hooks-cap-filter");
+    // Mod CON las capacidades de los hooks.
+    write_mod(
+        &dir,
+        "listener",
+        r#"
+name = "listener"
+capabilities = ["generation", "node_events", "server_log"]
+scripts = ["init.luau"]
+"#,
+        &[(
+            "init.luau",
+            r#"
+return {
+    on_generate = function()
+        host.command("log", "gen")
+    end,
+    on_node_change = function()
+        host.command("log", "change")
+    end,
+}
+"#,
+        )],
+    );
+    // Mod SIN ninguna de las dos (solo log): no debe recibir ninguno.
+    write_mod(
+        &dir,
+        "bystander",
+        r#"
+name = "bystander"
+capabilities = ["server_log"]
+scripts = ["init.luau"]
+"#,
+        &[(
+            "init.luau",
+            r#"
+return {
+    on_generate = function()
+        host.command("log", "gen")
+    end,
+    on_node_change = function()
+        host.command("log", "change")
+    end,
+}
+"#,
+        )],
+    );
+
+    let host = Arc::new(TestHost::default());
+    let mut registry = registry(&dir, Arc::clone(&host));
+    assert_eq!(registry.load_all().expect("load_all"), 2);
+
+    // Init va a TODOS (sin capacidad requerida): ningún handler de hooks
+    // se ejecuta, pero el evento sí se despacha (sin fallos).
+    registry
+        .dispatch_event(&ModEvent::Init)
+        .expect("dispatch Init");
+    assert!(registry.drain_all_commands().is_empty());
+
+    // Generate: solo el `listener` reacciona.
+    registry
+        .dispatch_event(&ModEvent::Generate { pos: V3S::ZERO })
+        .expect("dispatch Generate");
+    let drained = registry.drain_all_commands();
+    assert_eq!(drained.len(), 1, "solo el mod con `generation` reacciona");
+    assert_eq!(drained[0].0, "listener");
+    assert!(matches!(&drained[0].1, ModCommand::Log { message } if message == "gen"));
+
+    // NodeChange: solo el `listener` reacciona.
+    registry
+        .dispatch_event(&ModEvent::NodeChange {
+            pos: V3S::ZERO,
+            old: 10,
+            new: 11,
+            player: "tester".to_string(),
+        })
+        .expect("dispatch NodeChange");
+    let drained = registry.drain_all_commands();
+    assert_eq!(drained.len(), 1, "solo el mod con `node_events` reacciona");
+    assert_eq!(drained[0].0, "listener");
+    assert!(matches!(
+        &drained[0].1,
+        ModCommand::Log { message } if message == "change"
+    ));
+}
+
+// ---------------------------------------------------------------------------
 // Sandbox: globals peligrosas nil, tables protegidas, print funciona.
 // ---------------------------------------------------------------------------
 

@@ -224,7 +224,14 @@ impl ModRegistry {
         Ok(())
     }
 
-    /// Despacha un evento a TODOS los mods cargados (orden determinista).
+    /// Despacha un evento a los mods cargados (orden determinista), filtrando
+    /// por capacidad cuando el evento la exige (ola A2b).
+    ///
+    /// Según [`ModEvent::required_capability`], `Generate` solo llega a los
+    /// mods con `generation` y `NodeChange` solo a los que declaran
+    /// `node_events` (menos trabajo y menos superficie: un mod sin la
+    /// capacidad no recibe eventos del subsistema). El resto de eventos va a
+    /// todos.
     ///
     /// Política de aislamiento: el fallo de un mod no impide que los demás
     /// reciban el evento ni da de baja al mod fallido. Cada error se loguea;
@@ -235,8 +242,21 @@ impl ModRegistry {
     ///
     /// [`Error::DispatchFailed`] si algún mod falló al manejar el evento.
     pub fn dispatch_event(&mut self, event: &ModEvent) -> Result<()> {
+        let required = event.required_capability();
         let mut failures = Vec::new();
         for (name, loaded) in &mut self.mods {
+            let omitted = match required {
+                Some(capability) => !loaded.manifest().capabilities.contains(&capability),
+                None => false,
+            };
+            if omitted {
+                tracing::debug!(
+                    mod = %name,
+                    event = event.name(),
+                    "evento omitido: el mod no declara la capacidad requerida"
+                );
+                continue;
+            }
             if let Err(error) = loaded.instance.dispatch_event(event) {
                 tracing::error!(mod = %name, %error, "mod failed to handle event");
                 failures.push(format!("{name}: {error}"));

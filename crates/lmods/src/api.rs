@@ -232,6 +232,24 @@ impl ModEvent {
             Self::NodeChange { .. } => "NodeChange",
         }
     }
+
+    /// Capacidad que un mod debe declarar en su manifiesto para recibir
+    /// este evento (ola A2b).
+    ///
+    /// [`ModRegistry::dispatch_event`](crate::ModRegistry::dispatch_event)
+    /// omite a los mods que no la declaran: `Generate` exige
+    /// [`Capability::Generation`] y `NodeChange` exige
+    /// [`Capability::NodeEvents`]. Los eventos de ciclo de vida y de timer
+    /// devuelven `None` (los recibe todo el mundo; su filtrado vive en los
+    /// comandos/consultas que el handler intente encolar).
+    #[must_use]
+    pub fn required_capability(&self) -> Option<Capability> {
+        match self {
+            Self::Generate { .. } => Some(Capability::Generation),
+            Self::NodeChange { .. } => Some(Capability::NodeEvents),
+            Self::Init | Self::Shutdown | Self::Reload | Self::Timer { .. } => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -334,6 +352,33 @@ mod tests {
             }
             .name(),
             "NodeChange"
+        );
+    }
+
+    #[test]
+    fn event_required_capabilities() {
+        // Ola A2b: Generate/NodeChange exigen capacidad declarada; el resto
+        // de eventos los recibe todo mod.
+        assert_eq!(
+            ModEvent::Generate { pos: V3S::ZERO }.required_capability(),
+            Some(Capability::Generation)
+        );
+        assert_eq!(
+            ModEvent::NodeChange {
+                pos: V3S::ZERO,
+                old: 1,
+                new: 2,
+                player: "alice".into(),
+            }
+            .required_capability(),
+            Some(Capability::NodeEvents)
+        );
+        assert_eq!(ModEvent::Init.required_capability(), None);
+        assert_eq!(ModEvent::Shutdown.required_capability(), None);
+        assert_eq!(ModEvent::Reload.required_capability(), None);
+        assert_eq!(
+            ModEvent::Timer { pos: V3S::ZERO }.required_capability(),
+            None
         );
     }
 

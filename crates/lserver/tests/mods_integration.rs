@@ -151,6 +151,40 @@ async fn wait_add_node(client: &mut Client, pos: V3S, content: NodeId) -> ToClie
     }
 }
 
+/// Como [`wait_add_node`], pero tolera OTROS `AddNode` intercalados: los
+/// espera ignorándolos hasta encontrar el de `pos`. Necesario en el test
+/// A2b porque hay dos difusiónes legítimas además de la esperada: el
+/// `AddNode` de la propia edición del jugador (el editor también lo
+/// recibe, ver el test 2) y los `AddNode` de los `SetNode` que encoló
+/// `on_generate` durante el streaming (redundantes con el `BLOCKDATA` del
+/// bloque decorado —el cambio ya viaja en los datos del bloque— pero
+/// inofensivos: el cliente aplica el bloque completo al recibirlo).
+async fn wait_add_node_tolerant(client: &mut Client, pos: V3S, content: NodeId) -> ToClientAddNode {
+    loop {
+        let msg = timeout(IO_TIMEOUT, client.read_message())
+            .await
+            .expect("timeout esperando un mensaje")
+            .expect("lectura (el servidor debe mantener la conexión)");
+        client
+            .apply_message(&msg)
+            .expect("aplicar mensaje al mundo local");
+        match msg {
+            ServerMessage::AddNode(add) if add.pos == pos => {
+                assert_eq!(
+                    NodeId(add.param0),
+                    content,
+                    "ADDNODE con el contenido esperado"
+                );
+                return add;
+            }
+            ServerMessage::Denied(denied) => {
+                panic!("el servidor negó el acceso durante la sesión: {denied:?}");
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Asiért el nodo en el mundo local del cliente (bloque derivado + coords
 /// locales, misma división que `lclient`).
 fn assert_node_in_client_world(client: &Client, pos: V3S, content: NodeId) {
@@ -614,7 +648,9 @@ async fn generation_hooks_and_node_change_events_reach_the_client() {
     }
 
     // Edición del jugador: dispara `on_node_change`, que coloca el marcador
-    // del mod en (5,60,5); el cliente recibe el ADDNODE difundido.
+    // del mod en (5,60,5); el cliente recibe el ADDNODE difundido. Entre
+    // medias pueden llegar ADDNODEs legítimos (el de la propia edición y
+    // los de la decoración de `on_generate`): se esperan tolerándolos.
     client
         .send_edit(V3S::new(4, 60, 4), "stone")
         .await
@@ -624,7 +660,8 @@ async fn generation_hooks_and_node_change_events_reach_the_client() {
         .find_by_name("marker")
         .expect("contenido del mod sincronizado")
         .0;
-    wait_add_node(&mut client, V3S::new(5, 60, 5), marker_id).await;
+    wait_add_node_tolerant(&mut client, V3S::new(5, 60, 5), marker_id).await;
+    assert_node_in_client_world(&client, V3S::new(5, 60, 5), marker_id);
 
     client.close();
     server.stop().await;

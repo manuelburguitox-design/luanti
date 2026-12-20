@@ -107,9 +107,20 @@ impl DrawType {
     /// Parsea desde su nombre de cable (case-insensitive; acepta también los
     /// nombres serde de variante `"Solid"`, `"GlasslikeFramed"`...).
     /// `None` si el nombre es desconocido.
+    ///
+    /// Orden de intento: (1) el nombre con las mayúsculas puestas en
+    /// minúsculas (`"SOLID"`, `"Glasslike"`); (2) si falla, el nombre
+    /// convertido de PascalCase a snake_case (`"GlasslikeFramed"` →
+    /// `"glasslike_framed"`), que es como serde serializa las variantes.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name.to_ascii_lowercase().as_str() {
+        Self::from_wire(name.to_ascii_lowercase().as_str())
+            .or_else(|| Self::from_wire(&pascal_to_snake(name)))
+    }
+
+    /// Nombre de cable (snake_case, minúsculas) → variante.
+    fn from_wire(wire: &str) -> Option<Self> {
+        Some(match wire {
             "solid" => Self::Solid,
             "air" => Self::Air,
             "simple" => Self::Simple,
@@ -130,6 +141,27 @@ impl DrawType {
             _ => return None,
         })
     }
+}
+
+/// Convierte un nombre serde de variante (PascalCase: `"GlasslikeFramed"`)
+/// a snake_case (`"glasslike_framed"`): guion bajo delante de cada
+/// mayúscula que no abre el nombre ni sigue a otra mayúscula.
+fn pascal_to_snake(name: &str) -> String {
+    let mut snake = String::with_capacity(name.len() + 4);
+    let mut previous_upper = false;
+    for ch in name.chars() {
+        if ch.is_ascii_uppercase() {
+            if !snake.is_empty() && !previous_upper {
+                snake.push('_');
+            }
+            previous_upper = true;
+            snake.extend(ch.to_lowercase());
+        } else {
+            previous_upper = false;
+            snake.push(ch);
+        }
+    }
+    snake
 }
 
 /// Definición de las propiedades de un contenido, subset del
@@ -504,5 +536,63 @@ mod tests {
     #[test]
     fn drawtype_default_is_solid() {
         assert_eq!(DrawType::default(), DrawType::Solid);
+    }
+
+    #[test]
+    fn drawtype_from_name_accepts_wire_and_variant_names() {
+        // Nombre de cable exacto.
+        assert_eq!(DrawType::from_name("solid"), Some(DrawType::Solid));
+        assert_eq!(
+            DrawType::from_name("glasslike_framed"),
+            Some(DrawType::GlasslikeFramed)
+        );
+        // Case-insensitive (nombres de cable en mayúsculas).
+        assert_eq!(DrawType::from_name("SOLID"), Some(DrawType::Solid));
+        assert_eq!(
+            DrawType::from_name("GLASSLIKE_FRAMED"),
+            Some(DrawType::GlasslikeFramed)
+        );
+        // Nombres serde de variante (PascalCase), incluido el plurapalabra
+        // que exige la conversión a snake_case.
+        assert_eq!(DrawType::from_name("Solid"), Some(DrawType::Solid));
+        assert_eq!(DrawType::from_name("Glasslike"), Some(DrawType::Glasslike));
+        assert_eq!(
+            DrawType::from_name("GlasslikeFramed"),
+            Some(DrawType::GlasslikeFramed)
+        );
+        assert_eq!(
+            DrawType::from_name("PlantlikeRooted"),
+            Some(DrawType::PlantlikeRooted)
+        );
+        // Desconocidos → None (el llamador degrada con warning).
+        assert_eq!(DrawType::from_name(""), None);
+        assert_eq!(DrawType::from_name("nope"), None);
+        assert_eq!(DrawType::from_name("glasslike framed"), None);
+    }
+
+    #[test]
+    fn drawtype_round_trip_through_as_name() {
+        // Todos los variantes sobreviven al ida y vuelta cable→variante.
+        for drawtype in [
+            DrawType::Solid,
+            DrawType::Air,
+            DrawType::Simple,
+            DrawType::Fluid,
+            DrawType::Flowing,
+            DrawType::Glasslike,
+            DrawType::AllFaces,
+            DrawType::Torchlike,
+            DrawType::Signlike,
+            DrawType::Plantlike,
+            DrawType::Fencelike,
+            DrawType::Raillike,
+            DrawType::Nodebox,
+            DrawType::GlasslikeFramed,
+            DrawType::Firelike,
+            DrawType::Mesh,
+            DrawType::PlantlikeRooted,
+        ] {
+            assert_eq!(DrawType::from_name(drawtype.as_name()), Some(drawtype));
+        }
     }
 }
