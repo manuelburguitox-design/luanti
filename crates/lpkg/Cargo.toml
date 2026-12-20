@@ -1,0 +1,25 @@
+[package]
+name = "lpkg"
+description = "Tienda/descargador de mods dentro del APK: catalogo versionado, transporte HTTP(S), instalacion segura de paquetes y politica de capacidades."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Reutilizamos la validacion de mod.toml (nombre, rutas de scripts, capacidades)
+# de lmods sin arrastrar el backend WASM (default-features = false).
+lmods = { path = "../lmods", default-features = false }
+serde = { workspace = true, features = ["derive"] }
+thiserror = { workspace = true }
+sha2 = { workspace = true }
+# Serializacion JSON del indice del catalogo y del meta de paquetes instalados.
+serde_json = "1"
+# Cliente HTTP(S) bloqueante con TLS (rustls). Se invoca desde hilos bloqueantes
+# de los llamantes (landroid/lserver); no impone async en lpkg.
+ureq = { version = "2", default-features = false, features = ["rustls", "webpki-roots"] }
+# Lectura y validacion segura de archivos zip/lpak.
+zip = "0.6"
+flate2 = "1"
+# Resolucion de rangos de version para dependencias del catalogo.
+semver = "1"
