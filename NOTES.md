@@ -1248,6 +1248,67 @@ determinismo y el paralelismo (rayon) de las fases anteriores:
 - Verificación local: fmt, clippy `-D warnings` y `cargo test --workspace
   --no-fail-fast` → **todos verdes**.
 
+## 2026-12-20 — Ola A2b: hooks on_generate/on_node_change + capacidades (fix del bug de etiquetas de Luau)
+
+Tercera ola de la ruta crítica (API de contenido). `lmods` gana hooks de
+generación y de cambio de nodo, y se cierran los hallazgos QA de las olas
+A1/A2a. Detalle:
+
+- **Capacidades nuevas** (`generation`, `node_events`) y eventos
+  `ModEvent::Generate { pos }` / `ModEvent::NodeChange { pos, old, new,
+  player }` (rama `wip/ola-a2b-hooks`, commits `33ba91a` + `ff4c212`).
+  Handlers Luau: `on_generate(x, y, z)` (posición de BLOQUE) y
+  `on_node_change(x, y, z, old, new, player)`.
+- **EL BUG (causa raíz del test que fallaba en CI):** en `luau-vm` 0.739 el
+  operador `==` es **estricto con la etiqueta del valor** —
+  `Opcode::JumpIfEq` (verificado en
+  `luau-vm-0.739.0/src/vm/execute.rs`): si `ra.tt() != rb.tt()` → no igual,
+  SIN coerción int↔float. Los literales numéricos de los scripts se
+  compilan como `NUMBER` (f64) y un `Value::Integer` de Rust entra como
+  `INTEGER`; así, `bx == 0` en `on_generate` daba **false en silencio** con
+  los argumentos enteros, y el `host.command("set_node", ...)` condicional
+  nunca se encolaba (el cliente veía piedra en (8,8,8) en vez de aire).
+  El mod de ejemplo ya documentaba el quirk hermano: `..` rechaza enteros
+  en tiempo de ejecución. **Fix:** `LuauInstance::call_handler` empuja los
+  argumentos numéricos como `f64` (coords `i16` y ids `u16` son exactos en
+  f64; `tostring(8.0)` = "8", sin decimales). Tests de regresión en
+  `lmods/tests/lmods.rs` (args comparables) y full-stack en
+  `lserver/tests/mods_integration.rs`.
+- **Filtro por capacidad en el despacho:** `ModEvent::required_capability()`
+  (`Generate`→`generation`, `NodeChange`→`node_events`);
+  `ModRegistry::dispatch_event` omite a los mods que no la declaran (menos
+  trabajo y menos superficie). Test con mod `listener` (con capacidades) y
+  `bystander` (sin ellas).
+- **Hallazgo QA `parse_drawtype`:** `DrawType::from_name` ahora acepta
+  también los nombres serde de variante (PascalCase → snake_case:
+  `"GlasslikeFramed"` → `glasslike_framed`), además del cable
+  case-insensitive. La doc ya lo prometía; ahora lo cumple. Test de ida y
+  vuelta para las 17 variantes.
+- **Hallazgo QA breaks etiquetados:** en `register_mod_contents`, los ids
+  agotados (u16) hacían `break` sin etiquetar (solo salía del bucle interno;
+  el externo seguía reintentando manifiestos). Ahora `break 'content_sweep`
+  detiene TODO el barrido. Test con el registro lleno hasta `u16::MAX`.
+- **Hallazgo QA DEFAULT_HARDNESS:** la dureza por defecto vive duplicada
+  (`lmods::manifest::default_hardness` = 1.0 y `lmap::DEFAULT_HARDNESS` =
+  1.0; lmods no puede depender de lmap por capas). Test de integridad en
+  lserver (que ve los dos): un contenido de mod sin `hardness` declarada
+  debe registrar `lmap::DEFAULT_HARDNESS`.
+- **Hallazgo QA cacheo de la franja de árboles:** `generate_block`
+  recalculaba el fBm de las 256 columnas interiores dos veces (una para el
+  cache `heights`/`biomes` y otra en el bucle de anclas de árboles de la
+  franja `TREE_REACH`). Ahora el cache cubre la franja COMPLETA
+  (bloque + margen): el fBm se calcula una vez por columna. Mismo orden
+  z-major → mundo generado idéntico bit a bit (tests de determinismo de
+  A2a en verde).
+- **Test A2b endurecido:** `wait_add_node_tolerant` tolera ADDNODEs
+  legítimos intercalados (el de la propia edición del jugador y los de los
+  `SetNode` que encoló `on_generate` durante el streaming — redundantes con
+  el BLOCKDATA del bloque decorado pero inofensivos).
+- Quitados los `eprintln!("DBG ...")` de depuración (lmods/luau.rs,
+  lserver/mods.rs).
+- Verificación local: fmt, clippy `-D warnings` (lmap, lmods, lworldgen,
+  lserver) y `cargo test --workspace --no-fail-fast` → **todos verdes**.
+
 ## Flujo de compilación (decisión del propietario, 2026-12-17)
 
 Modo elegido para los agentes de implementación (a partir de la ola 2 de la
