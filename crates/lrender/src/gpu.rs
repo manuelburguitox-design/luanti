@@ -689,8 +689,11 @@ struct PostprocessVertexOutput {
 fn vs_main(@builtin(vertex_index) vertex_index: u32) -> PostprocessVertexOutput {
     var out: PostprocessVertexOutput;
     // Quad de pantalla completa: triángulo de 3 vértices en clip space.
+    // `& 1` (literal i32): WGSL NO permite mezclar `i32 & u32` en `&`
+    // (`InvalidBinaryOperandTypes`), el bug que el Gate 2 cazó con un
+    // `Validation Error` por frame.
     let x = f32(i32(vertex_index) - 1);
-    let y = f32((i32(vertex_index) & 1u) * 2 - 1);
+    let y = f32((i32(vertex_index) & 1) * 2 - 1);
     out.clip_position = vec4<f32>(x, y, 0.0, 1.0);
     // UV con origen arriba-izquierda (convención de la surface wgpu).
     out.uv = vec2<f32>((x + 1.0) / 2.0, (1.0 - y) / 2.0);
@@ -1780,6 +1783,21 @@ fn create_depth(
 mod tests {
     use super::*;
     use crate::camera::Camera;
+
+    #[test]
+    fn internal_postprocess_wgsl_passes_naga_validation() {
+        // El `Validation Error` por frame del Gate 2 venía de WGSL interno
+        // inválido (mezclar `i32 & u32` en el vertex shader; structs vacíos
+        // en el fragment). Validar con el validador COMPLETO de naga en el
+        // build de host evita que este tipo de bug llegue al emulador.
+        lshader::validate_full(POSTPROCESS_VERTEX_WGSL, &lshader::ShaderLimits::default())
+            .expect("vertex WGSL de post-proceso válido para naga");
+        lshader::validate_full(
+            POSTPROCESS_PASSTHROUGH_WGSL,
+            &lshader::ShaderLimits::default(),
+        )
+        .expect("passthrough WGSL de post-proceso válido para naga");
+    }
 
     /// Lee un `f32` LE en `offset` de `bytes` (helper de tests).
     fn f32_at(bytes: &[u8], offset: usize) -> f32 {
