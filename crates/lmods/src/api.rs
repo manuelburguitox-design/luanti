@@ -314,6 +314,17 @@ pub enum ModCommand {
         /// Nombre del clima.
         weather: String,
     },
+    // -- Fase 14: ítems, herramientas, armaduras, comida --
+    /// Registra un ítem en el registro del servidor (nombre, tipo, stack_max,
+    /// grupo, definición dedicada). Capability: [`Capability::NodeEdit`]
+    /// (reusa la puerta de edición de mundo: registrar ítems afecta al mundo).
+    RegisterItem {
+        /// Definición del ítem a registrar.
+        def: litems::ItemDef,
+    },
+    /// Placeholder para mantener el enum exhaustivo en hosts que no usan
+    /// ítems directamente.
+    _ItemPlaceholder,
 }
 
 /// Consulta síncrona de solo lectura sobre el mundo.
@@ -352,6 +363,9 @@ impl ModCommand {
             Self::SetNodeMetadata { .. }
             | Self::RemoveNodeMetadata { .. }
             | Self::SetWeather { .. } => Capability::NodeMetadata,
+            // Fase 14: ítems
+            Self::RegisterItem { .. } => Capability::NodeEdit,
+            Self::_ItemPlaceholder => Capability::NodeEdit,
         }
     }
 }
@@ -441,6 +455,12 @@ pub enum ModQuery {
     /// Lee el clima actual del mundo. No requiere capacidad (información
     /// pública).
     GetWeather,
+    // -- Fase 14: ítems --
+    /// Lee la definición de un ítem por nombre. No requiere capacidad.
+    GetItem {
+        /// Nombre del ítem consultado.
+        name: String,
+    },
 }
 
 impl ModQuery {
@@ -450,7 +470,7 @@ impl ModQuery {
     /// pública del reloj y no requiere capacidad; `GetInventory` requiere
     /// [`Capability::Inventory`]; `GetEntity` requiere [`Capability::Entities`];
     /// `GetNodeMetadata` requiere [`Capability::NodeMetadata`]; `GetWeather`
-    /// es pública.
+    /// es pública; `GetItem` es pública.
     pub fn capability(&self) -> Option<Capability> {
         match self {
             Self::GetNode { .. } => Some(Capability::NodeRead),
@@ -459,6 +479,7 @@ impl ModQuery {
             Self::GetEntity { .. } => Some(Capability::Entities),
             Self::GetNodeMetadata { .. } => Some(Capability::NodeMetadata),
             Self::GetWeather => None,
+            Self::GetItem { .. } => None,
         }
     }
 }
@@ -506,6 +527,11 @@ pub enum ModQueryResult {
     NodeMetadata(Option<String>),
     /// Clima actual del mundo (resultado de [`ModQuery::GetWeather`], Fase 13).
     Weather(String),
+    /// Definición de un ítem (resultado de [`ModQuery::GetItem`], Fase 14).
+    Item(Box<litems::ItemDef>),
+    /// Drop de un nodo (resultado de consulta de drop, Fase 14): `None` si el
+    /// nodo no suelta nada.
+    ItemDrop(Option<litems::NodeDrop>),
     /// El mod no tiene la capacidad requerida por la consulta.
     ///
     /// Se loguea; el script que consultó vía `host.query` recibe `nil`.

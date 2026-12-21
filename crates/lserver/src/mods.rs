@@ -726,6 +726,24 @@ impl ModHostAccess for ServerHost {
                         .push(event);
                 }
             }
+            // Fase 14: ítems — registrar un ítem.
+            ModCommand::RegisterItem { def } => {
+                let mut reg = self.inner.item_registry.lock().unwrap_or_else(|e| e.into_inner());
+                match reg.register(def) {
+                    Ok(id) => debug!(
+                        mod = mod_name,
+                        item = %def.name,
+                        ?id,
+                        "ítem registrado por mod"
+                    ),
+                    Err(err) => warn!(
+                        mod = mod_name,
+                        item = %def.name,
+                        %err,
+                        "registro de ítem rechazado"
+                    ),
+                }
+            }
             // Ola A4: Capa visual 2. Todos los comandos visuales ya se
             // aplicaron arriba con `VisualState::apply`; estas variantes
             // existen aquí solo para que el match sea exhaustivo.
@@ -773,6 +791,15 @@ impl ModHostAccess for ServerHost {
             }
             ModQuery::GetWeather => {
                 ModQueryResult::Weather(self.inner.weather.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            }
+            // Fase 14: ítems — consulta de definición.
+            ModQuery::GetItem { name } => {
+                ModQueryResult::Item(Box::new(
+                    self.inner.item_registry.lock().unwrap_or_else(|e| e.into_inner())
+                        .get_by_name(&name)
+                        .cloned()
+                        .unwrap_or_else(|| litems::ItemDef::new(&name, "ítem desconocido")),
+                ))
             }
         };
         // Traza de auditoría de las consultas síncronas de los mods.

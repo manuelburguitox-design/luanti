@@ -27,6 +27,10 @@ wasmtime = { workspace = true, optional = true }
 
 
 
+# Ítems (Fase 14, ola A5): definiciones de ítems, herramientas, armaduras,
+# comida, combustible, líquidos y drops. Usado en ModCommand/ModQuery/ModQueryResult.
+litems = { path = "../litems" }
+
 # Capa Visual 2 (fase 7): texturas, modelos, partículas, UI, cámaras
 ltextures = { path = "../ltextures" }
 lmodels = { path = "../lmodels" }
