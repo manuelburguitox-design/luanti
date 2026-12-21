@@ -905,7 +905,10 @@ impl<'s> Renderer<'s> {
         // Se instala INMEDIATAMENTE tras request_device (antes de crear
         // cualquier recurso) para cubrir todo el ciclo de vida del device.
         device.on_uncaptured_error(std::sync::Arc::new(|err: wgpu::Error| {
-            tracing::error!("wgpu error (no fatal; logueado, no pánico): {err}");
+            // El `Display` de `wgpu::Error` solo trae la clase ("Validation
+            // Error"); el `Debug` trae el mensaje concreto y la cadena de
+            // fuentes, imprescindible para diagnosticar en logcat.
+            tracing::error!("wgpu error (no fatal; logueado, no pánico): {err}; detalle: {err:?}");
         }));
 
         let config = surface
@@ -1131,6 +1134,15 @@ impl<'s> Renderer<'s> {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // Ceros iniciales: un uniform buffer sin escribir es indefinido para
+        // los efectos que lo lean (el passthrough no lo usa, pero los
+        // efectos curados/DSL sí pueden leerlo antes del primer
+        // `set_postprocess_uniforms`).
+        queue.write_buffer(
+            &postprocess_uniform_buffer,
+            0,
+            &vec![0u8; POSTPROCESS_UNIFORM_BYTES as usize],
+        );
 
         // Bind group inicial (sin efecto: uniforme de ceros, escena +
         // sampler). El uniforme se rellena al activar un efecto.
