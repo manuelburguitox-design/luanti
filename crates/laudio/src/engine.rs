@@ -189,18 +189,21 @@ impl AudioEngine {
 
     /// Detiene una instancia de sonido por id.
     ///
-    /// Devuelve `false` si el id no existe.
+    /// Devuelve `true` si la instancia estaba activa y se detuvo; `false`
+    /// si el id no existe o la instancia ya estaba detenida/terminada.
     pub fn stop(&mut self, id: SoundInstanceId) -> bool {
-        if let Some(inst) = self.instances.get_mut(&id) {
-            inst.playing = false;
-            inst.finished = true;
-            if self.current_music == Some(id) {
-                self.current_music = None;
-            }
-            true
-        } else {
-            false
+        let Some(inst) = self.instances.get_mut(&id) else {
+            return false;
+        };
+        if inst.finished || !inst.playing {
+            return false;
         }
+        inst.playing = false;
+        inst.finished = true;
+        if self.current_music == Some(id) {
+            self.current_music = None;
+        }
+        true
     }
 
     /// Detiene todos los sonidos (instancias y música).

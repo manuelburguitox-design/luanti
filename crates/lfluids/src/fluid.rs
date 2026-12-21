@@ -50,12 +50,20 @@ impl Default for FluidDef {
 
 impl FluidDef {
     /// Crea un fluido con tipo y viscosidad.
+    ///
+    /// El daño por contacto por defecto es 0 para el agua, 4 para la lava
+    /// y 6 para el magma (los fluidos que dañan al contacto).
     #[must_use]
     pub fn new(fluid_type: FluidType, viscosity: f32) -> Self {
+        let contact_damage = match fluid_type {
+            FluidType::Water => 0,
+            FluidType::Lava => 4,
+            FluidType::Magma => 6,
+        };
         Self {
             fluid_type,
             viscosity,
-            contact_damage: 0,
+            contact_damage,
             is_source: true,
             max_flow_distance: 7,
         }
@@ -194,12 +202,53 @@ impl FluidSystem {
         let mut result = FluidSimulationResult::default();
         let mut new_states = std::collections::HashMap::new();
 
-        // Primero: aplicar gravedad y propagación a todos los fluidos.
+        // Primero: aplicar interacción agua-lava, gravedad y propagación.
         for (pos, state) in self.fluids.iter() {
             let def = match self.definitions.get(&state.fluid_type) {
                 Some(d) => d,
                 None => continue,
             };
+
+            let neighbors = [
+                V3S::new(pos.x - 1, pos.y, pos.z),
+                V3S::new(pos.x + 1, pos.y, pos.z),
+                V3S::new(pos.x, pos.y, pos.z - 1),
+                V3S::new(pos.x, pos.y, pos.z + 1),
+            ];
+
+            // Interacción agua-lava: si hay lava adyacente y este es agua,
+            // o viceversa, formar obsidiana (ambos nodos se solidifican y
+            // dejan de ser fluido). Se comprueba ANTES de la gravedad para
+            // que el agua/lava que va a caer también reaccione.
+            let mut forms_obsidian = false;
+            for neighbor in neighbors {
+                if let Some(neighbor_state) = self.fluids.get(&neighbor) {
+                    if let Some(neighbor_def) = self.definitions.get(&neighbor_state.fluid_type) {
+                        if (def.is_water() && neighbor_def.is_lava())
+                            || (def.is_lava() && neighbor_def.is_water())
+                        {
+                            forms_obsidian = true;
+                            if !result.obsidian_formed.contains(pos) {
+                                result.obsidian_formed.push(*pos);
+                            }
+                            if !result.obsidian_formed.contains(&neighbor) {
+                                result.obsidian_formed.push(neighbor);
+                            }
+                        }
+                    }
+                }
+            }
+            if forms_obsidian {
+                new_states.insert(
+                    *pos,
+                    FluidState {
+                        fluid_type: state.fluid_type,
+                        level: 0,
+                        flow_direction: None,
+                    },
+                );
+                continue;
+            }
 
             // Gravedad: el fluido cae hacia abajo si hay aire debajo.
             let below = V3S::new(pos.x, pos.y - 1, pos.z);
@@ -225,13 +274,6 @@ impl FluidSystem {
             }
 
             // Propagación lateral: extender hacia los lados si hay espacio.
-            let neighbors = [
-                V3S::new(pos.x - 1, pos.y, pos.z),
-                V3S::new(pos.x + 1, pos.y, pos.z),
-                V3S::new(pos.x, pos.y, pos.z - 1),
-                V3S::new(pos.x, pos.y, pos.z + 1),
-            ];
-
             for neighbor in neighbors {
                 if !self.fluids.contains_key(&neighbor) && state.level > 0 && state.level < 8 {
                     new_states.insert(
@@ -242,21 +284,6 @@ impl FluidSystem {
                             flow_direction: Some(self::direction_to(pos, &neighbor)),
                         },
                     );
-                }
-            }
-
-            // Interacción agua-lava: si hay lava adyacente y este es agua,
-            // o viceversa, formar obsidiana.
-            for neighbor in neighbors {
-                if let Some(neighbor_state) = self.fluids.get(&neighbor) {
-                    if let Some(neighbor_def) = self.definitions.get(&neighbor_state.fluid_type) {
-                        if (def.is_water() && neighbor_def.is_lava())
-                            || (def.is_lava() && neighbor_def.is_water())
-                        {
-                            result.obsidian_formed.push(*pos);
-                            result.obsidian_formed.push(neighbor);
-                        }
-                    }
                 }
             }
 
