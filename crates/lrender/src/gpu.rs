@@ -1114,39 +1114,37 @@ impl<'s> Renderer<'s> {
                 ],
             });
 
-        let postprocess_uniform_buffer =
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("postprocess-uniforms"),
-                size: POSTPROCESS_UNIFORM_BYTES,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+        let postprocess_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("postprocess-uniforms"),
+            size: POSTPROCESS_UNIFORM_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         // Bind group inicial (sin efecto: uniforme de ceros, escena +
         // sampler). El uniforme se rellena al activar un efecto.
-        let postprocess_bind_group =
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("postprocess-bind-group"),
-                layout: &postprocess_bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &postprocess_uniform_buffer,
-                            offset: 0,
-                            size: None,
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&scene_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&postprocess_sampler),
-                    },
-                ],
-            });
+        let postprocess_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("postprocess-bind-group"),
+            layout: &postprocess_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &postprocess_uniform_buffer,
+                        offset: 0,
+                        size: None,
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&scene_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&postprocess_sampler),
+                },
+            ],
+        });
 
         // Pipeline de post-proceso por defecto (passthrough: copia la escena
         // sin modificarla). Siempre hay un pipeline de post-proceso para que
@@ -1155,57 +1153,51 @@ impl<'s> Renderer<'s> {
             label: Some("postprocess-passthrough-shader"),
             source: wgpu::ShaderSource::Wgsl(POSTPROCESS_PASSTHROUGH_WGSL.into()),
         });
-        let pp_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("postprocess-passthrough-layout"),
-                bind_group_layouts: &[Some(&postprocess_bind_group_layout)],
-                immediate_size: 0,
-            });
-        let pp_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("postprocess-passthrough-pipeline"),
-                layout: Some(&pp_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &device.create_shader_module(
-                        wgpu::ShaderModuleDescriptor {
-                            label: Some("postprocess-vertex-shader"),
-                            source: wgpu::ShaderSource::Wgsl(
-                                POSTPROCESS_VERTEX_WGSL.into(),
-                            ),
-                        },
-                    ),
-                    entry_point: Some("vs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState {
-                    count: 1,
-                    mask: u64::MAX,
-                    alpha_to_coverage_enabled: false,
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &pp_shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: config.format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+        let pp_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("postprocess-passthrough-layout"),
+            bind_group_layouts: &[Some(&postprocess_bind_group_layout)],
+            immediate_size: 0,
+        });
+        let pp_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("postprocess-passthrough-pipeline"),
+            layout: Some(&pp_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("postprocess-vertex-shader"),
+                    source: wgpu::ShaderSource::Wgsl(POSTPROCESS_VERTEX_WGSL.into()),
                 }),
-                multiview_mask: None,
-                cache: None,
-            });
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: u64::MAX,
+                alpha_to_coverage_enabled: false,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &pp_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
 
         tracing::info!(
             width,
@@ -1278,30 +1270,28 @@ impl<'s> Renderer<'s> {
 
         // Recrear el bind group de post-proceso (la vista cambió de tamaño).
         // El uniforme y el sampler se reutilizan.
-        let postprocess_bind_group =
-            self.device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("postprocess-bind-group"),
-                    layout: &self.postprocess_bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &self.postprocess_uniform_buffer,
-                                offset: 0,
-                                size: None,
-                            }),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&scene_view_for_bg),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Sampler(&self.postprocess_sampler),
-                        },
-                    ],
-                });
+        let postprocess_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("postprocess-bind-group"),
+            layout: &self.postprocess_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.postprocess_uniform_buffer,
+                        offset: 0,
+                        size: None,
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&scene_view_for_bg),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.postprocess_sampler),
+                },
+            ],
+        });
         self.postprocess_bind_group = Some(postprocess_bind_group);
     }
 
@@ -1372,19 +1362,18 @@ impl<'s> Renderer<'s> {
                 immediate_size: 0,
             });
 
-        let pipeline = self.device.create_render_pipeline(
-            &wgpu::RenderPipelineDescriptor {
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("postprocess-pipeline"),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
-                    module: &self.device.create_shader_module(
-                        wgpu::ShaderModuleDescriptor {
+                    module: &self
+                        .device
+                        .create_shader_module(wgpu::ShaderModuleDescriptor {
                             label: Some("postprocess-vertex-shader"),
-                            source: wgpu::ShaderSource::Wgsl(
-                                POSTPROCESS_VERTEX_WGSL.into(),
-                            ),
-                        },
-                    ),
+                            source: wgpu::ShaderSource::Wgsl(POSTPROCESS_VERTEX_WGSL.into()),
+                        }),
                     entry_point: Some("vs_main"),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     buffers: &[],
@@ -1416,8 +1405,7 @@ impl<'s> Renderer<'s> {
                 }),
                 multiview_mask: None,
                 cache: None,
-            },
-        );
+            });
 
         // Uniforme por defecto (ceros); el host puede sobrescribirlo luego
         // con `set_postprocess_uniforms`. Ceros es seguro: la mayoría de los
@@ -1581,25 +1569,22 @@ impl<'s> Renderer<'s> {
             // surface. Quad de pantalla completa sin vertex buffer: el vertex
             // shader genera las UVs desde `vertex_index`.
             {
-                let mut pp_pass =
-                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("postprocess"),
-                        color_attachments: &[Some(
-                            wgpu::RenderPassColorAttachment {
-                                view: &view,
-                                depth_slice: None,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(clear),
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            },
-                        )],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
+                let mut pp_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("postprocess"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(clear),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
                 pp_pass.set_pipeline(
                     self.postprocess_pipeline
                         .as_ref()
