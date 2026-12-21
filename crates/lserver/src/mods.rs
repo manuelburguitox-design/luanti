@@ -729,16 +729,17 @@ impl ModHostAccess for ServerHost {
             // Fase 14: ítems — registrar un ítem.
             ModCommand::RegisterItem { def } => {
                 let mut reg = self.inner.item_registry.lock().unwrap_or_else(|e| e.into_inner());
+                let name = def.name.clone();
                 match reg.register(def) {
                     Ok(id) => debug!(
                         mod = mod_name,
-                        item = %def.name,
+                        item = %name,
                         ?id,
                         "ítem registrado por mod"
                     ),
                     Err(err) => warn!(
                         mod = mod_name,
-                        item = %def.name,
+                        item = %name,
                         %err,
                         "registro de ítem rechazado"
                     ),
@@ -759,7 +760,8 @@ impl ModHostAccess for ServerHost {
             | ModCommand::SpawnEmitter { .. }
             | ModCommand::RemoveEmitter { .. }
             | ModCommand::OpenForm { .. }
-            | ModCommand::CloseForm { .. } => {}
+            | ModCommand::CloseForm { .. }
+            | ModCommand::_ItemPlaceholder => {}
         }
         Ok(())
     }
@@ -787,7 +789,7 @@ impl ModHostAccess for ServerHost {
             // Fase 13: metadatos de nodo y clima.
             ModQuery::GetNodeMetadata { pos, key } => {
                 let map = lock_map(&self.inner.map);
-                ModQueryResult::NodeMetadata(map.get_metadata(pos, &key))
+                ModQueryResult::NodeMetadata(map.get_metadata(*pos, &key))
             }
             ModQuery::GetWeather => {
                 ModQueryResult::Weather(self.inner.weather.lock().unwrap_or_else(|e| e.into_inner()).clone())
@@ -796,10 +798,14 @@ impl ModHostAccess for ServerHost {
             ModQuery::GetItem { name } => {
                 ModQueryResult::Item(Box::new(
                     self.inner.item_registry.lock().unwrap_or_else(|e| e.into_inner())
-                        .get_by_name(&name)
+                        .get_by_name(name.as_str())
                         .cloned()
-                        .unwrap_or_else(|| litems::ItemDef::new(&name, "ítem desconocido")),
+                        .unwrap_or_else(|| litems::ItemDef::new(name, "ítem desconocido")),
                 ))
+            }
+            // Fase 16: versión de API.
+            ModQuery::GetApiVersion => {
+                ModQueryResult::ApiVersion(lcore::API_VERSION)
             }
         };
         // Traza de auditoría de las consultas síncronas de los mods.
@@ -1179,9 +1185,8 @@ fn drain_and_execute(registry: &mut ModRegistry, host: &ServerHost) {
     }
     // Fase 13: despacha eventos pendientes de metadatos de nodo y clima
     // acumulados por `execute_command`.
-    let pending = lock_shared("eventos pendientes", &host.pending_events);
+    let mut pending = lock_shared("eventos pendientes", &host.pending_events);
     let pending: Vec<ModEvent> = pending.drain(..).collect();
-    drop(pending);
     for event in &pending {
         if let Err(err) = registry.dispatch_event(event) {
             warn!(?event, %err, "errores despachando evento de fase 13");

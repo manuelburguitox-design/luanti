@@ -15,7 +15,9 @@ pub enum LiquidType {
 }
 
 /// Definición de líquido: tipo y propiedades de flujo.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// No deriva `Eq` porque contiene `flow_speed: f32` que no implementa `Eq`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LiquidDef {
     /// Tipo de líquido.
     pub liquid_type: LiquidType,

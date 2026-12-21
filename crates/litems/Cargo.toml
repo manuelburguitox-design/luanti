@@ -8,6 +8,5 @@ repository.workspace = true
 
 [dependencies]
 lcore = { path = "../lcore" }
-lmap = { path = "../lmap" }
 serde = { workspace = true }
 thiserror = { workspace = true }

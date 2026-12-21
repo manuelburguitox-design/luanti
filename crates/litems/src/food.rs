@@ -6,7 +6,9 @@
 use serde::{Deserialize, Serialize};
 
 /// Definición de comida: valores de hambre y saturación.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// No deriva `Eq` porque contiene `saturation: f32` que no implementa `Eq`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FoodDef {
     /// Puntos de hambre restaurados al comer (1..=20 típicamente).
     pub hunger: u16,

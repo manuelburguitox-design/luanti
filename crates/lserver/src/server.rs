@@ -2429,6 +2429,7 @@ fn build_hello(config: &ServerConfig, client: &ToServerInit, proto_version: u16)
         // diferidos (NOTES.md).
         auth_methods: AUTH_MECHANISM_NONE,
         legacy_player_name_casing: client.player_name.clone(),
+        api_version: lcore::API_VERSION,
     }
 }
 

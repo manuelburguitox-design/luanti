@@ -7,9 +7,10 @@
 use serde::{Deserialize, Serialize};
 
 /// Tipo de herramienta: determina qué grupos de nodo puede cavar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ToolType {
     /// Pico: cavar piedra, mineral, obsidiana…
+    #[default]
     Pickaxe,
     /// Pala: cavar tierra, arena, grava, nieve…
     Shovel,
@@ -22,7 +23,9 @@ pub enum ToolType {
 }
 
 /// Definición de herramienta: daño, durabilidad y grupos cavables.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// No deriva `Eq` porque contiene `dig_speed: f32` que no implementa `Eq`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolDef {
     /// Tipo de herramienta.
     pub tool_type: ToolType,

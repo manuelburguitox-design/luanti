@@ -8,19 +8,23 @@
 
 use std::collections::BTreeMap;
 
-use lcore::NodeId;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::armor::ArmorDef;
 use crate::food::FoodDef;
 use crate::fuel::FuelDef;
-use crate::liquid::LiquidDef;
 use crate::tool::ToolDef;
 
 /// Identificador de ítem (nombre único en el registro).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ItemId(pub u16);
+
+impl std::fmt::Display for ItemId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
 
 impl ItemId {
     /// Nuevo id desde un número.
@@ -37,9 +41,10 @@ impl ItemId {
 }
 
 /// Tipo de ítem: determina qué definición dedicada lleva.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ItemType {
     /// Ítem genérico (piedra, tierra, madera cruda…).
+    #[default]
     Raw,
     /// Herramienta (pico, pala, hacha, espada…). Ver [`ToolDef`].
     Tool,
@@ -57,7 +62,10 @@ pub enum ItemType {
 }
 
 /// Definición de un ítem: propiedades compartidas por todos los tipos.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// No deriva `Eq` porque contiene `f32` (velocidad de cavado de herramientas,
+/// etc.) que no implementa `Eq`. Usa [`PartialEq`] para comparaciones.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ItemDef {
     /// Nombre único del ítem (p. ej. `"default:wood"`, `"default:stone"`).
     pub name: String,
@@ -101,7 +109,7 @@ impl ItemDef {
         Self {
             name: name.into(),
             description: description.into(),
-            stack_max: default_stack_max(),
+            stack_max: 99,
             group: String::new(),
             item_type: ItemType::Raw,
             tool: None,
@@ -109,11 +117,6 @@ impl ItemDef {
             food: None,
             fuel: None,
         }
-    }
-
-    /// Stack máximo por defecto (99, como `ItemDefinition::reset` upstream).
-    fn default_stack_max() -> u16 {
-        99
     }
 
     /// ¿Es el ítem una herramienta?
@@ -190,7 +193,10 @@ pub enum ItemRegistryError {
 ///
 /// Los ids se asignan secuencialmente al registrar. La iteración es
 /// determinista (orden de registro) gracias a `BTreeMap` por nombre.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// No deriva `Eq` porque `ItemDef` contiene `f32` (velocidad de cavado de
+/// herramientas) que no implementa `Eq`.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ItemRegistry {
     /// Nombre → id.
     by_name: BTreeMap<String, ItemId>,
@@ -271,8 +277,8 @@ impl ItemRegistry {
 
     /// Lista todas las definiciones en orden de registro.
     #[must_use]
-    pub defs(&self) -> Vec<&ItemDef> {
-        self.ids().iter().filter_map(|id| self.by_id.get(*id)).collect()
+    pub fn defs(&self) -> Vec<&ItemDef> {
+        self.ids().iter().filter_map(|id| self.by_id.get(id)).collect()
     }
 }
 

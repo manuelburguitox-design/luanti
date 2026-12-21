@@ -371,46 +371,6 @@ impl ModCommand {
 }
 
 /// Consulta síncrona de solo lectura sobre el mundo.
-impl ModCommand {
-    /// Capacidad que el mod necesita para ejecutar este comando.
-    ///
-    /// El runtime la empareja con el comando al encolarlo
-    /// (`drain_commands` devuelve `(ModCommand, Capability)`) para que el
-    /// servidor pueda revalidarla antes de aplicar la orden.
-    pub fn capability(&self) -> Capability {
-        match self {
-            Self::SetNode { .. } => Capability::NodeEdit,
-            Self::Chat { .. } => Capability::Chat,
-            Self::Log { .. } => Capability::ServerLog,
-            Self::ScheduleTimer { .. } => Capability::Timers,
-            Self::InventoryAdd { .. } | Self::InventoryRemove { .. } => Capability::Inventory,
-            Self::Craft { .. } => Capability::Craft,
-            Self::SetPhysics { .. } => Capability::Physics,
-            Self::SpawnEntity { .. }
-            | Self::RemoveEntity { .. }
-            | Self::TeleportEntity { .. }
-            | Self::SetEntityVelocity { .. }
-            | Self::DamageEntity { .. } => Capability::Entities,
-            Self::RegisterEngineHook { .. } => Capability::EngineHooks,
-            // Ola A4: capa visual 2
-            Self::SetTexturePack { .. } => Capability::TexturePacks,
-            Self::SetModel { .. } => Capability::Models,
-            Self::SetParticlePack { .. } => Capability::Particles,
-            Self::SetUiForm { .. } => Capability::Ui,
-            Self::CreateCamera { .. } => Capability::Camera,
-            Self::UpdateCamera { .. } => Capability::Camera,
-            Self::BindCameraToEntity { .. } => Capability::Camera,
-            Self::RegisterCameraSequence { .. } => Capability::Camera,
-            Self::StartCameraSequence { .. } => Capability::Camera,
-            Self::SpawnEmitter { .. } => Capability::Particles,
-            Self::RemoveEmitter { .. } => Capability::Particles,
-            Self::OpenForm { .. } => Capability::Ui,
-            Self::CloseForm { .. } => Capability::Ui,
-        }
-    }
-}
-
-/// Consulta síncrona de solo lectura sobre el mundo.
 ///
 /// A diferencia de los comandos, las consultas se responden al momento
 /// (vía [`ModHostAccess::query`](crate::runtime::ModHostAccess::query)) con
@@ -461,6 +421,10 @@ pub enum ModQuery {
         /// Nombre del ítem consultado.
         name: String,
     },
+    // -- Fase 16: versión de API --
+    /// Lee la versión de la API del motor (Fase 16). No requiere capacidad;
+    /// es información pública para que los mods verifiquen compatibilidad.
+    GetApiVersion,
 }
 
 impl ModQuery {
@@ -470,7 +434,7 @@ impl ModQuery {
     /// pública del reloj y no requiere capacidad; `GetInventory` requiere
     /// [`Capability::Inventory`]; `GetEntity` requiere [`Capability::Entities`];
     /// `GetNodeMetadata` requiere [`Capability::NodeMetadata`]; `GetWeather`
-    /// es pública; `GetItem` es pública.
+    /// es pública; `GetItem` es pública; `GetApiVersion` es pública.
     pub fn capability(&self) -> Option<Capability> {
         match self {
             Self::GetNode { .. } => Some(Capability::NodeRead),
@@ -480,6 +444,7 @@ impl ModQuery {
             Self::GetNodeMetadata { .. } => Some(Capability::NodeMetadata),
             Self::GetWeather => None,
             Self::GetItem { .. } => None,
+            Self::GetApiVersion => None,
         }
     }
 }
@@ -532,6 +497,10 @@ pub enum ModQueryResult {
     /// Drop de un nodo (resultado de consulta de drop, Fase 14): `None` si el
     /// nodo no suelta nada.
     ItemDrop(Option<litems::NodeDrop>),
+    /// Fase 16: versión de la API del motor (resultado de
+    /// [`ModQuery::GetApiVersion`]). Los mods la usan para verificar
+    /// compatibilidad con el servidor.
+    ApiVersion(u32),
     /// El mod no tiene la capacidad requerida por la consulta.
     ///
     /// Se loguea; el script que consultó vía `host.query` recibe `nil`.

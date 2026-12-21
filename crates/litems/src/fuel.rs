@@ -6,18 +6,10 @@
 use serde::{Deserialize, Serialize};
 
 /// Definición de combustible: segundos de quemado por unidad.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FuelDef {
     /// Segundos que arde una unidad de este combustible.
     pub burn_time_secs: u32,
-}
-
-impl Default for FuelDef {
-    fn default() -> Self {
-        Self {
-            burn_time_secs: 0,
-        }
-    }
 }
 
 impl FuelDef {

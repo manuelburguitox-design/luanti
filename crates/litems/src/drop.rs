@@ -6,7 +6,9 @@
 use serde::{Deserialize, Serialize};
 
 /// Definición de drop de nodo: ítem soltado al cavar.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// No deriva `Eq` porque contiene `chance: f32` que no implementa `Eq`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NodeDrop {
     /// Nombre del ítem soltado (debe existir en el registro de ítems).
     pub item: String,
@@ -15,6 +17,12 @@ pub struct NodeDrop {
     /// Probabilidad de soltar (0.0 = nunca, 1.0 = siempre).
     #[serde(default = "default_chance")]
     pub chance: f32,
+}
+
+/// Probabilidad por defecto (siempre suelta). Función libre para usarla
+/// con `#[serde(default = "default_chance")]`.
+pub fn default_chance() -> f32 {
+    1.0
 }
 
 impl Default for NodeDrop {
@@ -44,10 +52,6 @@ impl NodeDrop {
         !self.item.is_empty() && self.count >= 1
     }
 
-    /// Probabilidad por defecto (siempre suelta).
-    fn default_chance() -> f32 {
-        1.0
-    }
 }
 
 #[cfg(test)]

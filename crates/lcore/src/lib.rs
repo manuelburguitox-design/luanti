@@ -36,7 +36,7 @@ pub const MAP_BLOCK_AREA: i32 = 4096;
 /// - MAJOR: cambio incompatible (protocolo, comandos de mods, formato).
 /// - MINOR: nueva funcionalidad retrocompatible.
 /// - PATCH: corrección sin cambios de API.
-pub const API_VERSION: u32 = 0x0001_00_00; // 1.0.0
+pub const API_VERSION: u32 = 0x0001_0000; // 1.0.0
 
 #[cfg(test)]
 mod tests {
