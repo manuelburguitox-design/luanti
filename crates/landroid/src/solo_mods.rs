@@ -1150,11 +1150,14 @@ impl SoloMods {
             .collect();
         self.hooks.clear_pending_events();
         for (subsystem, hook) in events {
-            if let Err(err) = self.registry.dispatch_event(&ModEvent::EngineHook {
-                subsystem,
-                hook,
+            // El evento se construye con clones: el `warn` de fallo sigue
+            // pudiendo nombrar subsistema y hook después del despacho.
+            let event = ModEvent::EngineHook {
+                subsystem: subsystem.clone(),
+                hook: hook.clone(),
                 target: None,
-            }) {
+            };
+            if let Err(err) = self.registry.dispatch_event(&event) {
                 tracing::warn!(%subsystem, %hook, %err, "landroid: errores despachando ModEvent::EngineHook");
             }
         }
