@@ -1,10 +1,9 @@
-//! Definición de ítem y registro de ítems.
+//! Definicion de item y registro de items.
 //!
-//! Subset de `ItemDefinition` upstream (`src/itemdef.h`): nombre,
-//! descripción, stack máximo, grupo y tipo. Los campos específicos de cada
-//! tipo (daño de herramienta, protección de armadura, hambre de comida…)
-//! viven en las definiciones dedicadas de [`tool`], [`armor`], [`food`],
-//! [`fuel`] y [`liquid`].
+//! Subset de ItemDefinition upstream (src/itemdef.h): nombre,
+//! descripcion, stack maximo, grupo y tipo. Los campos especificos de cada
+//! tipo (dano de herramienta, proteccion de armadura, hambre de comida...)
+//! viven en las definiciones dedicadas de tool, armor, food, fuel y liquid.
 
 use std::collections::BTreeMap;
 
@@ -16,94 +15,87 @@ use crate::food::FoodDef;
 use crate::fuel::FuelDef;
 use crate::tool::ToolDef;
 
-/// Identificador de ítem (nombre único en el registro).
+/// Identificador de item: nombre unico en el registro.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ItemId(pub u16);
 
-impl std::fmt::Display for ItemId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
 impl ItemId {
-    /// Nuevo id desde un número.
+    /// Nuevo id desde un numero.
     #[must_use]
     pub fn new(id: u16) -> Self {
         Self(id)
     }
 
-    /// Valor numérico del id.
+    /// Valor numerico del id.
     #[must_use]
     pub fn get(self) -> u16 {
         self.0
     }
 }
 
-/// Tipo de ítem: determina qué definición dedicada lleva.
+/// Tipo de item: determina que definicion dedicada lleva.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ItemType {
-    /// Ítem genérico (piedra, tierra, madera cruda…).
-    #[default]
+    /// Item generico (piedra, tierra, madera cruda).
     Raw,
-    /// Herramienta (pico, pala, hacha, espada…). Ver [`ToolDef`].
+    /// Herramienta (pico, pala, hacha, espada). Ver ToolDef.
     Tool,
-    /// Armadura (casco, pechera, piernas, botas). Ver [`ArmorDef`].
+    /// Armadura (casco, pechera, piernas, botas). Ver ArmorDef.
     Armor,
-    /// Comida (pan, manzana, carne…). Ver [`FoodDef`].
+    /// Comida (pan, manzana, carne). Ver FoodDef.
     Food,
-    /// Combustible para horno (carbón, leña…). Ver [`FuelDef`].
+    /// Combustible para horno (carbon, leña). Ver FuelDef.
     Fuel,
-    /// Máquina (horno, cofre, dispensador…). Ver [`LiquidDef`] no aplica;
-    /// las máquinas se definen por contenido de nodo + metadatos.
+    /// Maquina (horno, cofre, dispensador). Las maquinas se definen por
+    /// contenido de nodo + metadatos.
     Machine,
-    /// Líquido (agua, lava). Ver [`LiquidDef`].
+    /// Liquid (agua, lava). Ver LiquidDef.
     Liquid,
 }
 
-/// Definición de un ítem: propiedades compartidas por todos los tipos.
+/// Definicion de un item: propiedades compartidas por todos los tipos.
 ///
-/// No deriva `Eq` porque contiene `f32` (velocidad de cavado de herramientas,
-/// etc.) que no implementa `Eq`. Usa [`PartialEq`] para comparaciones.
+/// No deriva Eq porque contiene f32 (velocidad de cavado de herramientas,
+/// etc.) que no implementa Eq. Usa PartialEq para comparaciones.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ItemDef {
-    /// Nombre único del ítem (p. ej. `"default:wood"`, `"default:stone"`).
+    /// Nombre unico del item (p. ej. default:wood, default:stone).
     pub name: String,
-    /// Descripción legible (opcional).
+    /// Descripcion legible (opcional).
     #[serde(default)]
     pub description: String,
-    /// Stack máximo (1..=65535; default 99 como upstream).
+    /// Stack maximo (1..=65535; default 99 como upstream).
     #[serde(default = "default_stack_max")]
     pub stack_max: u16,
-    /// Grupo del ítem (p. ej. `"stone"`, `"wood"`, `"metal"`). Usado por
-    /// recetas y herramientas para determinar qué nodos puede cavar.
+    /// Grupo del item (p. ej. stone, wood, metal). Usado por recetas y
+    /// herramientas para determinar que nodos puede cavar.
     #[serde(default)]
     pub group: String,
-    /// Tipo de ítem: determina qué definición dedicada aplica.
+    /// Tipo de item: determina que definicion dedicada aplica.
     #[serde(default)]
     pub item_type: ItemType,
-    /// Definición de herramienta (solo si `item_type == Tool`).
+    /// Definicion de herramienta (solo si item_type == Tool).
     #[serde(default)]
     pub tool: Option<ToolDef>,
-    /// Definición de armadura (solo si `item_type == Armor`).
+    /// Definicion de armadura (solo si item_type == Armor).
     #[serde(default)]
     pub armor: Option<ArmorDef>,
-    /// Definición de comida (solo si `item_type == Food`).
+    /// Definicion de comida (solo si item_type == Food).
     #[serde(default)]
     pub food: Option<FoodDef>,
-    /// Definición de combustible (solo si `item_type == Fuel`).
+    /// Definicion de combustible (solo si item_type == Fuel).
     #[serde(default)]
     pub fuel: Option<FuelDef>,
 }
 
 impl Default for ItemDef {
     fn default() -> Self {
-        Self::new("default:unknown", "Ítem desconocido")
+        Self::new("default:unknown", "Item desconocido")
     }
 }
 
 impl ItemDef {
-    /// Crea un ítem genérico (Raw) con nombre y descripción.
+    /// Crea un item generico (Raw) con nombre y descripcion.
     #[must_use]
     pub fn new(name: impl Into<String>, description: impl Into<String>) -> Self {
         Self {
@@ -119,55 +111,50 @@ impl ItemDef {
         }
     }
 
-    /// ¿Es el ítem una herramienta?
+    /// Es el item una herramienta?
     #[must_use]
     pub fn is_tool(&self) -> bool {
         self.item_type == ItemType::Tool
     }
 
-    /// ¿Es el ítem una armadura?
+    /// Es el item una armadura?
     #[must_use]
     pub fn is_armor(&self) -> bool {
         self.item_type == ItemType::Armor
     }
 
-    /// ¿Es el ítem comida?
+    /// Es el item comida?
     #[must_use]
     pub fn is_food(&self) -> bool {
         self.item_type == ItemType::Food
     }
 
-    /// ¿Es el ítem combustible?
+    /// Es el item combustible?
     #[must_use]
     pub fn is_fuel(&self) -> bool {
         self.item_type == ItemType::Fuel
     }
 
-    /// ¿Es el ítem una máquina?
+    /// Es el item una maquina?
     #[must_use]
     pub fn is_machine(&self) -> bool {
         self.item_type == ItemType::Machine
     }
 
-    /// ¿Es el ítem un líquido?
+    /// Es el item un liquido?
     #[must_use]
     pub fn is_liquid(&self) -> bool {
         self.item_type == ItemType::Liquid
     }
 }
 
-/// Stack máximo por defecto.
-fn default_stack_max() -> u16 {
-    99
-}
-
-/// Errores del registro de ítems.
+/// Errores del registro de items.
 #[derive(Debug, Error)]
 pub enum ItemRegistryError {
-    /// El nombre del ítem está vacío.
+    /// El nombre del item esta vacio.
     #[error("item name must not be empty")]
     EmptyName,
-    /// El ítem ya está registrado con este nombre.
+    /// El item ya esta registrado con este nombre.
     #[error("item '{name}' already registered (id {id})")]
     DuplicateName {
         /// Nombre duplicado.
@@ -175,7 +162,7 @@ pub enum ItemRegistryError {
         /// Id existente.
         id: ItemId,
     },
-    /// El ítem no existe en el registro.
+    /// El item no existe en el registro.
     #[error("item '{name}' not found")]
     NotFound {
         /// Nombre no encontrado.
@@ -189,48 +176,48 @@ pub enum ItemRegistryError {
     },
 }
 
-/// Registro de ítems: nombre → [`ItemDef`] e id → [`ItemDef`].
+/// Registro de items: nombre -> ItemDef e id -> ItemDef.
 ///
-/// Los ids se asignan secuencialmente al registrar. La iteración es
-/// determinista (orden de registro) gracias a `BTreeMap` por nombre.
+/// Los ids se asignan secuencialmente al registrar. La iteracion es
+/// determinista (orden de registro) gracias a BTreeMap por nombre.
 ///
-/// No deriva `Eq` porque `ItemDef` contiene `f32` (velocidad de cavado de
-/// herramientas) que no implementa `Eq`.
+/// No deriva Eq porque ItemDef contiene f32 (velocidad de cavado de
+/// herramientas, etc.) que no implementa Eq.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ItemRegistry {
-    /// Nombre → id.
+    /// Nombre -> id.
     by_name: BTreeMap<String, ItemId>,
-    /// Id → definición.
+    /// Id -> definicion.
     by_id: BTreeMap<ItemId, ItemDef>,
     /// Siguiente id a asignar.
     next_id: u16,
 }
 
 impl ItemRegistry {
-    /// Registro vacío.
+    /// Registro vacio.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Número de ítems registrados.
+    /// Numero de items registrados.
     #[must_use]
     pub fn len(&self) -> usize {
         self.by_id.len()
     }
 
-    /// ¿Está vacío el registro?
+    /// Esta vacio el registro?
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.by_id.is_empty()
     }
 
-    /// Registra un ítem y devuelve su id asignado.
+    /// Registra un item y devuelve su id asignado.
     ///
     /// # Errors
     ///
-    /// [`ItemRegistryError::EmptyName`] si el nombre está vacío;
-    /// [`ItemRegistryError::DuplicateName`] si el nombre ya existe.
+    /// ItemRegistryError::EmptyName si el nombre esta vacio;
+    /// ItemRegistryError::DuplicateName si el nombre ya existe.
     pub fn register(&mut self, def: ItemDef) -> Result<ItemId, ItemRegistryError> {
         if def.name.is_empty() {
             return Err(ItemRegistryError::EmptyName);
@@ -249,19 +236,19 @@ impl ItemRegistry {
         Ok(id)
     }
 
-    /// Devuelve el id de un ítem por nombre, si existe.
+    /// Devuelve el id de un item por nombre, si existe.
     #[must_use]
     pub fn id_of(&self, name: &str) -> Option<ItemId> {
         self.by_name.get(name).copied()
     }
 
-    /// Devuelve la definición por id, si existe.
+    /// Devuelve la definicion por id, si existe.
     #[must_use]
     pub fn get(&self, id: ItemId) -> Option<&ItemDef> {
         self.by_id.get(&id)
     }
 
-    /// Devuelve la definición por nombre, si existe.
+    /// Devuelve la definicion por nombre, si existe.
     #[must_use]
     pub fn get_by_name(&self, name: &str) -> Option<&ItemDef> {
         self.id_of(name).and_then(|id| self.by_id.get(&id))
@@ -278,7 +265,7 @@ impl ItemRegistry {
     /// Lista todas las definiciones en orden de registro.
     #[must_use]
     pub fn defs(&self) -> Vec<&ItemDef> {
-        self.ids().iter().filter_map(|id| self.by_id.get(id)).collect()
+        self.ids().iter().filter_map(|id| self.by_id.get(*id)).collect()
     }
 }
 
@@ -313,9 +300,7 @@ mod tests {
     #[test]
     fn empty_name_is_rejected() {
         let mut reg = ItemRegistry::new();
-        let err = reg
-            .register(ItemDef::new("", "vacío"))
-            .expect_err("empty name");
+        let err = reg.register(ItemDef::new("", "vacio")).expect_err("empty name");
         assert!(matches!(err, ItemRegistryError::EmptyName));
     }
 
