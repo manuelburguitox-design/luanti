@@ -152,6 +152,14 @@ pub mod world;
 /// cámara, controles, mundo).
 #[cfg(target_os = "android")]
 pub mod app;
+/// Tienda de mods dentro del APK (Fase 11, capa 3): catalogo + descarga HTTPS
+/// verificada e instalacion de paquetes `.lpak` (solo Android).
+#[cfg(target_os = "android")]
+pub mod mod_store;
+/// Login seguro del cliente (Fase 11, capa 3): flujo SRP-6a del telefono
+/// para autenticar sin enviar la password en claro (solo Android).
+#[cfg(target_os = "android")]
+pub mod secure_login;
 /// `OwnedWindowHandle`: handle de ventana con `ANativeWindow` propio (RAII).
 #[cfg(target_os = "android")]
 pub mod window_handle;

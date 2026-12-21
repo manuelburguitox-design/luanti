@@ -3,7 +3,9 @@
 //! paquetes `.lpak` en el directorio de mods del telefono. Solo target
 //! Android; se ejecuta en el hilo del event loop de `landroid`.
 
-use lpkg::{Catalog, HttpFetcher, Installer};
+use lpkg::catalog::Catalog;
+use lpkg::install::Installer;
+use lpkg::transport::HttpFetcher;
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -19,7 +21,7 @@ pub enum ModStoreError {
 }
 
 /// Tienda de mods: catalogo predeterminado + instalador sobre
-//! `/sdcard/Download/luanti-mods` (o el `mods_dir` dado).
+/// `/sdcard/Download/luanti-mods` (o el `mods_dir` dado).
 pub struct ModStore {
     catalog: Catalog,
     installer: Installer,
@@ -31,8 +33,7 @@ impl ModStore {
     pub fn new(mods_dir: PathBuf) -> Result<Self, ModStoreError> {
         let catalog = Catalog::default_catalog();
         let fetcher = Box::new(HttpFetcher::new(30, 50 * 1024 * 1024, 5, false));
-        let installer = Installer::new(mods_dir, fetcher)
-            .map_err(ModStoreError::Install)?;
+        let installer = Installer::new(mods_dir, fetcher).map_err(ModStoreError::Install)?;
         Ok(Self { catalog, installer })
     }
 
@@ -44,7 +45,9 @@ impl ModStore {
 
     /// Lista los paquetes ya instalados en el telefono.
     pub fn list_installed(&self) -> Result<Vec<lpkg::install::InstalledPackage>, ModStoreError> {
-        self.installer.list_installed().map_err(ModStoreError::Install)
+        self.installer
+            .list_installed()
+            .map_err(ModStoreError::Install)
     }
 
     /// Instala `id` (version `req`, ej. `"1.2"` o `">=1.0 <2"`) desde el
@@ -60,11 +63,7 @@ impl ModStore {
     }
 
     /// Habilita o deshabilita un paquete instalado.
-    pub fn set_enabled(
-        &mut self,
-        id: &str,
-        enabled: bool,
-    ) -> Result<(), ModStoreError> {
+    pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), ModStoreError> {
         self.installer
             .set_enabled(id, enabled)
             .map_err(ModStoreError::Install)

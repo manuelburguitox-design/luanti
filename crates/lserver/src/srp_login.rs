@@ -8,7 +8,7 @@
 //! protocolo de `lserver` en la siguienteintegracion del protocolo; este
 //! modulo expone los primitives criptograficos del servidor listos para usar.
 
-use lsecure::{Group, Verifier, make_verifier, Server};
+use lsecure::{make_verifier, Group, Server, Verifier};
 use std::collections::HashMap;
 use thiserror::Error;
 
@@ -41,8 +41,7 @@ impl SrpAuth {
         password: &str,
         salt: &[u8],
     ) -> Result<(), SrpError> {
-        let verifier =
-            make_verifier(&Group::default(), username, password, salt);
+        let verifier = make_verifier(&Group::default(), username, password, salt);
         self.users.insert(
             username.to_owned(),
             SrpCredential {
