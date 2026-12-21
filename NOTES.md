@@ -1739,3 +1739,88 @@ anterior; este cambio aplica de la ola 2 en adelante.)
 - El push de este cierre a `master` dispara un run nuevo de CI (solo
   docs/comentarios; el código verificado sigue siendo `1fcc56eaf`, run
   `50896137187` 6/6 verde).
+
+## 2026-12-21 (tarde) — Fase 17 INTEGRADA en el runtime/Android (aclaración pendiente #1)
+
+Tras cerrar la Fase 17 como "lógica pura aislada", el propietario pidió
+integrarla de verdad en el APK. Rama `wip/fase-17-integracion` (merge de
+`wip/fase-12-pulido` y `wip/fase-11-shaders` ya estaba hecho); esta tanda
+cablea los crates al runtime y corre en CI de GitHub Actions (prohibido
+compilar en el teléfono).
+
+### Qué quedó cableado DE VERDAD (no solo almacenado)
+
+- **Post-proceso GPU (Fase 11, capa 3)**: `lrender::set_postprocess_effect`
+  ahora (a) valida el WGSL con `lshader::resolve` + naga ANTES de tocar la
+  GPU (un WGSL inválido se rechaza y conserva el efecto actual, nunca se
+  recrea un pipeline roto), (b) cachea el último WGSL aplicado para no
+  recrear shader/pipeline ni reescribir uniforms cada frame, y (c) `None`
+  /WGSL vacío restaura el passthrough. `VisualState::SetPostprocessEffect`
+  trata vacío/espacios como limpieza (`None`). `app.rs` solo reaplica cuando
+  el WGSL del mod cambia. Bug previo corregido: el WGSL passthrough
+  declaraba `Uniforms` sin definir el struct.
+- **Fluidos (`lfluids`)**: `FluidSystem::tick()` ahora rellena
+  `result.updates` (diff determinista por posición; antes solo poblaba el
+  estado interno). `SoloMods` lleva un `FluidSystem` con agua/lava/magma:
+  las ediciones del mundo (jugador y `SetNode` de mods) sincronizan el nodo
+  en la simulación; tick a ritmo fijo (`FLUID_TICK_INTERVAL` = 0.25 s)
+  escribe los updates en el `WorldState` con `set_node_direct` (solo pisa
+  aire o su propio fluido), solidifica agua+lava como piedra (subset: no hay
+  contenido "obsidiana") y calcula daño por contacto en los pies del jugador
+  (`take_fluid_damage` → `player_body.hurt`). Subset documentado: el agua
+  estática generada por el terreno NO se simula (el océano no se drena).
+- **Partículas vinculadas (`lparticles_linked`)**: seis defs registradas;
+  `SoloMods` las simula por frame (oyente = jugador, anclajes a entidades),
+  emite desde eventos reales (lava/magma → fuego, agua → burbujas,
+  `DamageEntity` → chispas, fluidos en movimiento) con topes
+  (`MAX_LINKED_PARTICLES` = 512) y se dibujan en el HUD junto a las
+  partículas de `lmods` (`linked_particles_view`).
+- **Worldgen por mods (`lworldgen_mods`)**: nueva sección `[worldgen.<nom>]`
+  en `mod.toml` (`kind = "tree" | "decoration"`, nodos, `chance`,
+  `max_per_chunk`, alturas; validada en `lmods::manifest`). `SoloMods` las
+  registra en `WorldGenSystem` al arrancar y las aplica por chunk en
+  `on_blocks_generated` ANTES de iluminar/mallar: hash FNV-1a determinista
+  (mismo mundo ⇒ misma decoración, sin RNG), superficie real del terreno y
+  solo se pisa aire.
+- **Engine hooks (`lengine_hooks`)**: el mapa plano `engine_hooks` de
+  `SoloMods` se sustituye por `EngineHookSystem` con `HookType` tipado
+  (`physics_step`, `render_frame`, `chunk_generated`, `node_changed`,
+  `world_tick`, `entity_damage`, `day_night_cycle`; nombres desconocidos se
+  loguean e ignoran). Despacho en puntos reales: tick (WorldTick/PhysicsStep),
+  generación (ChunkGenerated), edición (NodeChanged), daño (EntityDamage) y
+  event loop (RenderFrame por frame y DayNightCycle al cambiar de hora).
+  `lengine_hooks` ya NO depende de `lmods` (arrastraba wasmtime a Android).
+- **Materiales (`ltextures`)**: el `base_color` de un material registrado
+  pinta el contenido homónimo por nombre (`ContentDefinitions::set_color` +
+  `WorldState::apply_material_color`, re-mallado completo solo si el color
+  cambió). Subset documentado: alfa/emisivo/animado no tienen efecto aún
+  (el render es color plano sin muestreo de texturas).
+- **Consentimiento de capacidades peligrosas**: `SoloMods::new_with_consent`;
+  `App` lo lee de `[mods].dangerous_capabilities` en `luanti.toml` del
+  directorio de mods. Archivo ausente ⇒ el modo solo local lo concede
+  (decisión documentada: el propietario es el único origen de mods y el
+  radio de impacto es su propio juego); archivo presente ⇒ se respeta su
+  valor. Sin consentimiento, los mods con `raw_shaders`/`engine_hooks`/
+  `texture_packs`/`models` siguen recházados al cargar.
+
+### Qué NO se cablea (honestidad)
+
+- **Tienda (`lpkg`/`ModStore`) y login (`lsecure`/`SecureLogin`)**: quedan
+  compilados en el APK (primitivas de la Fase 11 capa 3: catálogo HTTPS con
+  SHA-256 + instalador seguro; SRP-6a) pero **sin flujo interactivo**: el
+  modo solo no tiene servidor ni UI de tienda/login. No se anuncian como
+  operativas; llegan con el futuro modo red.
+- **Texturas muestreadas**: `lrender` sigue pintando color plano por
+  contenido; los paquetes de texturas aportan materiales (color base) y
+  datos, no un atlas GPU todavía.
+- **Agua generada estática**: no fluye (subset de fluidos documentado).
+
+### Verificación
+
+- Tests puros nuevos: `lfluids` (updates del tick), `lmods` (worldgen del
+  manifiesto + limpieza de post-proceso), `landroid` (parseo de hooks,
+  consentimiento, agua que fluye + burbujas, decoración de worldgen,
+  materiales, escritura directa).
+- `rustfmt --check` local SOLO como chequeo de sintaxis/formato (no es
+  compilación); toda la verificación pesada (fmt/clippy/build/tests/android/
+  Gate 2/APK) corre en GitHub Actions en `wip/fase-17-integracion`.

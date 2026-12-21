@@ -78,15 +78,23 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use lcore::{NodeId, V3F, V3S};
+// Fase 17: cables de runtime (fluidos, partículas vinculadas, worldgen por
+// mods y engine hooks profundos). Todos son lógica pura.
+use lengine_hooks::{EngineHookDef, EngineHookSystem, HookType};
+use lfluids::{FluidDef, FluidState, FluidSystem, FluidType};
 use lmap::timers::NodeTimers;
-use lmods::api::{FormDef, FormId, ModCommand, ModEvent, ModQuery, ModQueryResult, UiElementId};
+use lmods::api::{
+    EmitterId, FormDef, FormId, ModCommand, ModEvent, ModQuery, ModQueryResult, UiElementId,
+};
 use lmods::luau::LuauRuntime;
 use lmods::manifest::ModManifest;
 use lmods::registry::ModRegistry;
 use lmods::runtime::ModHostAccess;
 use lmods::visual::{CameraView, LiveParticle, VisualState};
 use lmods::watcher::{ModWatcher, DEFAULT_POLL_INTERVAL};
+use lparticles_linked::{ParticleDef, ParticleSystem, ParticleType};
 use lphys::{Body, MoveInput, PhysicsConfig, SolidProvider};
+use lworldgen_mods::{DecorationDef, TreeDef, WorldGenSystem};
 
 use crate::world::WorldState;
 
@@ -254,10 +262,31 @@ pub struct SoloMods {
     /// Registro de entidades del modo solo (ola A3): el tick de mundo las
     /// simula con `lphys` y los mods las controlan por comandos validados.
     entities: BTreeMap<String, SoloEntity>,
-    /// Engine hooks registrados por mods con capacidad `engine_hooks`:
-    /// subsistema → lista de nombres de hook (p. ej. "physics" → ["on_step"]).
-    /// El host los despacha como [`ModEvent::EngineHook`] durante el tick.
-    engine_hooks: BTreeMap<String, Vec<String>>,
+    /// Sistema de fluidos (Fase 17, `lfluids`): agua/lava/magma con flujo
+    /// real sincronizado con las ediciones del mundo (`fluids_sync_node`);
+    /// el tick a ritmo fijo escribe los updates en el [`WorldState`].
+    fluids: FluidSystem,
+    /// Acumulador (segundos) del tick de fluidos: avanza con el `dtime` del
+    /// frame y dispara [`FLUID_TICK_INTERVAL`] al cumplirse.
+    fluid_timer: f32,
+    /// Daño de fluido del último tick de fluidos (fluido dañino en la
+    /// posición de los pies del jugador local); lo consume
+    /// [`SoloMods::take_fluid_damage`] para herir al jugador en `App`.
+    fluid_damage: u16,
+    /// Partículas vinculadas (Fase 17, `lparticles_linked`): humo/fuego/
+    /// burbujas/chispas/polvo/magia ancladas a nodos o entidades; se
+    /// simulan por frame y se exponen al HUD con
+    /// [`SoloMods::linked_particles_view`].
+    linked_particles: ParticleSystem,
+    /// Worldgen por mods (Fase 17, `lworldgen_mods`): decoraciones/árboles
+    /// registrados desde los manifiestos; se aplican por chunk en
+    /// [`SoloMods::on_blocks_generated`] antes de iluminar/mallar.
+    worldgen: WorldGenSystem,
+    /// Engine hooks profundos (Fase 17, `lengine_hooks`): sustituyen al mapa
+    /// plano de hooks por [`EngineHookSystem`] con [`HookType`] tipados; el
+    /// host los despacha en puntos reales del runtime
+    /// ([`SoloMods::dispatch_engine_hook`]).
+    hooks: EngineHookSystem,
     /// Override de física del jugador local (`LOCAL_PLAYER`) solicitado por
     /// un mod vía `SetPhysics`; lo aplica [`crate::app::App`] antes de
     /// simular al jugador cada frame.
@@ -278,14 +307,58 @@ pub struct SoloMods {
 /// `lserver`).
 const MAX_DRAIN_ROUNDS: usize = 8;
 
+/// Intervalo del tick de fluidos (segundos): el mundo solo simula agua/lava/
+/// magma a ritmo fijo (4 Hz) para no depender del fps del render.
+pub const FLUID_TICK_INTERVAL: f32 = 0.25;
+
+/// Tope de updates de fluido aplicados al mundo por tick (defensa contra
+/// inundaciones: el resto se aplica en el tick siguiente).
+const MAX_FLUID_UPDATES_PER_TICK: usize = 512;
+
+/// Tope de partículas vinculadas vivas (defensa contra emisión abusiva de
+/// mods/eventos; por encima no se emiten nuevas hasta que mueran).
+pub const MAX_LINKED_PARTICLES: usize = 512;
+
+/// Tope de partículas vinculadas nuevas por un solo evento (evita inundar
+/// la simulación desde un único `on_node_change`/daño).
+const MAX_LINKED_SPAWNS_PER_EVENT: usize = 4;
+
+/// Altura máxima de escaneo de superficie para el worldgen de mods (Fase
+/// 17): el terreno del mundo solo vive por debajo (alturas 24..=56); 64 da
+/// margen sin escaneo caro.
+const WORLDGEN_SCAN_TOP: i16 = 64;
+
 impl SoloMods {
     /// Carga los mods de `mods_dir` sobre `world` (ver la cabecera: carga →
     /// contenido de mods → `Init` → drenaje). Un directorio ausente/ilegible
     /// o un mod roto se loguean y el mundo sigue sin mods (nunca falla).
     pub fn new(mods_dir: &Path, world: &mut WorldState) -> Self {
+        Self::new_with_consent(mods_dir, world, false)
+    }
+
+    /// Variante con consentimiento EXPLÍCITO de capacidades peligrosas
+    /// (Fase 17): `engine_hooks`/`raw_shaders`/`texture_packs`/`models`.
+    ///
+    /// Sin consentimiento, un mod que declare alguna de ellas se rechaza al
+    /// cargar (`Error::DangerousCapabilityDenied`). `App` lo deriva de
+    /// `[mods].dangerous_capabilities` en `luanti.toml` del directorio de
+    /// mods; ausente el archivo, el modo solo local concede el consentimiento
+    /// (el propietario es el único origen de mods y el radio de impacto es su
+    /// propio juego — decisión documentada en NOTES.md).
+    pub fn new_with_consent(
+        mods_dir: &Path,
+        world: &mut WorldState,
+        dangerous_consent: bool,
+    ) -> Self {
         let host = SoloModHost::new();
         let time_bits = host.time_bits();
         let mut registry = ModRegistry::new(Arc::new(LuauRuntime::new()), Arc::new(host), mods_dir);
+        registry.set_dangerous_consent(dangerous_consent);
+        if dangerous_consent {
+            tracing::info!(
+                "landroid: consentimiento de capacidades peligrosas activo (post-proceso, engine hooks y paquetes de texturas de mods habilitados)"
+            );
+        }
         match registry.load_all() {
             Ok(count) => tracing::info!(
                 count,
@@ -304,7 +377,12 @@ impl SoloMods {
             time_bits,
             watcher: None,
             entities: BTreeMap::new(),
-            engine_hooks: BTreeMap::new(),
+            fluids: default_fluid_system(),
+            fluid_timer: 0.0,
+            fluid_damage: 0,
+            linked_particles: default_linked_particle_system(),
+            worldgen: WorldGenSystem::new(),
+            hooks: EngineHookSystem::new(),
             player_physics_override: None,
             visual: VisualState::new(),
             local_player_feet: [0.0; 3],
@@ -319,6 +397,10 @@ impl SoloMods {
                 "landroid: contenido de mods registrado en el mundo solo"
             );
         }
+        // Fase 17: la generación de mundo declarada por los mods (sección
+        // [worldgen] de sus manifiestos) entra en el registro ANTES de
+        // generar: `on_blocks_generated` la aplica por chunk.
+        mods.register_worldgen();
         // Init a todos + drenaje de las órdenes encoladas por on_init.
         if let Err(err) = mods.registry.dispatch_event(&ModEvent::Init) {
             tracing::warn!(%err, "landroid: errores despachando ModEvent::Init");
@@ -361,6 +443,17 @@ impl SoloMods {
             }
         }
         self.drain(world);
+        // Fase 17: worldgen de mods (decoraciones/árboles de la sección
+        // [worldgen] de sus manifiestos) ANTES de iluminar/mallar: las
+        // escrituras directas quedan dentro de los datos del bloque (mismo
+        // contrato que los hooks `on_generate`).
+        for pos in positions {
+            self.apply_worldgen_chunk(world, *pos);
+        }
+        // Fase 17: engine hook ChunkGenerated (no-op sin hooks registrados);
+        // lo que encolen los handlers se drena justo después.
+        self.dispatch_engine_hook(HookType::ChunkGenerated);
+        self.drain(world);
     }
 
     /// Despacha [`ModEvent::NodeChange`] tras una edición local exitosa y
@@ -381,6 +474,17 @@ impl SoloMods {
         }) {
             tracing::warn!(%pos, %err, "landroid: errores despachando on_node_change");
         }
+        self.drain(world);
+        // Fase 17: el nodo editado entra/sale de la simulación de fluidos
+        // (el agua/lava colocado por mods o por el jugador fluye; el
+        // terreno estático generado no se simula — subset documentado).
+        self.fluids_sync_node(world, pos);
+        // Fase 17: partículas vinculadas desde el evento real (lava/magma →
+        // fuego, agua → burbujas).
+        self.spawn_linked_for_content(world, pos, new);
+        // Fase 17: engine hook NodeChanged (no-op sin hooks registrados);
+        // lo que encolen los handlers se drena justo después.
+        self.dispatch_engine_hook(HookType::NodeChanged);
         self.drain(world);
     }
 
@@ -455,6 +559,33 @@ impl SoloMods {
             }
             self.drain(world);
         }
+        // Fase 17: partículas vinculadas — el oyente sigue al jugador local,
+        // las ancladas a entidades lo siguen y la simulación avanza un tick.
+        self.linked_particles
+            .set_listener_position(Some(self.local_player_feet));
+        for (name, entity) in &self.entities {
+            self.linked_particles.update_entity_position(
+                name,
+                [
+                    entity.body.position.x,
+                    entity.body.position.y,
+                    entity.body.position.z,
+                ],
+            );
+        }
+        self.linked_particles
+            .update_entity_position(LOCAL_PLAYER, self.local_player_feet);
+        self.linked_particles.tick();
+        // Fase 17: fluidos a ritmo fijo (los updates se escriben en el mundo
+        // y marcan chunks sucios → el flush del frontend re-malla).
+        self.fluid_timer += dtime.max(0.0);
+        if self.fluid_timer >= FLUID_TICK_INTERVAL {
+            self.fluid_timer -= FLUID_TICK_INTERVAL;
+            self.tick_fluids(world);
+        }
+        // Fase 17: materiales de mods (ltextures): el base_color pinta el
+        // contenido homónimo y re-malla (solo si el color cambió de verdad).
+        self.sync_material_colors(world);
         // Ola A4: simulación visual (secuencias de cámara, cámaras vinculadas
         // a entidades/jugador local, partículas) y despacho de sus eventos
         // (`ParticleEmitted`, `CameraMoved`) a los handlers Luau. El drenaje
@@ -478,22 +609,14 @@ impl SoloMods {
         for event in &visual_events {
             self.dispatch_visual_event(event);
         }
-        // Ola A3: despacha los hooks de motor registrados (física, movimiento,
-        // IA, render, cámara, partículas, audio, input) a los mods con
-        // capacidad `engine_hooks`. Cada mod recibe un `ModEvent::EngineHook`
-        // por cada hook que haya registrado; el mod puede responder encolando
-        // comandos (set_physics, set_entity_velocity, …) que se drenan tras
-        // este bucle.
-        for (subsystem, hooks) in &self.engine_hooks {
-            for hook in hooks {
-                if let Err(err) = self.registry.dispatch_event(&ModEvent::EngineHook {
-                    subsystem: subsystem.clone(),
-                    hook: hook.clone(),
-                    target: None,
-                }) {
-                    tracing::warn!(%subsystem, %hook, %err, "landroid: errores despachando ModEvent::EngineHook");
-                }
-            }
+        // Fase 17: engine hooks del tick — WorldTick siempre (gateado:
+        // no-op sin hooks registrados) y PhysicsStep cuando hay entidades
+        // que simular. Cada mod con hook registrado recibe un
+        // `ModEvent::EngineHook`; lo que encolen se drena dentro del
+        // despacho.
+        self.dispatch_engine_hook(HookType::WorldTick);
+        if !self.entities.is_empty() {
+            self.dispatch_engine_hook(HookType::PhysicsStep);
         }
         self.drain(world);
         // Reloj compartido para las consultas `GetTime` de los scripts.
@@ -509,12 +632,36 @@ impl SoloMods {
         self.player_physics_override.as_ref()
     }
 
-    /// Hooks de motor registrados (subsistema → hooks), para que el host
-    /// ([`crate::app::App`] o `lserver`) los invoque en los puntos de
-    /// integración del subsistema correspondiente.
+    /// Sistema de engine hooks (Fase 17), para diagnóstico y para que el
+    /// host consulte qué hooks hay registrados por [`HookType`].
     #[must_use]
-    pub fn engine_hooks(&self) -> &BTreeMap<String, Vec<String>> {
-        &self.engine_hooks
+    pub fn hook_system(&self) -> &EngineHookSystem {
+        &self.hooks
+    }
+
+    /// Sistema de fluidos (Fase 17), solo lectura (diagnóstico y tests).
+    #[must_use]
+    pub fn fluid_system(&self) -> &FluidSystem {
+        &self.fluids
+    }
+
+    /// Daño por fluido del último tick de fluidos (Fase 17): lava/magma en
+    /// la posición de los pies del jugador local. Lo consume `App` para
+    /// herir al cuerpo del jugador y lo limpia (0 en los ticks siguientes
+    /// hasta el próximo tick de fluidos con daño).
+    pub fn take_fluid_damage(&mut self) -> u16 {
+        std::mem::take(&mut self.fluid_damage)
+    }
+
+    /// Partículas vinculadas vivas (Fase 17) como [`LiveParticle`] para el
+    /// overlay del HUD (junto a las de [`VisualState::live_particles`]).
+    #[must_use]
+    pub fn linked_particles_view(&self) -> Vec<LiveParticle> {
+        self.linked_particles
+            .particles()
+            .iter()
+            .map(|particle| linked_to_live(particle))
+            .collect()
     }
 
     /// Actualiza la posición de los pies del jugador local (ola A4): la usa
@@ -667,6 +814,10 @@ impl SoloMods {
                             content = %content,
                             "landroid: SetNode rechazado por las reglas del mundo solo"
                         );
+                    } else {
+                        // Fase 17: el nodo colocado entra/sale de la
+                        // simulación de fluidos (lava/magma/agua fluyen).
+                        self.fluids_sync_node(world, pos);
                     }
                 }
                 ModCommand::Log { message } => {
@@ -853,6 +1004,16 @@ impl SoloMods {
                             after,
                             "landroid: entidad dañada"
                         );
+                        // Fase 17: chispas vinculadas al daño real y engine
+                        // hook EntityDamage (lo que encolen los handlers lo
+                        // drena el bucle exterior de drenaje).
+                        let at = V3S::new(
+                            entity.body.position.x.floor() as i16,
+                            entity.body.position.y.floor() as i16,
+                            entity.body.position.z.floor() as i16,
+                        );
+                        self.spawn_linked(ParticleType::Sparks, at);
+                        self.dispatch_engine_hook(HookType::EntityDamage);
                     } else {
                         tracing::warn!(
                             mod = mod_name,
@@ -868,16 +1029,29 @@ impl SoloMods {
                 // `engine_hooks` pueden controlar/sustituir el comportamiento
                 // del motor (física, movimiento, IA, render…).
                 ModCommand::RegisterEngineHook { subsystem, hook } => {
-                    self.engine_hooks
-                        .entry(subsystem.clone())
-                        .or_default()
-                        .push(hook.clone());
-                    tracing::debug!(
-                        mod = %mod_name,
-                        %subsystem,
-                        %hook,
-                        "landroid: engine hook registrado (modo solo)"
-                    );
+                    // Fase 17: el nombre del hook se traduce a [`HookType`]
+                    // tipado (`parse_hook_type`); un nombre desconocido se
+                    // loguea y se ignora (no se inventa un punto de
+                    // integración inexistente).
+                    match parse_hook_type(&hook) {
+                        Some(hook_type) => {
+                            self.hooks
+                                .register_hook(EngineHookDef::new(hook_type, subsystem.clone()));
+                            tracing::debug!(
+                                mod = %mod_name,
+                                %subsystem,
+                                %hook,
+                                ?hook_type,
+                                "landroid: engine hook registrado (modo solo, Fase 17)"
+                            );
+                        }
+                        None => tracing::warn!(
+                            mod = %mod_name,
+                            %subsystem,
+                            %hook,
+                            "landroid: engine hook desconocido; se ignora (nombres: physics_step, render_frame, chunk_generated, node_changed, world_tick, entity_damage, day_night_cycle)"
+                        ),
+                    }
                 }
                 // Fase 13: metadatos de nodo y clima. Los metadatos se
                 // guardan en la réplica local (`Map` con mutabilidad
@@ -937,6 +1111,354 @@ impl SoloMods {
                 | ModCommand::CloseForm { .. }
                 | ModCommand::SetPostprocessEffect { .. } => {}
             }
+        }
+    }
+
+    // -- Fase 17: fluidos, partículas vinculadas, worldgen y hooks --------
+
+    /// Registra la generación de mundo declarada por los mods cargados
+    /// (sección `[worldgen]` de sus manifiestos) en [`Self::worldgen`]. El
+    /// orden es determinista (los manifiestos y sus specs viajan en
+    /// `BTreeMap` = nombre ordenado).
+    fn register_worldgen(&mut self) {
+        let manifests: Vec<ModManifest> = self
+            .registry
+            .loaded_names()
+            .iter()
+            .filter_map(|name| {
+                self.registry
+                    .get(name)
+                    .map(|loaded| loaded.manifest().clone())
+            })
+            .collect();
+        let mut registered = 0usize;
+        for manifest in &manifests {
+            for (name, spec) in &manifest.worldgen {
+                match spec.kind.as_str() {
+                    "tree" => self.worldgen.register_tree(TreeDef {
+                        name: name.clone(),
+                        trunk_node: spec.trunk.clone(),
+                        leaves_node: spec.leaves.clone(),
+                        trunk_height: spec.trunk_height,
+                        canopy_radius: spec.canopy_radius,
+                        chance: spec.chance,
+                    }),
+                    _ => self.worldgen.register_decoration(DecorationDef {
+                        name: name.clone(),
+                        node: spec.node.clone(),
+                        chance: spec.chance,
+                        max_per_chunk: spec.max_per_chunk,
+                    }),
+                }
+                registered += 1;
+            }
+        }
+        if registered > 0 {
+            tracing::info!(
+                registered,
+                "landroid: worldgen de mods registrado (decoraciones/árboles)"
+            );
+        }
+    }
+
+    /// Aplica el worldgen de mods al chunk `chunk` (Fase 17): cada árbol/
+    /// decoración tira una probabilidad determinista (hash de nombre+chunk)
+    /// y, si pasa, se coloca sobre la superficie real del terreno (solo se
+    /// pisa aire). Las escrituras son directas del motor
+    /// ([`WorldState::set_node_direct`]) y marcan el chunk sucio.
+    fn apply_worldgen_chunk(&mut self, world: &mut WorldState, chunk: V3S) {
+        let trees = self.worldgen.all_trees();
+        let decorations = self.worldgen.all_decorations();
+        if trees.is_empty() && decorations.is_empty() {
+            return;
+        }
+        let air = world.contents().find_by_name("air").map(|(id, _)| id);
+        for tree in &trees {
+            let roll = worldgen_roll(&tree.name, chunk, 0x7107);
+            if !worldgen_chance_passes(roll, tree.chance) {
+                continue;
+            }
+            let x = chunk.x * 16 + (roll % 16) as i16;
+            let z = chunk.z * 16 + ((roll >> 8) % 16) as i16;
+            let Some(surface) = worldgen_surface_y(world, x, z) else {
+                continue;
+            };
+            let Some(trunk) = world
+                .contents()
+                .find_by_name(&tree.trunk_node)
+                .map(|(id, _)| id)
+            else {
+                continue;
+            };
+            let Some(leaves) = world
+                .contents()
+                .find_by_name(&tree.leaves_node)
+                .map(|(id, _)| id)
+            else {
+                continue;
+            };
+            // Tronco: de la superficie+1 hacia arriba (solo celdas de aire).
+            let top = surface + i16::from(tree.trunk_height);
+            for y in (surface + 1)..=top {
+                let pos = V3S::new(x, y, z);
+                if worldgen_is_air(world, air, pos) {
+                    world.set_node_direct(pos, trunk);
+                }
+            }
+            // Copa: esfera de radio `canopy_radius` alrededor de la punta.
+            let r = i32::from(tree.canopy_radius);
+            for dx in -r..=r {
+                for dy in -r..=r {
+                    for dz in -r..=r {
+                        if dx * dx + dy * dy + dz * dz > r * r {
+                            continue;
+                        }
+                        let pos = V3S::new(x + dx as i16, top + dy as i16, z + dz as i16);
+                        if worldgen_is_air(world, air, pos) {
+                            world.set_node_direct(pos, leaves);
+                        }
+                    }
+                }
+            }
+        }
+        for decoration in &decorations {
+            let Some(node) = world
+                .contents()
+                .find_by_name(&decoration.node)
+                .map(|(id, _)| id)
+            else {
+                continue;
+            };
+            for attempt in 0..i64::from(decoration.max_per_chunk) {
+                let roll = worldgen_roll(&decoration.name, chunk, 0x1234 + attempt as u64);
+                if !worldgen_chance_passes(roll, decoration.chance) {
+                    continue;
+                }
+                let x = chunk.x * 16 + (roll % 16) as i16;
+                let z = chunk.z * 16 + ((roll >> 8) % 16) as i16;
+                let Some(surface) = worldgen_surface_y(world, x, z) else {
+                    continue;
+                };
+                let pos = V3S::new(x, surface + 1, z);
+                if worldgen_is_air(world, air, pos) {
+                    world.set_node_direct(pos, node);
+                }
+            }
+        }
+    }
+
+    /// Sincroniza el estado de fluido de `pos` con el mundo (Fase 17): un
+    /// contenido agua/lava/magma entra en la simulación como source (nivel
+    /// 8); cualquier otro contenido sale de ella.
+    ///
+    /// Subset documentado: el agua ESTATICA generada por el terreno no se
+    /// sincroniza (solo las ediciones: jugador y mods), así el océano no se
+    /// drena ni fluye; lo que fluye es lo que el motor/mods colocan.
+    fn fluids_sync_node(&mut self, world: &WorldState, pos: V3S) {
+        let Some(id) = world.node_content_at(pos) else {
+            return;
+        };
+        let name = world
+            .contents()
+            .get(id)
+            .map(|def| def.name.clone())
+            .unwrap_or_default();
+        let fluid_type = match name.as_str() {
+            "water" => Some(FluidType::Water),
+            "lava" => Some(FluidType::Lava),
+            "magma" => Some(FluidType::Magma),
+            _ => None,
+        };
+        match fluid_type {
+            Some(fluid_type) => self.fluids.set_fluid(
+                pos,
+                FluidState {
+                    fluid_type,
+                    level: 8,
+                    flow_direction: None,
+                },
+            ),
+            None => self.fluids.remove_fluid(&pos),
+        }
+    }
+
+    /// Un tick de fluidos (Fase 17): corre la simulación, escribe los
+    /// updates en el mundo (solo pisando aire o su propio fluido), solidifica
+    /// la obsidiana formada (subset: piedra) y calcula el daño al jugador
+    /// local.
+    fn tick_fluids(&mut self, world: &mut WorldState) {
+        if self.fluids.is_empty() {
+            self.fluid_damage = 0;
+            return;
+        }
+        let result = self.fluids.tick();
+        // Agua + lava → obsidiana: los nodos se solidifican. Subset
+        // documentado: no hay contenido "obsidiana" en el registro base, así
+        // que solidifican como piedra.
+        let stone = world.contents().find_by_name("stone").map(|(id, _)| id);
+        if let Some(stone) = stone {
+            for pos in &result.obsidian_formed {
+                world.set_node_direct(*pos, stone);
+            }
+        }
+        let air = world.contents().find_by_name("air").map(|(id, _)| id);
+        let mut applied = 0usize;
+        for (pos, state) in &result.updates {
+            if applied >= MAX_FLUID_UPDATES_PER_TICK {
+                break;
+            }
+            let Some(content) = self.fluid_content_id(world, state.fluid_type) else {
+                continue;
+            };
+            let current = world.node_content_at(*pos);
+            let same_fluid = current.is_some_and(|id| {
+                world
+                    .contents()
+                    .get(id)
+                    .is_ok_and(|def| fluid_name_matches(&def.name, state.fluid_type))
+            });
+            let target = if state.level == 0 {
+                // Eliminado: solo si el nodo sigue siendo este fluido (no
+                // pisar ediciones ajenas ocurridas durante el tick).
+                if same_fluid {
+                    match air {
+                        Some(id) => id,
+                        None => continue,
+                    }
+                } else {
+                    continue;
+                }
+            } else {
+                // Fluye hacia: solo aire o el mismo fluido.
+                match current {
+                    Some(id) if Some(id) == air || same_fluid => content,
+                    _ => continue,
+                }
+            };
+            if world.set_node_direct(*pos, target) {
+                applied += 1;
+            }
+        }
+        // Daño por contacto: fluido dañino en la posición de los pies del
+        // jugador local (App lo aplica al cuerpo con `take_fluid_damage`).
+        let feet = V3S::new(
+            self.local_player_feet[0].floor() as i16,
+            self.local_player_feet[1].floor() as i16,
+            self.local_player_feet[2].floor() as i16,
+        );
+        self.fluid_damage = self.fluid_damage_at(world, feet);
+        // Partículas vinculadas desde fluidos que se mueven (tope por tick).
+        let mut spawns = 0usize;
+        for (pos, state) in &result.updates {
+            if spawns >= MAX_LINKED_SPAWNS_PER_EVENT {
+                break;
+            }
+            let particle_type = match state.fluid_type {
+                FluidType::Lava | FluidType::Magma => ParticleType::Fire,
+                FluidType::Water => ParticleType::Bubbles,
+            };
+            if state.level != 0 && self.linked_particles.len() < MAX_LINKED_PARTICLES {
+                self.spawn_linked(particle_type, *pos);
+                spawns += 1;
+            }
+        }
+    }
+
+    /// Id del contenido registrado para un [`FluidType`] por nombre
+    /// ("water"/"lava"/"magma"); `None` si el registro no lo tiene.
+    fn fluid_content_id(&self, world: &WorldState, fluid_type: FluidType) -> Option<NodeId> {
+        let name = match fluid_type {
+            FluidType::Water => "water",
+            FluidType::Lava => "lava",
+            FluidType::Magma => "magma",
+        };
+        world.contents().find_by_name(name).map(|(id, _)| id)
+    }
+
+    /// Daño por contacto de un fluido en `pos` (Fase 17): solo si el nodo del
+    /// mundo sigue siendo ese fluido y su definición daña.
+    fn fluid_damage_at(&self, world: &WorldState, pos: V3S) -> u16 {
+        let Some(state) = self.fluids.fluid_at(&pos) else {
+            return 0;
+        };
+        let Some(def) = self.fluids.definition(state.fluid_type) else {
+            return 0;
+        };
+        let Some(id) = world.node_content_at(pos) else {
+            return 0;
+        };
+        let Some(name) = world.contents().get(id).map(|def| def.name.as_str()) else {
+            return 0;
+        };
+        if fluid_name_matches(name, state.fluid_type) {
+            def.contact_damage
+        } else {
+            0
+        }
+    }
+
+    /// Materiales de mods (Fase 17, `ltextures`): el `base_color` de cada
+    /// material registrado pinta el contenido homónimo por nombre; si el
+    /// color cambia, [`WorldState::apply_material_color`] marca todos los
+    /// chunks sucios (re-mallado completo).
+    fn sync_material_colors(&self, world: &mut WorldState) {
+        let names = self.visual.textures().list_material_names();
+        for name in names {
+            let Some(material) = self.visual.textures().get_material(&name) else {
+                continue;
+            };
+            let rgb = [
+                (material.base_color[0].clamp(0.0, 1.0) * 255.0) as u8,
+                (material.base_color[1].clamp(0.0, 1.0) * 255.0) as u8,
+                (material.base_color[2].clamp(0.0, 1.0) * 255.0) as u8,
+            ];
+            if world.apply_material_color(&name, rgb) {
+                tracing::info!(
+                    material = %name,
+                    ?rgb,
+                    "landroid: material de mod aplicado al contenido homónimo (re-mallado)"
+                );
+            }
+        }
+    }
+
+    /// Emite una partícula vinculada anclada a un nodo (Fase 17), respetando
+    /// el tope global de vivas.
+    fn spawn_linked(&mut self, particle_type: ParticleType, pos: V3S) {
+        if self.linked_particles.len() >= MAX_LINKED_PARTICLES {
+            return;
+        }
+        if self
+            .linked_particles
+            .spawn_particle_at_node(particle_type, pos, [0.5, 0.5, 0.5])
+            .is_err()
+        {
+            tracing::debug!(
+                ?particle_type,
+                ?pos,
+                "landroid: partícula vinculada no registrada"
+            );
+        }
+    }
+
+    /// Partículas vinculadas desde un cambio de nodo real (Fase 17):
+    /// lava/magma → fuego, agua → burbujas.
+    fn spawn_linked_for_content(&mut self, world: &WorldState, pos: V3S, new: u16) {
+        let Some(name) = world
+            .contents()
+            .get(NodeId(new))
+            .map(|def| def.name.clone())
+            .ok()
+        else {
+            return;
+        };
+        let particle_type = match name.as_str() {
+            "lava" | "magma" => ParticleType::Fire,
+            "water" => ParticleType::Bubbles,
+            _ => return,
+        };
+        for _ in 0..MAX_LINKED_SPAWNS_PER_EVENT {
+            self.spawn_linked(particle_type, pos);
         }
     }
 }
@@ -1014,6 +1536,141 @@ return {
         return false;
     }
     true
+}
+
+/// Sistema de fluidos con las tres definiciones por defecto (Fase 17):
+/// agua (viscosidad 1.0, sin daño), lava (2.0, daño 4) y magma (3.0, daño
+/// 6). El contenido concreto (ids del registro del mundo) lo resuelve el
+/// host por nombre al sincronizar/sincronizar updates.
+fn default_fluid_system() -> FluidSystem {
+    let mut system = FluidSystem::new();
+    system.register_definition(FluidDef::new(FluidType::Water, 1.0));
+    system.register_definition(FluidDef::new(FluidType::Lava, 2.0));
+    system.register_definition(FluidDef::new(FluidType::Magma, 3.0));
+    system
+}
+
+/// Sistema de partículas vinculadas con las seis definiciones por defecto
+/// (Fase 17): humo, fuego, burbujas, chispas, polvo y magia.
+fn default_linked_particle_system() -> ParticleSystem {
+    let mut system = ParticleSystem::new();
+    system.register_definition(ParticleDef::new(ParticleType::Smoke, [150, 150, 150]));
+    system.register_definition(ParticleDef::new(ParticleType::Fire, [255, 140, 40]));
+    system.register_definition(ParticleDef::new(ParticleType::Bubbles, [120, 180, 255]));
+    system.register_definition(ParticleDef::new(ParticleType::Sparks, [255, 220, 90]));
+    system.register_definition(ParticleDef::new(ParticleType::Dust, [170, 170, 170]));
+    system.register_definition(ParticleDef::new(ParticleType::Magic, [200, 120, 255]));
+    system
+}
+
+/// Convierte una partícula vinculada viva a [`LiveParticle`] para el overlay
+/// del HUD (Fase 17): el alfa refleja el desvanecido lineal por edad, igual
+/// que hacen las partículas de [`VisualState`].
+fn linked_to_live(particle: &lparticles_linked::ParticleState) -> LiveParticle {
+    let fade = if particle.max_life > 0 {
+        (1.0 - f32::from(particle.age) / f32::from(particle.max_life)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    LiveParticle {
+        emitter: EmitterId(particle.id),
+        position: particle.position,
+        color: [
+            f32::from(particle.current_color[0]) / 255.0,
+            f32::from(particle.current_color[1]) / 255.0,
+            f32::from(particle.current_color[2]) / 255.0,
+            fade,
+        ],
+        size: particle.current_size.max(0.05),
+        age: f32::from(particle.age),
+        life: f32::from(particle.max_life),
+    }
+}
+
+/// ¿El nombre de contenido `name` corresponde a `fluid_type`? (Fase 17: el
+/// mundo↔fluido viaja por NOMBRE, como el resto de la API de mods).
+fn fluid_name_matches(name: &str, fluid_type: FluidType) -> bool {
+    match fluid_type {
+        FluidType::Water => name == "water",
+        FluidType::Lava => name == "lava",
+        FluidType::Magma => name == "magma",
+    }
+}
+
+/// Traduce el nombre de hook de un [`ModCommand::RegisterEngineHook`] a
+/// [`HookType`] tipado (Fase 17). `None` = nombre desconocido (el host lo
+/// loguea e ignora).
+fn parse_hook_type(hook: &str) -> Option<HookType> {
+    let normalized = hook.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "physics" | "physics_step" | "on_step" | "step" => Some(HookType::PhysicsStep),
+        "render" | "render_frame" | "on_frame" | "frame" => Some(HookType::RenderFrame),
+        "chunk" | "chunk_generated" | "on_chunk_generated" => Some(HookType::ChunkGenerated),
+        "node" | "node_changed" | "node_change" | "on_node_change" => Some(HookType::NodeChanged),
+        "world_tick" | "tick" | "on_tick" | "world" => Some(HookType::WorldTick),
+        "entity_damage" | "damage" | "on_damage" => Some(HookType::EntityDamage),
+        "day_night" | "daynight" | "day_night_cycle" | "on_daynight" => {
+            Some(HookType::DayNightCycle)
+        }
+        _ => None,
+    }
+}
+
+/// Nombre canónico de un [`HookType`] para el [`ModEvent::EngineHook`] que
+/// recibe el mod (espejo inverso de [`parse_hook_type`]).
+fn hook_type_name(hook_type: HookType) -> &'static str {
+    match hook_type {
+        HookType::PhysicsStep => "physics_step",
+        HookType::RenderFrame => "render_frame",
+        HookType::ChunkGenerated => "chunk_generated",
+        HookType::NodeChanged => "node_changed",
+        HookType::WorldTick => "world_tick",
+        HookType::EntityDamage => "entity_damage",
+        HookType::DayNightCycle => "day_night_cycle",
+    }
+}
+
+/// Hash determinista de 64 bits (FNV-1a) de `(sal, nombre, chunk)` para las
+/// decisiones probabilísticas del worldgen de mods (Fase 17): mismo mundo y
+/// mismos manifiestos ⇒ misma decoración, sin RNG ni reloj.
+fn worldgen_hash(salt: u64, name: &str, chunk: V3S) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ salt;
+    for byte in name.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for value in [chunk.x, chunk.y, chunk.z] {
+        hash ^= u64::from(value as u32);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// `true` si el roll determinista pasa la probabilidad `chance` (0..=1).
+fn worldgen_chance_passes(roll: u64, chance: f32) -> bool {
+    if chance >= 1.0 {
+        return true;
+    }
+    if chance <= 0.0 {
+        return false;
+    }
+    roll % 1000 < (chance * 1000.0) as u64
+}
+
+/// Y de la superficie sólida del voxel `(x, z)` (escaneo de arriba hacia
+/// abajo); `None` si la columna no tiene sólido (Fase 17).
+fn worldgen_surface_y(world: &WorldState, x: i16, z: i16) -> Option<i16> {
+    (0..WORLDGEN_SCAN_TOP)
+        .rev()
+        .find(|&y| WorldState::solid_at(world.map(), world.contents(), V3S::new(x, y, z)))
+}
+
+/// ¿La celda `pos` es aire (o contenido no registrado, que no se dibuja)?
+fn worldgen_is_air(world: &WorldState, air: Option<NodeId>, pos: V3S) -> bool {
+    match world.node_content_at(pos) {
+        None => true,
+        Some(id) => Some(id) == air,
+    }
 }
 
 /// Crea el watcher de hot reload: notify 9 y, si falla, polling (mismo
@@ -1502,6 +2159,156 @@ return {
         assert!(!seed_example_mod(&dir), "directorio existente: sin seed");
         assert!(!dir.join("example").exists());
         assert!(dir.join("mios").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hook_type_parsing_covers_documented_names() {
+        // Fase 17: nombres documentados → HookType tipado; desconocidos →
+        // None (el host los loguea e ignora).
+        assert_eq!(parse_hook_type("physics_step"), Some(HookType::PhysicsStep));
+        assert_eq!(parse_hook_type("on_step"), Some(HookType::PhysicsStep));
+        assert_eq!(parse_hook_type("render_frame"), Some(HookType::RenderFrame));
+        assert_eq!(
+            parse_hook_type("chunk_generated"),
+            Some(HookType::ChunkGenerated)
+        );
+        assert_eq!(parse_hook_type("node_changed"), Some(HookType::NodeChanged));
+        assert_eq!(parse_hook_type("world_tick"), Some(HookType::WorldTick));
+        assert_eq!(
+            parse_hook_type("entity_damage"),
+            Some(HookType::EntityDamage)
+        );
+        assert_eq!(
+            parse_hook_type("day_night_cycle"),
+            Some(HookType::DayNightCycle)
+        );
+        assert_eq!(parse_hook_type("WORLD_TICK"), Some(HookType::WorldTick));
+        assert_eq!(parse_hook_type("nope"), None);
+        // Round-trip: todo HookType tiene un nombre reconocible.
+        for hook_type in [
+            HookType::PhysicsStep,
+            HookType::RenderFrame,
+            HookType::ChunkGenerated,
+            HookType::NodeChanged,
+            HookType::WorldTick,
+            HookType::EntityDamage,
+            HookType::DayNightCycle,
+        ] {
+            assert!(
+                parse_hook_type(hook_type_name(hook_type)).is_some(),
+                "{hook_type:?} sin nombre reconocible"
+            );
+        }
+    }
+
+    #[test]
+    fn engine_hooks_need_consent_and_unknown_hooks_are_ignored() {
+        // Fase 17: con consentimiento el mod declara su hook; sin él el mod
+        // entero se rechaza al cargar (capacidad peligrosa).
+        let dir = temp_dir("hooks-consent");
+        write_test_mod(
+            &dir,
+            "hooker",
+            r##"name = "hooker"
+capabilities = ["engine_hooks", "server_log"]
+scripts = ["init.luau"]
+"##,
+            r#"
+return {
+    on_init = function()
+        host.command("register_engine_hook", "world", "world_tick")
+        host.command("register_engine_hook", "world", "nope")
+    end,
+}
+"#,
+        );
+        let mut world = empty_world();
+        let mods = SoloMods::new_with_consent(&dir, &mut world, true);
+        assert_eq!(mods.hook_system().len(), 1, "hook válido registrado");
+        assert_eq!(mods.hook_system().hooks_for(HookType::WorldTick).len(), 1);
+        let mut world = empty_world();
+        let mods = SoloMods::new_with_consent(&dir, &mut world, false);
+        assert!(
+            mods.hook_system().is_empty(),
+            "sin consentimiento el mod peligroso no carga"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn placed_water_flows_and_spawns_bubbles() {
+        // Fase 17: el agua colocada por edición entra en la simulación de
+        // fluidos, cae en el tick a ritmo fijo y emite burbujas vinculadas.
+        let mut world = empty_world();
+        let gen = crate::solo::generator();
+        let block = gen.generate_block(V3S::new(0, 3, 0));
+        world.apply_chunk(&(V3S::new(0, 3, 0), block));
+        let mut mods = SoloMods::new(&PathBuf::from("/no/existe"), &mut world);
+        let water = world.contents().find_by_name("water").expect("water").0;
+        let air = world.contents().find_by_name("air").expect("air").0;
+        assert!(world.set_node_direct(V3S::new(4, 60, 4), water));
+        mods.on_node_changed(&mut world, V3S::new(4, 60, 4), air.0, water.0, LOCAL_PLAYER);
+        // Burbujas vinculadas al agua colocada (evento real).
+        assert!(
+            !mods.linked_particles_view().is_empty(),
+            "el agua debe emitir burbujas vinculadas"
+        );
+        // Tick más largo que FLUID_TICK_INTERVAL: la simulación corre.
+        mods.tick(&mut world, FLUID_TICK_INTERVAL + 0.05);
+        assert_eq!(
+            world.node_content_at(V3S::new(4, 59, 4)),
+            Some(water),
+            "el agua debe caer a la celda de aire de abajo"
+        );
+        assert_eq!(
+            world.node_content_at(V3S::new(4, 60, 4)),
+            Some(air),
+            "el origen queda eliminado"
+        );
+        // El agua no daña por contacto.
+        assert_eq!(mods.take_fluid_damage(), 0);
+    }
+
+    #[test]
+    fn worldgen_decoration_from_manifest_is_generated() {
+        // Fase 17: la decoración declarada en [worldgen] del manifiesto se
+        // aplica al chunk generado (chance 1.0 → siempre sobre la
+        // superficie, pisando solo aire).
+        let dir = temp_dir("worldgen-deco");
+        write_test_mod(
+            &dir,
+            "deco",
+            r##"name = "deco"
+capabilities = ["node_edit", "generation", "server_log"]
+scripts = ["init.luau"]
+
+[contents.marker]
+color = "#00ff00"
+
+[worldgen.pebble]
+kind = "decoration"
+node = "marker"
+chance = 1.0
+max_per_chunk = 1
+"##,
+            "return {}\n",
+        );
+        let mut world = empty_world();
+        let gen = crate::solo::generator();
+        let block = gen.generate_block(V3S::new(0, 2, 0));
+        world.apply_chunk(&(V3S::new(0, 2, 0), block));
+        let mut mods = SoloMods::new(&dir, &mut world);
+        mods.on_blocks_generated(&mut world, &[V3S::new(0, 2, 0)]);
+        let marker = world.contents().find_by_name("marker").expect("marker").0;
+        let block = world.map().get_block(V3S::new(0, 2, 0)).expect("bloque");
+        let guard = block.read().expect("lock");
+        let placed = guard
+            .nodes()
+            .iter()
+            .filter(|n| n.content() == marker)
+            .count();
+        assert!(placed >= 1, "la decoración de worldgen debió aparecer");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -295,6 +295,33 @@ impl FluidSystem {
             new_states.insert(*pos, *state);
         }
 
+        // Diffs para el host (Fase 17, cableado al runtime): todo lo que
+        // cambia de estado este tick, en orden determinista (posición).
+        // `level == 0` significa "eliminado" (el host pone aire); el resto
+        // es un fluido que debe escribirse en el mundo. Las posiciones cuyo
+        // estado no cambia NO se reportan (el host no reescribe nodos
+        // idénticos: evita marcar chunks sucios sin motivo).
+        let mut updates: Vec<(V3S, FluidState)> = Vec::new();
+        for (pos, state) in &new_states {
+            if self.fluids.get(pos) != Some(state) {
+                updates.push((*pos, *state));
+            }
+        }
+        for (pos, state) in &self.fluids {
+            if !new_states.contains_key(pos) {
+                updates.push((
+                    *pos,
+                    FluidState {
+                        fluid_type: state.fluid_type,
+                        level: 0,
+                        flow_direction: None,
+                    },
+                ));
+            }
+        }
+        updates.sort_by_key(|(pos, _)| (pos.x, pos.y, pos.z));
+        result.updates = updates;
+
         // Aplicar los nuevos estados.
         for (pos, state) in new_states {
             if state.level == 0 {
@@ -413,6 +440,46 @@ mod tests {
         // Después del tick, el agua debería haber caído a (0, 4, 0).
         assert!(system.fluid_at(&V3S::new(0, 4, 0)).is_some());
         assert!(system.fluid_at(&V3S::new(0, 5, 0)).is_none());
+    }
+
+    #[test]
+    fn fluid_system_tick_reports_updates() {
+        // Fase 17 (cableado al runtime): `tick` debe poblar `result.updates`
+        // con los diffs del tick (el host los aplica al mundo). Agua en
+        // (0,5,0) con aire debajo: cae a (0,4,0) y (0,5,0) queda eliminado.
+        let mut system = FluidSystem::new();
+        system.register_definition(FluidDef::new(FluidType::Water, 1.0));
+        system.set_fluid(
+            V3S::new(0, 5, 0),
+            FluidState {
+                fluid_type: FluidType::Water,
+                level: 8,
+                flow_direction: None,
+            },
+        );
+
+        let result = system.tick();
+        assert!(
+            !result.updates.is_empty(),
+            "tick con cambio debe reportar updates"
+        );
+        let below = result
+            .updates
+            .iter()
+            .find(|(pos, _)| *pos == V3S::new(0, 4, 0))
+            .expect("update de la celda de abajo");
+        assert_eq!(below.1.fluid_type, FluidType::Water);
+        assert_ne!(below.1.level, 0);
+        let origin = result
+            .updates
+            .iter()
+            .find(|(pos, _)| *pos == V3S::new(0, 5, 0))
+            .expect("update de la celda de origen");
+        assert_eq!(origin.1.level, 0, "el origen queda eliminado");
+        // Orden determinista (por posición).
+        let mut sorted = result.updates.clone();
+        sorted.sort_by_key(|(pos, _)| (pos.x, pos.y, pos.z));
+        assert_eq!(sorted, result.updates);
     }
 
     #[test]

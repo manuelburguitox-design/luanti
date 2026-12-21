@@ -1,6 +1,11 @@
 # RESUME.md — Estado del proyecto Luanti→Rust
 
-Actualizado: 2026-12-21 21:10 UTC (cierre documental de la Fase 17).
+Actualizado: 2026-12-21 (tarde): Fase 17 INTEGRADA en el runtime/Android en
+`wip/fase-17-integracion` (fluidos, partículas vinculadas, worldgen por
+mods, engine hooks, materiales y post-proceso validado con naga); ramas
+`wip/fase-11-shaders` y `wip/fase-12-pulido` mergeadas en ella. Pendiente:
+CI de la rama, merge a `master` y release del APK final. Detalle honesto de
+qué quedó cableado y qué subsets quedan en NOTES.md.
 
 > **ORDEN DEL PROPIETARIO (2026-12-21) — PROHIBIDO COMPILAR O EJECUTAR NADA
 > EN EL TELÉFONO.** Ni `cargo` (`check`, `clippy`, `fmt`, `build`, `test`,

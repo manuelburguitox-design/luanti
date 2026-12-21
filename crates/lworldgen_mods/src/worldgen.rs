@@ -249,6 +249,26 @@ impl WorldGenSystem {
         self.biomes.values().collect()
     }
 
+    /// Devuelve todas las decoraciones registradas (Fase 17, cableado al
+    /// runtime: el host las aplica por chunk en orden determinista —
+    /// ordenado por nombre— tras ordenar la salida).
+    #[must_use]
+    pub fn all_decorations(&self) -> Vec<&DecorationDef> {
+        let mut out: Vec<&DecorationDef> = self.decorations.values().collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    /// Devuelve todos los árboles registrados (Fase 17, cableado al
+    /// runtime: el host los aplica por chunk en orden determinista —
+    /// ordenado por nombre— tras ordenar la salida).
+    #[must_use]
+    pub fn all_trees(&self) -> Vec<&TreeDef> {
+        let mut out: Vec<&TreeDef> = self.trees.values().collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
     /// Número de elementos registrados.
     #[must_use]
     pub fn len(&self) -> usize {

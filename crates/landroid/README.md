@@ -23,7 +23,13 @@ servidor).
   [`lworldgen`](../lworldgen) (generación del mundo local) +
   [`lmesh`](../lmesh) (mallado) + [`llight`](../llight) (luz solar) +
   [`lphys`](../lphys) (física del jugador y entidades) +
-  [`lmods`](../lmods) (Luau sandboxed; **sin** backend WASM en Android).
+  [`lmods`](../lmods) (Luau sandboxed; **sin** backend WASM en Android) +
+  Fase 17 cableada al runtime: [`lfluids`](../lfluids) (flujo de agua/lava/
+  magma con daño por contacto), [`lparticles_linked`](../lparticles_linked)
+  (partículas ancladas en el HUD), [`lworldgen_mods`](../lworldgen_mods)
+  (decoraciones/árboles de `[worldgen]` en `mod.toml`),
+  [`lengine_hooks`](../lengine_hooks) (hooks tipados en puntos reales) y
+  [`lshader`](../lshader) (post-proceso validado con naga).
 - **Paquete Java**: `dev.luanti.landroid` (`MainActivity` es una shell mínima
   de ~60 líneas del ejemplo known-good `rust-mobile/rust-android-examples` →
   `agdk-winit-wgpu`).

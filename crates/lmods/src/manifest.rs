@@ -433,6 +433,159 @@ impl ContentSpec {
     }
 }
 
+/// Generación de mundo declarada por un mod en `mod.toml` (Fase 17).
+///
+/// Dos clases (campo `kind`):
+///
+/// * `"tree"`: árbol con tronco (`trunk`) y copa (`leaves`); `trunk_height`
+///   y `canopy_radius` acotan la forma.
+/// * `"decoration"`: un nodo suelto (`node`) sobre la superficie.
+///
+/// La aparición por chunk es probabilística (`chance` 0..=1) y está acotada
+/// por chunk (`max_per_chunk`). El host (lserver/landroid) registra estas
+/// defs en `lworldgen_mods::WorldGenSystem` al arrancar y las aplica por
+/// chunk durante la generación, ANTES de iluminar/mallar.
+///
+/// # Ejemplo (`mod.toml`)
+///
+/// ```toml
+/// [worldgen.oak]
+/// kind = "tree"
+/// trunk = "log"
+/// leaves = "leaves"
+/// trunk_height = 4
+/// canopy_radius = 2
+/// chance = 0.25
+///
+/// [worldgen.pebble]
+/// kind = "decoration"
+/// node = "stone"
+/// chance = 0.5
+/// max_per_chunk = 3
+/// ```
+#[derive(Clone, Debug, PartialEq, serde::Serialize, Deserialize)]
+pub struct WorldGenSpec {
+    /// Clase de generación: `"tree"` o `"decoration"` (default: `"tree"`).
+    #[serde(default = "default_worldgen_kind")]
+    pub kind: String,
+    /// Nodo del tronco (solo `kind = "tree"`).
+    #[serde(default)]
+    pub trunk: String,
+    /// Nodo de la copa (solo `kind = "tree"`).
+    #[serde(default)]
+    pub leaves: String,
+    /// Altura del tronco en nodos (1..=16; solo `kind = "tree"`).
+    #[serde(default = "default_trunk_height")]
+    pub trunk_height: i16,
+    /// Radio de la copa en nodos (0..=6; solo `kind = "tree"`).
+    #[serde(default = "default_canopy_radius")]
+    pub canopy_radius: i16,
+    /// Nodo colocado (solo `kind = "decoration"`).
+    #[serde(default)]
+    pub node: String,
+    /// Probabilidad de aparición por intento de chunk (finito 0..=1).
+    #[serde(default = "default_chance")]
+    pub chance: f32,
+    /// Intentos/cantidad máxima por chunk (1..=64).
+    #[serde(default = "default_max_per_chunk")]
+    pub max_per_chunk: u32,
+}
+
+fn default_worldgen_kind() -> String {
+    "tree".to_string()
+}
+
+fn default_trunk_height() -> i16 {
+    4
+}
+
+fn default_canopy_radius() -> i16 {
+    2
+}
+
+fn default_chance() -> f32 {
+    1.0
+}
+
+fn default_max_per_chunk() -> u32 {
+    1
+}
+
+impl Default for WorldGenSpec {
+    /// Defaults del spec: `kind = "tree"`, tronco 4, copa 2, chance 1.0 y
+    /// máximo 1 por chunk (los nodos quedan vacíos: `validate` exige los
+    /// del kind declarado).
+    fn default() -> Self {
+        Self {
+            kind: default_worldgen_kind(),
+            trunk: String::new(),
+            leaves: String::new(),
+            trunk_height: default_trunk_height(),
+            canopy_radius: default_canopy_radius(),
+            node: String::new(),
+            chance: default_chance(),
+            max_per_chunk: default_max_per_chunk(),
+        }
+    }
+}
+
+impl WorldGenSpec {
+    /// Valida las invariantes del spec de worldgen (kind conocido, nodos
+    /// no vacíos según el kind, rangos numéricos finitos).
+    ///
+    /// # Errors
+    ///
+    /// `Err` con el motivo (el manifiesto lo envuelve en
+    /// [`Error::InvalidManifest`]).
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        match self.kind.as_str() {
+            "tree" => {
+                if self.trunk.trim().is_empty() {
+                    return Err("tree worldgen needs a trunk node".into());
+                }
+                if self.leaves.trim().is_empty() {
+                    return Err("tree worldgen needs a leaves node".into());
+                }
+                if !(1..=16).contains(&self.trunk_height) {
+                    return Err(format!(
+                        "trunk_height must be in 1..=16 (got {})",
+                        self.trunk_height
+                    ));
+                }
+                if !(0..=6).contains(&self.canopy_radius) {
+                    return Err(format!(
+                        "canopy_radius must be in 0..=6 (got {})",
+                        self.canopy_radius
+                    ));
+                }
+            }
+            "decoration" => {
+                if self.node.trim().is_empty() {
+                    return Err("decoration worldgen needs a node".into());
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unknown worldgen kind '{other}' (expected 'tree' or 'decoration')"
+                ));
+            }
+        }
+        if !self.chance.is_finite() || !(0.0..=1.0).contains(&self.chance) {
+            return Err(format!(
+                "chance must be finite and in 0..=1 (got {})",
+                self.chance
+            ));
+        }
+        if !(1..=64).contains(&self.max_per_chunk) {
+            return Err(format!(
+                "max_per_chunk must be in 1..=64 (got {})",
+                self.max_per_chunk
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Manifiesto de un mod, parseado desde `mod.toml`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, Deserialize)]
 pub struct ModManifest {
@@ -461,6 +614,12 @@ pub struct ModManifest {
     /// posteriores).
     #[serde(default)]
     pub contents: BTreeMap<String, ContentSpec>,
+    /// Generación de mundo por mods (Fase 17): nombre → spec. Vacío por
+    /// defecto. El host lo registra al arrancar (orden determinista:
+    /// `BTreeMap` = nombre) y lo aplica por chunk durante la generación,
+    /// ANTES de iluminar/mallar (mismo contrato que `on_generate`).
+    #[serde(default)]
+    pub worldgen: BTreeMap<String, WorldGenSpec>,
 }
 
 impl ModManifest {
@@ -512,6 +671,17 @@ impl ModManifest {
             spec.validate().map_err(|reason| Error::InvalidManifest {
                 name: self.name.clone(),
                 reason: format!("contents '{content_name}': {reason}"),
+            })?;
+        }
+        // Worldgen por mods (Fase 17): nombre + spec válidos.
+        for (gen_name, spec) in &self.worldgen {
+            validate_content_name(gen_name).map_err(|reason| Error::InvalidManifest {
+                name: self.name.clone(),
+                reason: format!("worldgen '{gen_name}': {reason}"),
+            })?;
+            spec.validate().map_err(|reason| Error::InvalidManifest {
+                name: self.name.clone(),
+                reason: format!("worldgen '{gen_name}': {reason}"),
             })?;
         }
         Ok(())
@@ -746,6 +916,99 @@ hardness = 0.3
         let text = m.to_toml().expect("serialize");
         let back = ModManifest::from_toml(&text).expect("re-parse");
         assert_eq!(back, m);
+    }
+
+    #[test]
+    fn worldgen_specs_parse_with_defaults() {
+        // Fase 17: sección [worldgen] del manifiesto (tree + decoration).
+        let m = ModManifest::from_toml(
+            r##"
+name = "trees"
+scripts = []
+
+[worldgen.oak]
+kind = "tree"
+trunk = "log"
+leaves = "leaves"
+trunk_height = 5
+canopy_radius = 2
+chance = 0.25
+
+[worldgen.pebble]
+kind = "decoration"
+node = "stone"
+chance = 0.5
+max_per_chunk = 3
+"##,
+        )
+        .expect("manifiesto con worldgen");
+        assert_eq!(m.worldgen.len(), 2);
+        let oak = &m.worldgen["oak"];
+        assert_eq!(oak.kind, "tree");
+        assert_eq!(oak.trunk_height, 5);
+        assert_eq!(oak.canopy_radius, 2);
+        assert!((oak.chance - 0.25).abs() < 1e-6);
+        let pebble = &m.worldgen["pebble"];
+        assert_eq!(pebble.kind, "decoration");
+        assert_eq!(pebble.node, "stone");
+        assert_eq!(pebble.max_per_chunk, 3);
+        // Defaults del spec (kind/height/radius/chance/max).
+        let d = WorldGenSpec::default();
+        assert_eq!(d.kind, "tree");
+        assert_eq!(d.trunk_height, 4);
+        assert_eq!(d.canopy_radius, 2);
+        assert_eq!(d.max_per_chunk, 1);
+    }
+
+    #[test]
+    fn invalid_worldgen_specs_are_rejected() {
+        // kind desconocido.
+        assert!(ModManifest::from_toml(
+            r##"
+name = "bad"
+scripts = []
+
+[worldgen.x]
+kind = "lava"
+"##,
+        )
+        .is_err());
+        // tree sin tronco.
+        assert!(ModManifest::from_toml(
+            r##"
+name = "bad"
+scripts = []
+
+[worldgen.x]
+kind = "tree"
+leaves = "leaves"
+"##,
+        )
+        .is_err());
+        // decoration sin nodo.
+        assert!(ModManifest::from_toml(
+            r##"
+name = "bad"
+scripts = []
+
+[worldgen.x]
+kind = "decoration"
+"##,
+        )
+        .is_err());
+        // chance fuera de rango.
+        assert!(ModManifest::from_toml(
+            r##"
+name = "bad"
+scripts = []
+
+[worldgen.x]
+kind = "decoration"
+node = "stone"
+chance = 1.5
+"##,
+        )
+        .is_err());
     }
 
     #[test]

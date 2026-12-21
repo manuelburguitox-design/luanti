@@ -24,6 +24,17 @@ motor reescrito en Rust.
 > partículas, audio, shaders opt-in, tienda y login seguro, frontend Android
 > jugable (modo solo con mods) y benchmarks.
 >
+> **Fase 17 integrada en el runtime (2026-12-21, tarde):** los crates de la
+> Fase 17 ya no son lógica aislada — `lfluids` (flujo real de agua/lava/
+> magma con daño por contacto), `lparticles_linked` (partículas ancladas a
+> nodos/entidades dibujadas en el HUD), `lworldgen_mods` (decoraciones/
+> árboles declarados en `[worldgen]` de `mod.toml`, aplicados al generar),
+> `lengine_hooks` (hooks tipados disparados en puntos reales del runtime) y
+> `lshader` (post-proceso validado con naga antes de tocar la GPU) están
+> cableados en `landroid`; los materiales de `ltextures` pintan el color base
+> del contenido homónimo. Subsets honestos y tienda/login sin flujo
+> interactivo: ver [`NOTES.md`](NOTES.md).
+>
 > Último APK publicado: **`apk-2026-12-21-final`** (Fase 17 cerrada; ver
 > [Releases](https://github.com/manuelburguitox-design/luanti/releases/tag/apk-2026-12-21-final)).
 >

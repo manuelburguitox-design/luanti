@@ -84,6 +84,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lcore::{V3F, V3S};
+// Fase 17: engine hooks tipados (los despacha el propio event loop en sus
+// puntos reales: render y día/noche; los demás viven en `solo_mods`).
+use lengine_hooks::HookType;
 use lmesh::BlockMesh;
 use lphys::{Body, MoveInput, PhysicsConfig};
 use lrender::{Camera, RenderSettings, Renderer};
@@ -262,6 +265,13 @@ pub struct App {
     /// Al desaparecer la cámara del mod se restauran los planos/fov por
     /// defecto de la vista del jugador.
     mod_camera_active: bool,
+    /// WGSL de post-proceso ya aplicado al renderer (Fase 11/17): el update
+    /// solo llama a `set_postprocess_effect` cuando el WGSL del mod CAMBIA
+    /// (el renderer cachea y valida con naga); `None` = passthrough aplicado.
+    applied_postprocess: Option<String>,
+    /// Hora entera (0..=23) del último [`App::update`] (Fase 17): al cambiar
+    /// de hora se despacha el engine hook `DayNightCycle`.
+    daynight_bucket: i32,
     /// Tienda de mods dentro del APK (Fase 11, capa 3): catalogo +
     /// instalacion de paquetes `.lpak` (solo Android).
     /// `#[allow(dead_code)]`: solo se usa en target Android; el build de host
@@ -337,7 +347,21 @@ impl App {
             diag::log("mods: mod de ejemplo escrito en /sdcard/Download/luanti-mods/example");
         }
         let mut world = WorldState::new();
-        let mods = SoloMods::new(mods_dir, &mut world);
+        // Fase 17: consentimiento de capacidades peligrosas (post-proceso
+        // WGSL, engine hooks, paquetes de texturas/modelos). Se lee de
+        // `[mods].dangerous_capabilities` en `luanti.toml` del directorio de
+        // mods; ausente el archivo, el modo solo local lo concede (el
+        // propietario es el único origen de mods y el radio de impacto es su
+        // propio juego — decisión documentada en NOTES.md).
+        let consent_path = mods_dir.join(lsettings::DEFAULT_CONFIG_PATH);
+        let dangerous_consent = if consent_path.exists() {
+            lsettings::Settings::load_or_default(&consent_path)
+                .mods
+                .dangerous_capabilities
+        } else {
+            true
+        };
+        let mods = SoloMods::new_with_consent(mods_dir, &mut world, dangerous_consent);
         let (controls_config, controls_err) =
             ControlsConfig::load_or_default(&mods_dir.join("controls.toml"));
         if let Some(err) = controls_err {
@@ -370,6 +394,8 @@ impl App {
             first_frame_logged: false,
             adapter_info_logged: false,
             mod_camera_active: false,
+            applied_postprocess: None,
+            daynight_bucket: -1,
             // Fase 11 (capa 3): tienda de mods lista para instalar paquetes
             // .lpak desde el catalogo. No falla el arranque si algo falla.
             mod_store: ModStore::new(mods_dir.to_path_buf()).ok(),
@@ -748,8 +774,11 @@ impl App {
             .unwrap_or_else(|| layout.home_joystick());
         let mut mesh = hud::build_overlay(layout, &joystick, self.controls.button_pressed());
         // Ola A4: partículas de mods (detrás de formularios y controles) +
-        // formularios abiertos del jugador local (encima de todo).
-        let particles = self.mods.live_particles();
+        // formularios abiertos del jugador local (encima de todo). Fase 17:
+        // junto a las partículas vinculadas (lparticles_linked: fuego de
+        // lava, burbujas de agua, chispas de daño).
+        let mut particles = self.mods.live_particles();
+        particles.extend(self.mods.linked_particles_view());
         if !particles.is_empty() && layout.screen_w > 0.0 && layout.screen_h > 0.0 {
             let position = self.camera.position();
             let particle_camera = hud::ParticleCamera {
@@ -806,6 +835,16 @@ impl App {
         // struct copia; el renderer los consume en el próximo render).
         self.daynight = Some(self.clock.time_at(now_ms()));
         self.apply_daynight_settings();
+        // Fase 17: engine hook DayNightCycle al cambiar de hora entera
+        // (no-op sin hooks registrados; lo que encolen los handlers lo drena
+        // `mods::tick` más abajo en este mismo frame).
+        let bucket = (self.daynight.unwrap_or(0.0) * 24.0) as i32;
+        if bucket != self.daynight_bucket {
+            self.daynight_bucket = bucket;
+            if bucket >= 0 {
+                self.mods.dispatch_engine_hook(HookType::DayNightCycle);
+            }
+        }
 
         // Mirada: delta acumulado → yaw/pitch (Camera sanitiza el pitch a
         // ±90°).
@@ -847,6 +886,10 @@ impl App {
             self.player_body.position.y,
             self.player_body.position.z,
         ]);
+        // Fase 17: engine hook RenderFrame por frame (no-op sin hooks
+        // registrados; los comandos que encolen los handlers los drena
+        // `mods::tick` más abajo).
+        self.mods.dispatch_engine_hook(HookType::RenderFrame);
 
         // Daño por caída del jugador: se loguea (el HUD de vida llega con el
         // juego por defecto).
@@ -864,16 +907,32 @@ impl App {
         // en el acto (flush sin sucios = no-op barato).
         self.mods.tick(&mut self.world, dt.as_secs_f32());
         self.flush_dirty_meshes();
+        // Fase 17: daño por fluidos (lava/magma) en la posición de los pies
+        // del jugador local: el tick de fluidos lo calcula a ritmo fijo y
+        // aquí se aplica al cuerpo (se loguea; el HUD de vida llega con el
+        // juego por defecto).
+        let fluid_damage = self.mods.take_fluid_damage();
+        if fluid_damage > 0 {
+            self.player_body.hurt(fluid_damage);
+            diag::log(format!(
+                "fluids: daño por fluido {fluid_damage} (vida {})",
+                self.player_body.health
+            ));
+        }
         // Ola A4: la cámara activa de mods (si hay) manda sobre la vista del
         // jugador en este frame; al desaparecer se restauran los valores por
         // defecto de la cámara del jugador.
         self.apply_mod_camera();
-        // Fase 11: aplicar el efecto de post-proceso (shader de mod) a la
-        // escena dibujada. Se reaplica cada frame mientras el mod mantenga
-        // el WGSL activo (el renderizador lo descarta al recibir None).
-        if let Some(wgsl) = self.mods.visual().postprocess_wgsl() {
-            if let Some(renderer) = &mut self.renderer {
-                renderer.set_postprocess_effect(Some(wgsl));
+        // Fase 11/17: post-proceso (shader de mod). Se reaplica SOLO cuando
+        // el WGSL del mod cambia (el renderer cachea el último aplicado y lo
+        // valida con naga vía lshader); limpiar el efecto (None) restaura el
+        // passthrough. Sin renderer (bootstrap fallido) se reintenta el
+        // próximo frame.
+        if let Some(renderer) = &mut self.renderer {
+            let desired = self.mods.visual().postprocess_wgsl();
+            if desired != self.applied_postprocess.as_deref() {
+                self.applied_postprocess = desired.map(str::to_string);
+                renderer.set_postprocess_effect(desired);
             }
         }
     }

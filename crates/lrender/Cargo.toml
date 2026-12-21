@@ -15,6 +15,11 @@ wgpu = { workspace = true }
 lmesh = { path = "../lmesh" }
 lcore = { path = "../lcore" }
 lmap = { path = "../lmap" }
+# Capa 3 de shaders (Fase 11/17): validación real del WGSL de post-proceso
+# con naga antes de tocar la GPU (un WGSL inválido se rechaza y deja el
+# efecto actual; nunca se recrea un pipeline roto). naga 31.0.1 ya está en
+# Cargo.lock vía wgpu: no infla el grafo de dependencias.
+lshader = { path = "../lshader" }
 # Errores tipados de la ruta GPU (adapter/device no disponibles, etc.).
 thiserror = { workspace = true }
 # Logs estructurados (misma política que lserver/lclient).

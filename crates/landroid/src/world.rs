@@ -374,6 +374,59 @@ impl WorldState {
         applied
     }
 
+    /// Escritura directa del MOTOR (Fase 17): pone `content` en la posición
+    /// absoluta `pos` si el chunk está cargado y el contenido está
+    /// registrado, y marca el chunk sucio junto con sus vecinos faciales
+    /// cargados.
+    ///
+    /// A diferencia de [`Self::apply_local_edit`] NO aplica las reglas del
+    /// jugador: la simula de fluidos y la decoración de worldgen de mods
+    /// son decisiones del motor, no de un tap (el raycast/`diggable` no
+    /// aplica a ellas). El llamador es responsable de la política (p. ej.
+    /// sólo pisar aire o su propio fluido).
+    ///
+    /// Devuelve `true` si el nodo se aplicó.
+    pub fn set_node_direct(&mut self, pos: V3S, content: NodeId) -> bool {
+        // Regla 1: el contenido debe existir en el registro.
+        if self.contents.get(content).is_err() {
+            return false;
+        }
+        let chunk = Self::chunk_of(pos);
+        // Regla 2: el chunk debe estar cargado (nada de bloques flotantes).
+        let Ok(block) = self.map.get_block(chunk) else {
+            return false;
+        };
+        let local = Self::local_of(pos);
+        let mut applied = false;
+        if let Ok(mut guard) = block.write() {
+            // set_node solo falla fuera de 0..=15: imposible aquí.
+            applied = guard.set_node(local, MapNode::new(content)).is_ok();
+        }
+        if applied {
+            self.mark_dirty_with_neighbors(chunk);
+        }
+        applied
+    }
+
+    /// Aplica el color base de un material de mod (Fase 17, `ltextures`)
+    /// al contenido homónimo por nombre: si el color CAMBIA, marca todos
+    /// los chunks cargados sucios (re-mallado completo, igual que
+    /// [`Self::apply_contents_sync`], porque el color vive horneado en la
+    /// malla). Devuelve `true` si el color cambió.
+    pub fn apply_material_color(&mut self, name: &str, color: [u8; 3]) -> bool {
+        let id = self.contents.find_by_name(name).map(|(id, _)| id);
+        let Some(id) = id else {
+            return false;
+        };
+        if !self.contents.set_color(id, color) {
+            return false;
+        }
+        for pos in self.map.sorted_positions() {
+            self.dirty.insert(pos);
+        }
+        true
+    }
+
     /// Devuelve (y limpia) los chunks pendientes de re-mallar.
     ///
     /// Solo devuelve chunks que existen en la réplica; los que NO existen se
@@ -831,6 +884,51 @@ mod tests {
         assert_eq!(world.node_content_at(surface), Some(expected));
         // Bloque sin cargar → None (sin pánico).
         assert_eq!(world.node_content_at(V3S::new(500, 500, 500)), None);
+    }
+
+    #[test]
+    fn material_color_repaints_content_and_marks_dirty() {
+        // Fase 17 (materiales de mods): el base_color de un material pinta
+        // el contenido homónimo y marca los chunks para re-mallar; el mismo
+        // color (o un nombre desconocido) no cambia nada.
+        let mut world = solo_test_world();
+        let stone = world
+            .contents()
+            .find_by_name("stone")
+            .expect("stone de worldgen")
+            .0;
+        let before = world.contents().get(stone).expect("def").color;
+        assert!(world.apply_material_color("stone", [10, 20, 30]));
+        assert_eq!(
+            world.contents().get(stone).expect("def").color,
+            [10, 20, 30]
+        );
+        // El color cambió → los chunks cargados quedan sucios (re-mallado).
+        assert!(world.has_dirty());
+        // Mismo color: no-op (no re-malla de más).
+        assert!(!world.apply_material_color("stone", [10, 20, 30]));
+        // Nombre desconocido: no-op.
+        assert!(!world.apply_material_color("no_existe", [1, 2, 3]));
+        assert_ne!(before, [10, 20, 30]);
+    }
+
+    #[test]
+    fn set_node_direct_writes_and_marks_dirty() {
+        // Fase 17 (motor): escritura directa sin reglas de jugador, pero
+        // exige chunk cargado y contenido registrado.
+        let mut world = solo_test_world();
+        let h = solo_test_gen().surface_height(8, 8);
+        let air_above = V3S::new(8, h + 1, 8);
+        let air = world.contents().find_by_name("air").expect("air").0;
+        let stone = world.contents().find_by_name("stone").expect("stone").0;
+        assert!(world.set_node_direct(air_above, stone));
+        assert_eq!(world.node_content_at(air_above), Some(stone));
+        assert!(world.has_dirty());
+        // Contenido no registrado → rechazado.
+        assert!(!world.set_node_direct(air_above, NodeId(60000)));
+        // Chunk sin cargar → rechazado (nada de bloques flotantes).
+        assert!(!world.set_node_direct(V3S::new(500, 500, 500), stone));
+        let _ = air;
     }
 
     #[test]

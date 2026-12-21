@@ -319,6 +319,23 @@ impl ContentDefinitions {
         self.definitions.contains_key(&id)
     }
 
+    /// Cambia el color plano de un contenido ya registrado (Fase 17,
+    /// materiales de mods: el `base_color` de un `MaterialDef` de
+    /// `ltextures` aplicado por un mod pinta el contenido homónimo).
+    ///
+    /// Devuelve `true` si el color CAMBIÓ (el host re-malla los chunks
+    /// cuando esto pasa); `false` si `id` no está registrado o el color ya
+    /// era el mismo (evita re-mallados inútiles).
+    pub fn set_color(&mut self, id: NodeId, color: [u8; 3]) -> bool {
+        match self.definitions.get_mut(&id) {
+            Some(definition) if definition.color != color => {
+                definition.color = color;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Número de contenidos registrados.
     pub fn len(&self) -> usize {
         self.definitions.len()

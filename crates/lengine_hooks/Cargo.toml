@@ -8,6 +8,8 @@ repository.workspace = true
 
 [dependencies]
 lcore = { path = "../lcore" }
-lmods = { path = "../lmods" }
+# `lmods` NO es dependencia de este crate (los hooks son tipos puros: el
+# host los convierte en `ModEvent::EngineHook` por su cuenta). Declararla
+# arrastraba el backend WASM de lmods a todos sus consumidores.
 serde = { workspace = true }
 thiserror = { workspace = true }

@@ -40,19 +40,22 @@
 
 ## AHORA MISMO ESTAMOS AQUÍ
 
-No hay ninguna fase en curso: **1 → 17 están hechas** y el APK final está
-publicado en la release `apk-2026-12-21-final`. Lo siguiente es contenido y
-juegos por defecto mediante mods (Adenda 4), sin tocar la ruta crítica del
-motor.
+Fase 17 **integrada en el runtime/Android** en `wip/fase-17-integracion`
+(fluidos, partículas vinculadas, worldgen por mods, engine hooks,
+materiales y post-proceso validado con naga), con las ramas
+`wip/fase-11-shaders` y `wip/fase-12-pulido` ya mergeadas en ella. Pendiente
+de la tanda: CI verde en la rama, merge a `master` y release del APK final
+con la integración. Lo siguiente después es contenido y juegos por defecto
+mediante mods (Adenda 4), sin tocar la ruta crítica del motor.
 
-> **Alcance del cierre (2026-12-21):** la Fase 17 se cierra con los crates
-> nuevos (`lfluids`, `lparticles_linked`, `lworldgen_mods`, `lengine_hooks`)
-> y los añadidos de materiales/post-proceso en `ltextures`/`lshader` como
-> lógica pura + tests, sin cablearlos a `lserver`/`landroid` (mismo criterio
-> que otras fases con crates aislados). Las ramas `wip/fase-11-shaders` y
-> `wip/fase-12-pulido` siguen sin mergear a `master`; lo que sí está en
-> `master` de esas fases son los crates `lshader`, `lpkg` y `lsecure`. El
-> resto de ramas `wip/fase-*` (13→17) están mergeadas en `master`.
+> **Alcance del cierre original (2026-12-21, superado por la integración):**
+> la Fase 17 se cerró como lógica pura + tests sin cablear a
+> `lserver`/`landroid`. El propietario pidió luego integrarla en el APK:
+> ver NOTES.md «Fase 17 INTEGRADA en el runtime/Android». Subsets honestos:
+> el agua generada estática no fluye, los materiales aportan color base
+> (sin atlas GPU), y tienda (`lpkg`/`ModStore`) y login (`lsecure`/
+> `SecureLogin`) quedan como primitivas compiladas sin flujo interactivo
+> (no hay servidor ni UI en modo solo).
 
 ---
 

@@ -36,6 +36,20 @@ lphys = { path = "../lphys" }
 # WASM (wasmtime) para no arrastrarlo al target aarch64-linux-android; el
 # modo solo usa únicamente el runtime Luau.
 lmods = { path = "../lmods", default-features = false }
+# FASE 17 — cables de runtime (lógica pura, sin GPU ni red; compilan en
+# host y en Android y los consumen `solo_mods`/`app`):
+# * `lfluids`: agua/lava/magma con flujo real + daño por contacto.
+# * `lparticles_linked`: partículas ancladas a nodos/entidades.
+# * `lworldgen_mods`: decoración/árboles de worldgen declarados por mods.
+# * `lengine_hooks`: engine hooks profundos con tipos tipados.
+lfluids = { path = "../lfluids" }
+lparticles_linked = { path = "../lparticles_linked" }
+lworldgen_mods = { path = "../lworldgen_mods" }
+lengine_hooks = { path = "../lengine_hooks" }
+# Config tipada (`luanti.toml`): el gate de consentimiento de capacidades
+# peligrosas del modo solo lee `[mods].dangerous_capabilities` de ahí
+# (Fase 17; ausente = consentimiento local, ver `SoloMods::new_with_consent`).
+lsettings = { path = "../lsettings" }
 # Serialización de la config por datos de controles (`controls.toml`,
 # ola A2c) y del registro de contenidos de mods.
 serde = { workspace = true }

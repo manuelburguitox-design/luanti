@@ -352,7 +352,16 @@ impl VisualState {
                 .close_form(form_id.clone(), player)
                 .map_err(|error| error.to_string()),
             ModCommand::SetPostprocessEffect { wgsl } => {
-                self.postprocess_wgsl = Some(wgsl.clone());
+                // Fase 11/17: vacío/espacios LIMPIA el efecto (el host
+                // restaura el passthrough); cualquier otro WGSL se retiene
+                // tal cual (la validación real con naga la hace el host al
+                // aplicarlo en `lrender`).
+                let trimmed = wgsl.trim();
+                self.postprocess_wgsl = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
                 Ok(())
             }
             _ => return None,
@@ -1130,14 +1139,19 @@ mod tests {
             Some(Ok(()))
         );
         assert_eq!(state.postprocess_wgsl(), Some(wgsl));
-        // Un segundo comando sobrescribe el efecto anterior (último gana).
+        // Fase 11/17: un WGSL vacío/espacios limpia el efecto (passthrough).
         assert_eq!(
             state.apply(&ModCommand::SetPostprocessEffect {
                 wgsl: String::new()
             }),
             Some(Ok(()))
         );
-        assert_eq!(state.postprocess_wgsl(), Some(""));
+        assert_eq!(state.postprocess_wgsl(), None);
+        assert_eq!(
+            state.apply(&ModCommand::SetPostprocessEffect { wgsl: "   ".into() }),
+            Some(Ok(()))
+        );
+        assert_eq!(state.postprocess_wgsl(), None);
     }
 
     #[test]

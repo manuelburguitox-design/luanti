@@ -709,6 +709,8 @@ const POSTPROCESS_UNIFORM_BYTES: u64 = 256;
 /// post-proceso siempre tenga un pipeline válido y el flujo sea uniforme
 /// (siempre se dibuja en la escena fuera de pantalla y luego se muestra).
 const POSTPROCESS_PASSTHROUGH_WGSL: &str = r#"
+struct Uniforms {};
+
 @group(0) @binding(0) var<uniform> uni: Uniforms;
 @group(0) @binding(1) var scene_texture: texture_2d<f32>;
 @group(0) @binding(2) var scene_sampler: sampler;
@@ -764,6 +766,12 @@ pub struct Renderer<'s> {
     postprocess_bind_group: Option<wgpu::BindGroup>,
     postprocess_uniform_buffer: wgpu::Buffer,
     postprocess_sampler: wgpu::Sampler,
+    /// WGSL del efecto de post-proceso activo (Fase 11/17): caché del
+    /// último WGSL aplicado para que [`Renderer::set_postprocess_effect`]
+    /// sea barato cuando el frontend lo llama cada frame con el mismo
+    /// efecto (no se recrea shader/pipeline ni se reescriben uniforms).
+    /// `None` = passthrough.
+    postprocess_wgsl: Option<String>,
     chunks: ChunkMeshes,
     settings: RenderSettings,
 }
@@ -1224,6 +1232,7 @@ impl<'s> Renderer<'s> {
             postprocess_bind_group: Some(postprocess_bind_group),
             postprocess_uniform_buffer,
             postprocess_sampler,
+            postprocess_wgsl: None,
             chunks: ChunkMeshes::new(),
             settings: RenderSettings::default(),
         })
@@ -1343,15 +1352,49 @@ impl<'s> Renderer<'s> {
     /// Nunca hace pánico: un WGSL inválido se ignora y deja el efecto
     /// desactivado (la escena sigue renderizándose sin post-proceso).
     pub fn set_postprocess_effect(&mut self, wgsl: Option<&str>) {
-        let wgsl = wgsl.unwrap_or(POSTPROCESS_PASSTHROUGH_WGSL);
-        // create_shader_module nunca falla en wgpu 31 (los errores de
-        // compilación son no-capturados). Un WGSL inválido se detecta al
-        // crear el pipeline; si falla, desactivamos el efecto.
+        // Normaliza: vacío/espacios = limpiar el efecto (passthrough).
+        let requested = wgsl.map(str::trim).filter(|source| !source.is_empty());
+        // Caché (Fase 11/17): el frontend llama a este método cada frame
+        // mientras el mod mantenga el efecto; si ya está activo el mismo
+        // WGSL (o ya hay passthrough y se pide passthrough) no hay nada que
+        // recrear.
+        match (requested, self.postprocess_wgsl.as_deref()) {
+            (Some(active), Some(cached)) if active == cached => return,
+            (None, None) => return,
+            _ => {}
+        }
+        // Validación real (Fase 11/17): `lshader::resolve` con WGSL crudo +
+        // consentimiento (naga 31) ANTES de tocar la GPU. Un WGSL inválido
+        // se rechaza y conserva el efecto actual (logueado): nunca se
+        // recrea un pipeline roto ni se tumba el frame.
+        let fragment: String = match requested {
+            None => POSTPROCESS_PASSTHROUGH_WGSL.to_string(),
+            Some(source) => {
+                if !source.contains("fs_main") {
+                    tracing::warn!(
+                        "lrender: post-proceso rechazado: el WGSL no declara el entry point fs_main"
+                    );
+                    return;
+                }
+                let policy = lshader::ShaderPolicy::allow_raw(lshader::ShaderLimits::default());
+                let resolved =
+                    lshader::resolve(lshader::ShaderSource::Raw(source.to_string()), &policy);
+                if let Some(err) = &resolved.error {
+                    tracing::warn!(%err, "lrender: post-proceso rechazado (WGSL inválido); se conserva el efecto actual");
+                    return;
+                }
+                if resolved.is_fallback() {
+                    tracing::warn!("lrender: post-proceso en fallback passthrough; se conserva el efecto actual");
+                    return;
+                }
+                resolved.plan.wgsl
+            }
+        };
         let shader = self
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("postprocess-shader"),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+                source: wgpu::ShaderSource::Wgsl(fragment.into()),
             });
 
         let pipeline_layout = self
@@ -1417,7 +1460,11 @@ impl<'s> Renderer<'s> {
         );
 
         self.postprocess_pipeline = Some(pipeline);
-        tracing::info!("lrender: efecto de post-proceso activado (capa 3)");
+        self.postprocess_wgsl = requested.map(str::to_string);
+        tracing::info!(
+            effect = self.postprocess_wgsl.is_some(),
+            "lrender: efecto de post-proceso aplicado (capa 3)"
+        );
     }
 
     /// Sobrescribe los valores de uniforme del efecto activo (bytes
