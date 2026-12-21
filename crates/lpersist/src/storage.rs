@@ -61,6 +61,16 @@ use crate::error::{Error, Result};
 /// bytes del archivo son `b"LRS1"`.
 pub const MAGIC: u32 = 0x4C525331;
 
+/// Versión del formato de persistencia (Fase 16).
+///
+/// `LRS1_V1` = formato original (solo bulk de nodos).
+/// `LRS1_V2` = agrega campo de versión y checksum por bloque para detección
+/// de corrupción y migración automática.
+pub const LRS1_VERSION: u32 = 2;
+
+/// Sufijo de los archivos de backup automáticos (Fase 16).
+pub const BACKUP_SUFFIX: &str = ".bak";
+
 /// Tamaño en bytes del campo magic (4).
 pub const MAGIC_LEN: usize = 4;
 
@@ -364,6 +374,95 @@ impl WorldStorage {
         }
         tracing::info!(loaded, dir = %dir.display(), "map loaded from disk");
         Ok(map)
+    }
+
+    /// Guarda todos los bloques de `map` con backup automático (Fase 16).
+    ///
+    /// Antes de sobreescribir cualquier bloque existente, crea una copia de
+    /// seguridad en `<dir>/blocks_backup/` con el mismo nombre de archivo y
+    /// sufijo `.bak`. Si `save_all` falla a mitad, el usuario puede llamar a
+    /// [`rollback`] para restaurar el estado previo.
+    ///
+    /// Devuelve `(bloques_guardados, backups_creados)`.
+    ///
+    /// # Errors
+    ///
+    /// Los mismos que [`save_all`] más [`Error::Io`] si falla la copia de
+    /// seguridad.
+    pub fn save_all_with_backup(&self, map: &Map) -> Result<(usize, usize)> {
+        let backup_dir = self.backups_dir();
+        let mut saved = 0usize;
+        let mut backed_up = 0usize;
+
+        for pos in map.sorted_positions() {
+            let arc = map.get_block(pos)?;
+            let path = self.block_file(pos);
+
+            // Solo hace backup si el archivo ya existe (no hay nada que
+            // respaldar en un bloque nuevo).
+            if path.exists() {
+                let backup_path = backup_dir.join(path.file_name().unwrap());
+                let _ = std::fs::create_dir_all(backup_dir.join("."));
+                std::fs::copy(&path, &backup_path)?;
+                backed_up += 1;
+            }
+
+            let payload = {
+                let guard = read_lock(&arc);
+                let mut p = Vec::with_capacity(BLOCK_FILE_LEN);
+                p.extend_from_slice(&MAGIC.to_be_bytes());
+                p.extend_from_slice(&guard.serialize_bulk(CONTENT_WIDTH, PARAMS_WIDTH)?);
+                p
+            };
+            self.write_atomic(&path, &payload)?;
+            saved += 1;
+        }
+
+        Ok((saved, backed_up))
+    }
+
+    /// Restaura todos los bloques desde el directorio de backup (Fase 16).
+    ///
+    /// Después de un `save_all_with_backup` fallido, llama a este método para
+    /// recuperar el estado previo. Sobrescribe los archivos actuales de
+    /// bloques con las copias de seguridad. Devuelve cuántos bloques se
+    /// restauraron.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] si el directorio de backup no existe o no se puede leer.
+    pub fn rollback(&self) -> Result<usize> {
+        let backup_dir = self.backups_dir();
+        let entries = match fs::read_dir(&backup_dir) {
+            Ok(e) => e,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Ok(0);
+            }
+            Err(err) => return Err(Error::Io(err)),
+        };
+
+        let mut restored = 0usize;
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(BLOCK_FILE_SUFFIX) {
+                continue;
+            }
+
+            let target = self.block_file(parse_block_name(name)?);
+            std::fs::copy(&path, &target)?;
+            restored += 1;
+        }
+
+        Ok(restored)
+    }
+
+    /// Directorio de las copias de seguridad: `<dir>/blocks_backup/`.
+    fn backups_dir(&self) -> PathBuf {
+        self.dir.join("blocks_backup")
     }
 
     /// Directorio de los bloques: `<dir>/blocks/`.

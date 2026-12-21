@@ -210,6 +210,7 @@ mod tests {
             proto_version: 7,
             auth_methods: 0,
             legacy_player_name_casing: "rust_client".to_owned(),
+            api_version: lcore::API_VERSION,
         };
         let (cmd, payload) = wire!(TOCLIENT_HELLO, &hello);
         let msg = ServerMessage::decode(cmd, &payload).expect("decode");

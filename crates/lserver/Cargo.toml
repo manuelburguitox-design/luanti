@@ -28,6 +28,10 @@ lpersist = { path = "../lpersist" }
 # credenciales con lauth::AuthManager (hash salteado en reposo; la password
 # viaja EN CLARO por TCP hasta la fase 7, SRP-6a/TLS — ver ServerConfig).
 lauth = { path = "../lauth" }
+# Registro de ítems (Fase 14, ola A5): ítems, herramientas, armaduras,
+# comida, combustible, líquidos y drops de nodos. Lo usa el servidor para
+# resolver ítems en recetas, drops y consultas de mods.
+litems = { path = "../litems" }
 # Física de vóxeles (crate hermano de la ola A3; ver NOTES.md): el servidor
 # simula las entidades (gravedad + colisión + caída) con lphys en el tick de
 # mundo y expone su control a los mods por comandos/consultas/eventos.

@@ -1,0 +1,11 @@
+[package]
+name = "laudio"
+description = "Sistema de audio del motor Luanti: sonidos 2D/3D, música y ambiente"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }

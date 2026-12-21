@@ -1,0 +1,29 @@
+[package]
+name = "lbenches"
+description = "Benchmarks de rendimiento del motor Luanti (Fase 16)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lcore = { path = "../lcore" }
+lmap = { path = "../lmap" }
+lserver = { path = "../lserver" }
+lmods = { path = "../lmods" }
+criterion = "0.5"
+
+[[bench]]
+name = "map_generation"
+harness = false
+
+[[bench]]
+name = "block_serialization"
+harness = false
+
+[[bench]]
+name = "mod_command_drain"
+harness = false
+
+[dev-dependencies]
+criterion = "0.5"

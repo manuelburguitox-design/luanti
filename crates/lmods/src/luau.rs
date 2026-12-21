@@ -354,6 +354,9 @@ impl ScriptHandlers {
             ModEvent::ParticleEmitted { .. } => self.on_particle_emitted.as_ref(),
             ModEvent::FormEvent { .. } => self.on_form_event.as_ref(),
             ModEvent::CameraMoved { .. } => self.on_camera_moved.as_ref(),
+            // Fase 13: eventos de metadatos y clima, no-op en Luau.
+            ModEvent::NodeMetadataChange { .. } => None,
+            ModEvent::WeatherChange { .. } => None,
         }
     }
 }
@@ -522,6 +525,18 @@ impl LuauInstance {
                                 table.set("health", i64::from(state.health))?;
                                 table.set("on_ground", state.on_ground)?;
                                 Ok(Value::Table(table))
+                            }
+                            // Fase 13: metadatos de nodo y clima, no mapeados
+                            // a un valor Luau simple; se devuelven nil.
+                            ModQueryResult::NodeMetadata(_) => Ok(Value::Nil),
+                            ModQueryResult::Weather(_) => Ok(Value::Nil),
+                            // Fase 14: ítems, no mapeados a un valor Luau
+                            // simple en el ABI WASM/Luau; se devuelven nil.
+                            ModQueryResult::Item(_) => Ok(Value::Nil),
+                            ModQueryResult::ItemDrop(_) => Ok(Value::Nil),
+                            // Fase 16: versión de API como número.
+                            ModQueryResult::ApiVersion(version) => {
+                                Ok(Value::Number(version as f64))
                             }
                         }
                     }),

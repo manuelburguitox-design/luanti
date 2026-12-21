@@ -312,3 +312,88 @@ jobs:
             emulator.log
           retention-days: 14
           if-no-files-found: warn
+
+  # --- Fase 16: benchmarks de rendimiento ---
+  benchmarks:
+    name: benchmarks (criterio de rendimiento)
+    runs-on: ubuntu-latest
+    needs: [check]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Ejecutar benchmarks
+        run: cargo bench -p lbenches -- --output-format json > benches.json || true
+      - name: Subir resultados de benchmarks
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lbenches-results
+          path: benches.json
+          retention-days: 30
+
+  # --- Fase 16: APK final (release) con md5 ---
+  android-apk-final:
+    name: android APK final (release + md5)
+    runs-on: ubuntu-latest
+    needs: [android-apk]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Caché de Gradle (distribución + caches)
+        uses: actions/cache@v4
+        with:
+          path: ~/.gradle
+          key: gradle-${{ runner.os }}-${{ hashFiles('crates/landroid/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-${{ runner.os }}-
+      - name: Toolchain NDK (preinstalado o r29 por sdkmanager)
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK_BIN=$(ls -d "$SDK"/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin 2>/dev/null | sort -V | tail -1)
+          if [ -z "$NDK_BIN" ]; then
+            SDKMAN=$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)
+            echo "NDK preinstalado no encontrado; instalando r29 con $SDKMAN"
+            "$SDKMAN" --sdk_root="$SDK" "ndk;29.0.14206865" </dev/null
+            NDK_BIN=$(ls -d "$SDK"/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin 2>/dev/null | sort -V | tail -1)
+          fi
+          test -n "$NDK_BIN"
+          echo "$NDK_BIN" >> "$GITHUB_PATH"
+          {
+            echo "CC_aarch64_linux_android=$NDK_BIN/aarch64-linux-android26-clang"
+            echo "CXX_aarch64_linux_android=$NDK_BIN/aarch64-linux-android26-clang++"
+            echo "AR_aarch64_linux_android=$NDK_BIN/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK_BIN/aarch64-linux-android26-clang"
+          } >> "$GITHUB_ENV"
+      - name: Instalar cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Librería nativa + APK release (arm64)
+        working-directory: crates/landroid
+        run: |
+          cargo ndk -t arm64-v8a --platform 26 \
+              -o android/app/src/main/jniLibs/ \
+              build --release --manifest-path ../../Cargo.toml -p landroid
+          cd android && ./gradlew assembleRelease --no-daemon
+      - name: Calcular md5 del APK final
+        run: |
+          APK_PATH=$(ls crates/landroid/android/app/build/outputs/apk/release/*.apk | head -1)
+          echo "APK_PATH=$APK_PATH" >> "$GITHUB_ENV"
+          md5sum "$APK_PATH" | awk '{print $1}' > apk-release.md5
+          echo "APK MD5: $(cat apk-release.md5)"
+          echo "APK_SIZE: $(stat -c%s "$APK_PATH") bytes"
+      - name: Subir APK final + md5
+        uses: actions/upload-artifact@v4
+        with:
+          name: luanti-android-release
+          path: |
+            ${{ env.APK_PATH }}
+            apk-release.md5
+          retention-days: 30

@@ -220,6 +220,11 @@ pub(crate) struct Inner {
     /// Contenidos de mundo registrados (`lworldgen::register_contents`
     /// más el contenido declarado por mods; ola A1).
     pub(crate) contents: Arc<ContentDefinitions>,
+    /// Registro de ítems (Fase 14, ola A5): ítems, herramientas, armaduras,
+    /// comida, combustible, líquidos y drops. Lo usan recetas, drops de
+    /// nodos y consultas de mods. Detrás de Mutex para permitir registro
+    /// dinámico en runtime.
+    pub(crate) item_registry: Mutex<litems::ItemRegistry>,
     /// Ola A1: `true` cuando los mods declararon contenido nuevo. El sync
     /// `TOCLIENT_CONTENTS_SYNC` solo se envía en ese caso: sin contenido de
     /// mods el registro del cliente ( Generado con el mismo `lworldgen`) ya
@@ -290,6 +295,10 @@ pub(crate) struct Inner {
     /// los mods lo controlan por comandos/consultas validados, nunca tocan
     /// los `Body` directamente.
     pub(crate) entities: Mutex<EntityRegistry>,
+    /// Clima del mundo (Fase 13): lo establecen los mods con `SetWeather` y
+    /// lo leen con `GetWeather`; lo difunden por cable a los clientes. Valor
+    /// por defecto `"clear"`.
+    pub(crate) weather: Mutex<String>,
     /// Estado visual de los mods (ola A4, capa visual 2): los cinco
     /// registros (texturas, modelos, partículas, UI y cámaras) más la
     /// simulación de partículas/secuencias. Lo mutan los comandos visuales
@@ -390,6 +399,7 @@ impl Inner {
             map: Mutex::new(Map::new()),
             gen,
             contents: Arc::new(contents),
+            item_registry: Mutex::new(litems::ItemRegistry::new()),
             has_mod_contents,
             shutdown: Arc::new(Notify::new()),
             shutting_down: AtomicBool::new(false),
@@ -413,6 +423,8 @@ impl Inner {
             // Ola A3: registro de entidades vacío (lo pueblan los mods por
             // comandos; el tick de mundo lo simula con lphys).
             entities: Mutex::new(EntityRegistry::default()),
+            // Fase 13: clima por defecto "clear".
+            weather: Mutex::new("clear".to_string()),
             // Ola A4: estado visual de mods vacío (los comandos visuales lo
             // pueblan; el tick de mundo avanza partículas y cámaras).
             visual: Mutex::new(lmods::visual::VisualState::new()),
@@ -2417,6 +2429,7 @@ fn build_hello(config: &ServerConfig, client: &ToServerInit, proto_version: u16)
         // diferidos (NOTES.md).
         auth_methods: AUTH_MECHANISM_NONE,
         legacy_player_name_casing: client.player_name.clone(),
+        api_version: lcore::API_VERSION,
     }
 }
 

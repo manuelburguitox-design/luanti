@@ -530,6 +530,7 @@ impl Client {
             min_proto_version: PROTOCOL_VERSION_MIN,
             max_proto_version: PROTOCOL_VERSION_MAX,
             player_name: client.config.player_name.clone(),
+            api_version: lcore::API_VERSION,
         };
         let frame = encode_frame(TOSERVER_INIT, &init)?;
         client.send_frame(frame).await?;
@@ -1262,6 +1263,7 @@ mod tests {
             proto_version: PROTOCOL_VERSION_MAX,
             auth_methods: AUTH_MECHANISM_NONE,
             legacy_player_name_casing: "rust_client".to_owned(),
+            api_version: lcore::API_VERSION,
         }
     }
 

@@ -277,6 +277,10 @@ pub(crate) struct ServerHost {
     /// default seguro). Detrás de `Mutex` con recuperación de veneno
     /// (misma política que el resto del servidor).
     capabilities: Mutex<HashMap<String, Vec<Capability>>>,
+    /// Eventos pendientes de despachar a los mods tras ejecutar comandos
+    /// (Fase 13: `NodeMetadataChange`, `WeatherChange`). `execute_command`
+    /// los acumula; `drain_and_execute` los despacha.
+    pending_events: Mutex<Vec<ModEvent>>,
 }
 
 impl ServerHost {
@@ -285,6 +289,7 @@ impl ServerHost {
         Arc::new(Self {
             inner,
             capabilities: Mutex::new(HashMap::new()),
+            pending_events: Mutex::new(Vec::new()),
         })
     }
 
@@ -669,6 +674,77 @@ impl ModHostAccess for ServerHost {
                     "engine hook registrado (ola A3)"
                 );
             }
+            // Fase 13: metadatos de nodo.
+            ModCommand::SetNodeMetadata { pos, key, value } => {
+                // Leer el valor anterior para el evento de cambio.
+                let map = lock_map(&self.inner.map);
+                let old_value = map.get_metadata(pos, &key);
+                drop(map);
+                // Escribir el nuevo valor.
+                let map = lock_map(&self.inner.map);
+                map.set_metadata(pos, &key, value.clone());
+                drop(map);
+                // Evento para los mods con capacidad `node_metadata`.
+                let event = lmods::ModEvent::NodeMetadataChange {
+                    pos,
+                    key,
+                    old_value,
+                    new_value: Some(value),
+                    player: mod_name.to_owned(),
+                };
+                lock_shared("eventos pendientes", &self.pending_events)
+                    .push(event);
+            }
+            ModCommand::RemoveNodeMetadata { pos, key } => {
+                let map = lock_map(&self.inner.map);
+                let old_value = map.get_metadata(pos, &key);
+                let removed = map.remove_metadata(pos, &key);
+                drop(map);
+                if removed {
+                    let event = lmods::ModEvent::NodeMetadataChange {
+                        pos,
+                        key,
+                        old_value,
+                        new_value: None,
+                        player: mod_name.to_owned(),
+                    };
+                    lock_shared("eventos pendientes", &self.pending_events)
+                        .push(event);
+                }
+            }
+            // Fase 13: clima del mundo.
+            ModCommand::SetWeather { weather } => {
+                let old = {
+                    let mut w = self.inner.weather.lock().unwrap_or_else(|e| e.into_inner());
+                    let previous = w.clone();
+                    *w = weather.clone();
+                    previous
+                };
+                if old != weather {
+                    let event = lmods::ModEvent::WeatherChange { weather };
+                    lock_shared("eventos pendientes", &self.pending_events)
+                        .push(event);
+                }
+            }
+            // Fase 14: ítems — registrar un ítem.
+            ModCommand::RegisterItem { def } => {
+                let mut reg = self.inner.item_registry.lock().unwrap_or_else(|e| e.into_inner());
+                let name = def.name.clone();
+                match reg.register(def) {
+                    Ok(id) => debug!(
+                        mod = mod_name,
+                        item = %name,
+                        ?id,
+                        "ítem registrado por mod"
+                    ),
+                    Err(err) => warn!(
+                        mod = mod_name,
+                        item = %name,
+                        %err,
+                        "registro de ítem rechazado"
+                    ),
+                }
+            }
             // Ola A4: Capa visual 2. Todos los comandos visuales ya se
             // aplicaron arriba con `VisualState::apply`; estas variantes
             // existen aquí solo para que el match sea exhaustivo.
@@ -684,7 +760,8 @@ impl ModHostAccess for ServerHost {
             | ModCommand::SpawnEmitter { .. }
             | ModCommand::RemoveEmitter { .. }
             | ModCommand::OpenForm { .. }
-            | ModCommand::CloseForm { .. } => {}
+            | ModCommand::CloseForm { .. }
+            | ModCommand::_ItemPlaceholder => {}
         }
         Ok(())
     }
@@ -709,6 +786,27 @@ impl ModHostAccess for ServerHost {
                 .map_or(ModQueryResult::NotFound, |state| {
                     ModQueryResult::Entity(Box::new(state))
                 }),
+            // Fase 13: metadatos de nodo y clima.
+            ModQuery::GetNodeMetadata { pos, key } => {
+                let map = lock_map(&self.inner.map);
+                ModQueryResult::NodeMetadata(map.get_metadata(*pos, &key))
+            }
+            ModQuery::GetWeather => {
+                ModQueryResult::Weather(self.inner.weather.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            }
+            // Fase 14: ítems — consulta de definición.
+            ModQuery::GetItem { name } => {
+                ModQueryResult::Item(Box::new(
+                    self.inner.item_registry.lock().unwrap_or_else(|e| e.into_inner())
+                        .get_by_name(name.as_str())
+                        .cloned()
+                        .unwrap_or_else(|| litems::ItemDef::new(name, "ítem desconocido")),
+                ))
+            }
+            // Fase 16: versión de API.
+            ModQuery::GetApiVersion => {
+                ModQueryResult::ApiVersion(lcore::API_VERSION)
+            }
         };
         // Traza de auditoría de las consultas síncronas de los mods.
         debug!(mod = mod_name, ?result, "consulta de mod resuelta");
@@ -1083,6 +1181,15 @@ fn drain_and_execute(registry: &mut ModRegistry, host: &ServerHost) {
         }
         for event in &events {
             dispatch_visual_event(registry, event);
+        }
+    }
+    // Fase 13: despacha eventos pendientes de metadatos de nodo y clima
+    // acumulados por `execute_command`.
+    let mut pending = lock_shared("eventos pendientes", &host.pending_events);
+    let pending: Vec<ModEvent> = pending.drain(..).collect();
+    for event in &pending {
+        if let Err(err) = registry.dispatch_event(event) {
+            warn!(?event, %err, "errores despachando evento de fase 13");
         }
     }
 }

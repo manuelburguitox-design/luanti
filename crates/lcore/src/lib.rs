@@ -23,6 +23,21 @@ pub const MAP_BLOCK_SIZE: i16 = 16;
 /// Total de nodos dentro de un MapBlock: 16³ = 4096.
 pub const MAP_BLOCK_AREA: i32 = 4096;
 
+/// Versión de la API del motor (Fase 16).
+///
+/// Se incrementa cuando cambia el protocolo de red, los comandos de mods,
+/// los mensajes de cable o el formato de guardado. Clientes y servidores
+/// negocian en el handshake: si difieren, se rechaza la conexión con una
+/// denegación versión. Los mods pueden consultarla con `get_api_version` para
+/// saber qué funcionalidades están disponibles.
+///
+/// Semántica: MAJOR.MINOR.PATCH empaquetado en u32
+/// (MAJOR << 16 | MINOR << 8 | PATCH).
+/// - MAJOR: cambio incompatible (protocolo, comandos de mods, formato).
+/// - MINOR: nueva funcionalidad retrocompatible.
+/// - PATCH: corrección sin cambios de API.
+pub const API_VERSION: u32 = 0x0001_0000; // 1.0.0
+
 #[cfg(test)]
 mod tests {
     use super::*;

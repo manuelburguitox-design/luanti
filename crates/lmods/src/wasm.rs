@@ -784,7 +784,10 @@ impl ModInstance for WasmInstance {
             | ModEvent::ModelLoaded { .. }
             | ModEvent::ParticleEmitted { .. }
             | ModEvent::FormEvent { .. }
-            | ModEvent::CameraMoved { .. } => Ok(()),
+            | ModEvent::CameraMoved { .. }
+            // Fase 13: eventos de metadatos y clima, no-op en WASM.
+            | ModEvent::NodeMetadataChange { .. }
+            | ModEvent::WeatherChange { .. } => Ok(()),
         }
     }
 
@@ -1045,6 +1048,14 @@ fn handle_host_query(
         // Ola A3: `get_entity` tampoco está en el ABI WASM (mismo patrón que
         // Inventory): el host WASM nunca devuelve Entity; brazo defensivo.
         ModQueryResult::Entity(_) => abi::QUERY_BAD_REQUEST,
+        // Fase 13: metadatos de nodo y clima no están en el ABI WASM.
+        ModQueryResult::NodeMetadata(_) => abi::QUERY_BAD_REQUEST,
+        ModQueryResult::Weather(_) => abi::QUERY_BAD_REQUEST,
+        // Fase 14: ítems no están en el ABI WASM.
+        ModQueryResult::Item(_) => abi::QUERY_BAD_REQUEST,
+        ModQueryResult::ItemDrop(_) => abi::QUERY_BAD_REQUEST,
+        // Fase 16: versión de API no está en el ABI WASM.
+        ModQueryResult::ApiVersion(_) => abi::QUERY_BAD_REQUEST,
     }
 }
 
@@ -1140,6 +1151,20 @@ fn parse_query(name: &str, args: &[u8]) -> std::result::Result<ModQuery, ParseEr
                 ));
             }
             Ok(ModQuery::GetTime)
+        }
+        // Fase 14: `get_item` lee la definición de un ítem por nombre.
+        "get_item" => {
+            let name = parse_length_prefixed(args, 0, "get_item")?;
+            Ok(ModQuery::GetItem { name })
+        }
+        // Fase 16: `get_api_version` lee la versión de la API del motor.
+        "get_api_version" => {
+            if !args.is_empty() {
+                return Err(ParseError::Malformed(
+                    "get_api_version expects no arguments".into(),
+                ));
+            }
+            Ok(ModQuery::GetApiVersion)
         }
         _ => Err(ParseError::Unknown),
     }

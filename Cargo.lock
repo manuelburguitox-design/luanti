@@ -1709,6 +1709,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "laudio"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "lauth"
 version = "0.1.0"
 dependencies = [
@@ -1878,6 +1886,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
+name = "litems"
+version = "0.1.0"
+dependencies = [
+ "lcore",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "litrs"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1927,6 +1944,7 @@ dependencies = [
  "glam",
  "lcamera",
  "lcore",
+ "litems",
  "lmodels",
  "lparticles",
  "ltextures",
@@ -2049,6 +2067,7 @@ dependencies = [
  "lauth",
  "lclient",
  "lcore",
+ "litems",
  "llight",
  "lmap",
  "lmods",

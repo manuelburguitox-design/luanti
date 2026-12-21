@@ -1,0 +1,12 @@
+[package]
+name = "litems"
+description = "Registro de ítems del motor Luanti: ítems, herramientas, armaduras, comida, combustible, líquidos y drops de nodos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lcore = { path = "../lcore" }
+serde = { workspace = true }
+thiserror = { workspace = true }

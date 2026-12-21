@@ -44,3 +44,24 @@ winit = "0.30"          # windowing/event loop con feature `android-game-activit
 pollster = "0.3"        # block_on del bootstrap async de lrender en Event::Resumed
 raw-window-handle = "0.6"  # handles de surface para wgpu (OwnedWindowHandle con acquire/release en Android)
 paranoid-android = "0.2"   # tracing → logcat (lo usa el ejemplo known-good rust-mobile)
+
+# --- Fase 16: perfil de release optimizado (máximo rendimiento) ---
+# LTO (enlace en tiempo de link) + codegen-units=1 (mejor optimización por
+# crate, más lento de compilar pero más rápido de ejecutar) + strip (quita
+# símbolos de depuración del binario final) + panic=abort (binario más
+# pequeño y rápido: no emite código de desenrollado de pila).
+# Se aplica a perfiles de release: `cargo build --release` y
+# `cargo ndk ... --release` para el APK final.
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+debug = 0
+overflow-checks = false
+
+# --- Fase 16: perfil de benchmarks (release con símbolos para profiling) ---
+[profile.bench]
+inherits = "release"
+debug = 1
