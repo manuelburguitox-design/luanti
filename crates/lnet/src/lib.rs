@@ -66,6 +66,7 @@
 //!     min_proto_version: 1,
 //!     max_proto_version: 2,
 //!     player_name: "alice".to_owned(),
+//!     api_version: lcore::API_VERSION,
 //! };
 //! let frame = encode_frame(TOSERVER_INIT, &msg).expect("serialize");
 //! let (cmd, payload) = decode_frame(&frame).expect("frame");
