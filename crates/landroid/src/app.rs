@@ -848,6 +848,14 @@ impl App {
         // jugador en este frame; al desaparecer se restauran los valores por
         // defecto de la cámara del jugador.
         self.apply_mod_camera();
+        // Fase 11: aplicar el efecto de post-proceso (shader de mod) a la
+        // escena dibujada. Se reaplica cada frame mientras el mod mantenga
+        // el WGSL activo (el renderizador lo descarta al recibir None).
+        if let Some(wgsl) = self.mods.visual().postprocess_wgsl() {
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_postprocess_effect(Some(wgsl));
+            }
+        }
     }
 
     /// Aplica la cámara activa de mods (ola A4) sobre `self.camera`:

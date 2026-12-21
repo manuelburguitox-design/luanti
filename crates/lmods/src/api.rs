@@ -287,6 +287,15 @@ pub enum ModCommand {
         /// Nombre del jugador.
         player: String,
     },
+    /// Activa un efecto de post-proceso de capa 3 (shader de mod). El `wgsl`
+    /// es el fragment shader resuelto por [`lshader::resolve`]; el host lo
+    /// aplica a la escena dibujada (capa visual 2 → capa 3).
+    /// Capability: [`Capability::RawShaders`] (peligrosa: suministrar WGSL
+    /// crudo al renderizador, gated por consentimiento explícito).
+    SetPostprocessEffect {
+        /// Código WGSL del fragment shader de post-proceso.
+        wgsl: String,
+    },
 }
 
 /// Consulta síncrona de solo lectura sobre el mundo.
@@ -325,6 +334,7 @@ impl ModCommand {
             Self::RemoveEmitter { .. } => Capability::Particles,
             Self::OpenForm { .. } => Capability::Ui,
             Self::CloseForm { .. } => Capability::Ui,
+            Self::SetPostprocessEffect { .. } => Capability::RawShaders,
         }
     }
 }

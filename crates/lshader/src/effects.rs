@@ -512,21 +512,21 @@ impl ColorGradingEffect {
     }
 
     pub fn to_wgsl(&self) -> String {
-        format!(
-            r#"struct Uniforms {{
+        // Sin argumentos de formato: literal fijo (el tinte va en uniforme).
+        r#"struct Uniforms {
     contrast: f32,
     brightness: f32,
     saturation: f32,
     gamma: f32,
     tint: vec3<f32>,
     temperature: f32,
-}};
+};
 @group(0) @binding(0) var<uniform> uni: Uniforms;
 @group(0) @binding(1) var scene_texture: texture_2d<f32>;
 @group(0) @binding(2) var scene_sampler: sampler;
 
 @fragment
-fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     let color = textureSample(scene_texture, scene_sampler, uv);
     let c0 = (color.rgb - 0.5) * uni.contrast + 0.5 + uni.brightness;
     let lum = dot(c0, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -536,8 +536,8 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
     let c3 = pow(c2, inv_gamma);
     let c4 = c3 + vec3<f32>(uni.temperature, 0.0, -uni.temperature) * 0.1;
     return vec4<f32>(clamp(c4, vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(1.0, 1.0, 1.0)), color.a);
-}}"#
-        )
+}"#
+        .to_string()
     }
 
     pub fn uniform_infos(&self) -> Vec<UniformInfo> {

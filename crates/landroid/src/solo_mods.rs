@@ -894,7 +894,8 @@ impl SoloMods {
                 | ModCommand::SpawnEmitter { .. }
                 | ModCommand::RemoveEmitter { .. }
                 | ModCommand::OpenForm { .. }
-                | ModCommand::CloseForm { .. } => {}
+                | ModCommand::CloseForm { .. }
+                | ModCommand::SetPostprocessEffect { .. } => {}
             }
         }
     }
