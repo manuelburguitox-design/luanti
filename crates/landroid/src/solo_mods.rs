@@ -1116,6 +1116,50 @@ impl SoloMods {
 
     // -- Fase 17: fluidos, partículas vinculadas, worldgen y hooks --------
 
+    /// Despacha un [`HookType`] a los mods registrados (Fase 17): cada hook
+    /// registrado recibe un [`ModEvent::EngineHook`] con su subsistema y el
+    /// nombre canónico del hook. Sin hooks del tipo registrado es un no-op
+    /// barato (el frontend lo llama por frame).
+    ///
+    /// NO drena: los comandos que encolen los handlers los recoge el drenaje
+    /// del llamador (evita reentrar el drenaje desde dentro de él).
+    pub fn dispatch_engine_hook(&mut self, hook_type: HookType) {
+        if self.hooks.hooks_for(hook_type).is_empty() {
+            return;
+        }
+        let subsystems: Vec<String> = self
+            .hooks
+            .hooks_for(hook_type)
+            .iter()
+            .filter(|def| def.enabled)
+            .map(|def| def.subsystem.clone())
+            .collect();
+        for subsystem in &subsystems {
+            self.hooks.dispatch_hook(hook_type, subsystem.clone(), None);
+        }
+        let events: Vec<(String, String)> = self
+            .hooks
+            .pending_events()
+            .iter()
+            .map(|event| {
+                (
+                    event.subsystem.clone(),
+                    hook_type_name(event.hook_type).to_string(),
+                )
+            })
+            .collect();
+        self.hooks.clear_pending_events();
+        for (subsystem, hook) in events {
+            if let Err(err) = self.registry.dispatch_event(&ModEvent::EngineHook {
+                subsystem,
+                hook,
+                target: None,
+            }) {
+                tracing::warn!(%subsystem, %hook, %err, "landroid: errores despachando ModEvent::EngineHook");
+            }
+        }
+    }
+
     /// Registra la generación de mundo declarada por los mods cargados
     /// (sección `[worldgen]` de sus manifiestos) en [`Self::worldgen`]. El
     /// orden es determinista (los manifiestos y sus specs viajan en
@@ -1174,7 +1218,7 @@ impl SoloMods {
         }
         let air = world.contents().find_by_name("air").map(|(id, _)| id);
         for tree in &trees {
-            let roll = worldgen_roll(&tree.name, chunk, 0x7107);
+            let roll = worldgen_hash(0x7107, &tree.name, chunk);
             if !worldgen_chance_passes(roll, tree.chance) {
                 continue;
             }
@@ -1230,7 +1274,7 @@ impl SoloMods {
                 continue;
             };
             for attempt in 0..i64::from(decoration.max_per_chunk) {
-                let roll = worldgen_roll(&decoration.name, chunk, 0x1234 + attempt as u64);
+                let roll = worldgen_hash(0x1234 + attempt as u64, &decoration.name, chunk);
                 if !worldgen_chance_passes(roll, decoration.chance) {
                     continue;
                 }
@@ -1387,10 +1431,10 @@ impl SoloMods {
         let Some(id) = world.node_content_at(pos) else {
             return 0;
         };
-        let Some(name) = world.contents().get(id).map(|def| def.name.as_str()) else {
+        let Ok(name) = world.contents().get(id) else {
             return 0;
         };
-        if fluid_name_matches(name, state.fluid_type) {
+        if fluid_name_matches(&name.name, state.fluid_type) {
             def.contact_damage
         } else {
             0
@@ -1568,7 +1612,7 @@ fn default_linked_particle_system() -> ParticleSystem {
 /// que hacen las partículas de [`VisualState`].
 fn linked_to_live(particle: &lparticles_linked::ParticleState) -> LiveParticle {
     let fade = if particle.max_life > 0 {
-        (1.0 - f32::from(particle.age) / f32::from(particle.max_life)).clamp(0.0, 1.0)
+        (1.0 - particle.age as f32 / particle.max_life as f32).clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -1582,8 +1626,8 @@ fn linked_to_live(particle: &lparticles_linked::ParticleState) -> LiveParticle {
             fade,
         ],
         size: particle.current_size.max(0.05),
-        age: f32::from(particle.age),
-        life: f32::from(particle.max_life),
+        age: particle.age as f32,
+        life: particle.max_life as f32,
     }
 }
 

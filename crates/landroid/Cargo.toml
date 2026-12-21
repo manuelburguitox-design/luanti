@@ -46,10 +46,6 @@ lfluids = { path = "../lfluids" }
 lparticles_linked = { path = "../lparticles_linked" }
 lworldgen_mods = { path = "../lworldgen_mods" }
 lengine_hooks = { path = "../lengine_hooks" }
-# Config tipada (`luanti.toml`): el gate de consentimiento de capacidades
-# peligrosas del modo solo lee `[mods].dangerous_capabilities` de ahí
-# (Fase 17; ausente = consentimiento local, ver `SoloMods::new_with_consent`).
-lsettings = { path = "../lsettings" }
 # Serialización de la config por datos de controles (`controls.toml`,
 # ola A2c) y del registro de contenidos de mods.
 serde = { workspace = true }
@@ -92,3 +88,7 @@ lpkg = { path = "../lpkg" }
 # Login seguro del cliente (Fase 11, capa 3): SRP-6a + TLS (rustls/ring) para
 # conectar al servidor sin enviar la contraseña en claro. Solo target Android.
 lsecure = { path = "../lsecure" }
+# Config tipada (`luanti.toml`, Fase 17): el gate de consentimiento de
+# capacidades peligrosas del modo solo lee `[mods].dangerous_capabilities` de
+# ahí; solo `app` (cfg android) la consume.
+lsettings = { path = "../lsettings" }
