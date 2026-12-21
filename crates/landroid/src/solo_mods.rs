@@ -1245,7 +1245,7 @@ impl SoloMods {
                 continue;
             };
             // Tronco: de la superficie+1 hacia arriba (solo celdas de aire).
-            let top = surface + i16::from(tree.trunk_height);
+            let top = surface + tree.trunk_height;
             for y in (surface + 1)..=top {
                 let pos = V3S::new(x, y, z);
                 if worldgen_is_air(world, air, pos) {

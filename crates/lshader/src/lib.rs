@@ -47,4 +47,6 @@ pub use error::{Result, ShaderError};
 pub use limits::ShaderLimits;
 pub use policy::ShaderPolicy;
 pub use raw::RawWgsl;
-pub use resolve::{resolve, ResolvedShader, ResolvedUniform, ShaderKind, ShaderPlan, ShaderSource};
+pub use resolve::{
+    resolve, validate_full, ResolvedShader, ResolvedUniform, ShaderKind, ShaderPlan, ShaderSource,
+};

@@ -709,9 +709,12 @@ const POSTPROCESS_UNIFORM_BYTES: u64 = 256;
 /// post-proceso siempre tenga un pipeline válido y el flujo sea uniforme
 /// (siempre se dibuja en la escena fuera de pantalla y luego se muestra).
 const POSTPROCESS_PASSTHROUGH_WGSL: &str = r#"
-struct Uniforms {};
-
-@group(0) @binding(0) var<uniform> uni: Uniforms;
+// Passthrough: copia la escena sin modificarla. SIN uniformes a propósito:
+// naga rechaza structs vacíos (`TypeError::EmptyStruct`) y un uniform de
+// tamaño cero no es válido en el address space uniform (el bug que el Gate 2
+// del emulador cazó con `Validation Error` por frame). El binding 0 del
+// bind group (uniform buffer de efectos) queda sin referenciar por este
+// shader, algo que wgpu permite.
 @group(0) @binding(1) var scene_texture: texture_2d<f32>;
 @group(0) @binding(2) var scene_sampler: sampler;
 
@@ -1385,6 +1388,14 @@ impl<'s> Renderer<'s> {
                 }
                 if resolved.is_fallback() {
                     tracing::warn!("lrender: post-proceso en fallback passthrough; se conserva el efecto actual");
+                    return;
+                }
+                // Validación COMPLETA de naga (parse + Validator): el simple
+                // parseo tolera WGSL que el validador rechaza (p. ej. structs
+                // vacíos) y eso llegaría a la GPU como `Validation Error` en
+                // tiempo de ejecución (el bug del Gate 2).
+                if let Err(err) = lshader::validate_full(&resolved.plan.wgsl, &policy.limits) {
+                    tracing::warn!(%err, "lrender: post-proceso rechazado (naga validate); se conserva el efecto actual");
                     return;
                 }
                 resolved.plan.wgsl

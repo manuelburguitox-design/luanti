@@ -79,8 +79,11 @@ impl ResolvedShader {
 /// `@location(0)`, escena en `@group(0) @binding(1)` + sampler en 2).
 /// Siempre válido para naga.
 const PASSTHROUGH_WGSL: &str = r#"// Shader passthrough seguro (fallback de lshader).
-struct Uniforms {};
-@group(0) @binding(0) var<uniform> uni: Uniforms;
+// SIN uniformes: el binding 0 del bind group queda sin referenciar por el
+// shader (wgpu permite bindings del pipeline layout que el shader no usa),
+// porque naga RECHAZA structs vacíos (`TypeError::EmptyStruct`: "Structure
+// types must have at least one member") y un uniform de tamaño cero no es
+// válido en el address space uniform.
 @group(0) @binding(1) var scene_texture: texture_2d<f32>;
 @group(0) @binding(2) var scene_sampler: sampler;
 
@@ -188,6 +191,39 @@ pub fn resolve(source: ShaderSource, policy: &ShaderPolicy) -> ResolvedShader {
         Ok(plan) => ResolvedShader { plan, error: None },
         Err(err) => resolved_with_error(passthrough_plan(), err),
     }
+}
+
+/// Validación COMPLETA de WGSL con naga: parse + `Validator` completo
+/// (types/ir/const-interface/global-expr). Rechaza lo que el simple parseo
+/// tolera pero el validador no —p. ej. structs vacíos
+/// (`TypeError::EmptyStruct`), layouts uniform inválidos o varyings
+/// incompatibles—, que es lo que un backend GPU detectaría tarde como
+/// `Validation Error` en tiempo de ejecución.
+///
+/// La usan los hosts (p. ej. `lrender`) ANTES de enviar WGSL a la GPU.
+///
+/// # Errors
+///
+/// [`ShaderError::DslLimit`] si excede el límite de salida;
+/// [`ShaderError::WgslValidation`] con el error de naga (parse o validate).
+pub fn validate_full(wgsl: &str, limits: &ShaderLimits) -> Result<()> {
+    if wgsl.len() > limits.max_output_bytes {
+        return Err(ShaderError::DslLimit(format!(
+            "shader WGSL too large: {} bytes, max {}",
+            wgsl.len(),
+            limits.max_output_bytes
+        )));
+    }
+    let module = naga::front::wgsl::parse_str(wgsl)
+        .map_err(|e| ShaderError::WgslValidation(format!("{e}")))?;
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::default(),
+    );
+    validator
+        .validate(&module)
+        .map_err(|e| ShaderError::WgslValidation(format!("{e}")))?;
+    Ok(())
 }
 
 /// Valida WGSL con naga (si está disponible) y aplica el límite de salida.
@@ -315,8 +351,21 @@ mod tests {
 
     #[test]
     fn fallback_wgsl_is_valid_for_naga() {
-        let _module = naga::front::wgsl::parse_str(PASSTHROUGH_WGSL)
+        // Parse + validador completo: el passthrough no puede usar structs
+        // vacíos ni uniforms de tamaño cero (naga los rechaza).
+        validate_full(PASSTHROUGH_WGSL, &ShaderLimits::default())
             .expect("passthrough WGSL must be valid for naga");
+    }
+
+    #[test]
+    fn validate_full_rejects_empty_struct_uniforms() {
+        // El bug que tumbó al Gate 2: `struct Uniforms {};` + uniform de
+        // tamaño cero pasa el parseo pero el validador lo rechaza.
+        let bad = "struct Uniforms {};\n\
+                   @group(0) @binding(0) var<uniform> uni: Uniforms;\n\
+                   @fragment\n\
+                   fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }\n";
+        assert!(validate_full(bad, &ShaderLimits::default()).is_err());
     }
 
     #[test]
