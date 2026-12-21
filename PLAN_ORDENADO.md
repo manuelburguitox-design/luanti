@@ -2,7 +2,7 @@
 
 > Lista unificada y en orden. Los nombres viejos van entre paréntesis para
 > comparar con los documentos del repo.
-> Última actualización: 2026-12-21 (Fase 12 cerrada y publicada; Fase 13 en curso).
+> Última actualización: 2026-12-21 (Fase 14 cerrada y publicada; Fase 15 en curso).
 
 ---
 
@@ -22,6 +22,8 @@
 | 10 | Capa visual 2 | Texturas, modelos 3D con animaciones, partículas, UI/formspecs y cámaras, cableadas al render/UI/cámara en `lserver` y al modo solo Android (ola A4). Merge `4c75d167c`, CI verde + Gate 2 emulador. Último APK publicado: `apk-2026-12-20-a4`. |
 | 11 | Conectar shaders, tienda y login seguro | Shaders capa 3, tienda `lpkg`, login `lsecure` SRP-6a+TLS. Push a `wip/fase-11-shaders`. |
 | 12 | Pulido final | Dead zone del joystick (evitar tembleque en reposo), feedback de botones HUD, paleta de colores por bloque. Push a `wip/fase-12-pulido`. |
+| 13 | Mundo completo para mods | Metadatos de nodo (SetNodeMetadata/RemoveNodeMetadata/GetNodeMetadata, evento NodeMetadataChange, capacidad NodeMetadata), clima (SetWeather/GetWeather, evento WeatherChange), campo weather en Inner. Push a `wip/fase-13-mundo-mods`. |
+| 14 | Ítems, herramientas y máquinas | Registro de ítems (item_defs con nombre, stack_max, grupo, herramienta, comida, combustible), herramientas con daño y durabilidad, armaduras, comida, recetas, hornos, máquinas, líquidos y drops (ola A5). Push a `wip/fase-14-items-herramientas-maquinas`. |
 
 ---
 
@@ -29,7 +31,7 @@
 
 | # | Fase | Qué falta |
 |---|---|---|
-| 13 | Mundo completo para mods (rama `wip/fase-13-mundo-mods`) | **Metadatos de nodo**: `SetNodeMetadata`/`RemoveNodeMetadata` comandos, `GetNodeMetadata` consulta, evento `NodeMetadataChange`, capacidad `NodeMetadata` (cableados a `lmap::Map`). **Clima**: `SetWeather` comando, `GetWeather` consulta, evento `WeatherChange`. **Pendiente**: inventarios por nodo (cofre/horno), protección por `owner` en SetNode, callbacks de chunk generado/cargado. |
+| 15 | Audio (rama `wip/fase-15-audio`) | **Sonidos 2D**: UI, clics, notificaciones sin posición en el mundo. **Sonidos 3D**: posicionados en el mundo con atenuación por distancia desde la cámara. **Música de fondo**: bucle y transiciones. **Sonidos de ambiente**: viento, agua, cuevas según bioma/entorno. API para mods: disparar sonidos por comando/evento. Integración en landroid/lserver. |
 
 ---
 
@@ -37,16 +39,13 @@
 
 | # | Fase | Qué se hará |
 |---|---|---|
-| 13 | Mundo completo para mods (rama `wip/fase-13-mundo-mods`) | **Metadatos de nodo**: `SetNodeMetadata`/`RemoveNodeMetadata` comandos, `GetNodeMetadata` consulta, evento `NodeMetadataChange`, capacidad `NodeMetadata` (cableados a `lmap::Map`). **Clima**: `SetWeather` comando, `GetWeather` consulta, evento `WeatherChange`. **Pendiente**: inventarios por nodo (cofre/horno), protección por `owner` en SetNode, callbacks de chunk generado/cargado. |
-| 14 | Ítems, herramientas y máquinas | Ítems, armaduras, comida, recetas, hornos, máquinas, líquidos y drops (ola A5). |
-| 15 | Audio | Sonidos 2D/3D, música y ambiente en Android (ola A9). |
 | 16 | Rendimiento + APK final + evolución segura | Optimización máxima, benchmarks en CI, `api_version`, tests de contrato con mods, migraciones/backups del guardado y rollback (ola A11). |
 
 ---
 
 ## En una sola frase
 
-**1 → 12 ya están hechas (11 en `wip/fase-11-shaders`, 12 en `wip/fase-12-pulido`) · ahora vamos por la 13 (mundo completo para mods: metadata, inventarios, callbacks, protección, clima, chunks) · después 14 → 16, y al final de la 16 sale el APK final.**
+**1 → 14 ya están hechas (11 en `wip/fase-11-shaders`, 12 en `wip/fase-12-pulido`, 13 en `wip/fase-13-mundo-mods`, 14 en `wip/fase-14-items-herramientas-maquinas`) · ahora vamos por la 15 (Audio: sonidos 2D/3D, música, ambiente, API para mods) · después 16, y al final de la 16 sale el APK final.**
 
 ---
 
