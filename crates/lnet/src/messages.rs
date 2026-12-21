@@ -30,6 +30,11 @@ use serde::{Deserialize, Serialize};
 /// (`Server::handleCommand_Init`):
 /// `client_max >> supp_compr_modes >> min_net_proto_version
 /// >> max_net_proto_version >> playerName`.
+///
+/// Fase 16: se añade `api_version` al final para negociar la versión de la
+/// API del motor (compatibilidad de mods y protocolo). Los clientes viejos
+/// (sin el campo) se tratan como `api_version = 0` y el servidor los rechaza
+/// si exige una versión mínima mayor.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToServerInit {
     /// Versión máxima del formato de serialización soportada por el cliente
@@ -47,6 +52,11 @@ pub struct ToServerInit {
     pub max_proto_version: u16,
     /// Nombre de jugador elegido por el cliente (C++: `playerName`).
     pub player_name: String,
+    /// Fase 16: versión de la API del motor que usa el cliente
+    /// ([`lcore::API_VERSION`]). El servidor la compara con la suya y rechaza
+    /// la conexión si son incompatibles (MAJOR distinto).
+    #[serde(default)]
+    pub api_version: u32,
 }
 
 /// Payload de [`crate::TOSERVER_INIT2`] (cliente → servidor, id `0x11`).
@@ -93,6 +103,11 @@ pub struct ToServerInit2 {
 /// (`serverpackethandler.cpp`: `depl_serial_v << depl_compress_mode
 /// << net_proto_version << auth_mechs << legacyPlayerNameCasing`) y en el
 /// read del cliente (`clientpackethandler.cpp::handleCommand_Hello`).
+///
+/// Fase 16: se añade `api_version` al final para que el servidor anuncie su
+/// versión de la API del motor. Clientes viejos (sin el campo) reciben
+/// `api_version = 0` y deben aceptar la conexión; si el cliente exige una
+/// versión mínima mayor que la del servidor, la rechaza localmente.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToClientHello {
     /// Versión del formato de serialización desplegada por el servidor
@@ -111,6 +126,10 @@ pub struct ToClientHello {
     /// (C++: `legacyPlayerNameCasing`; el enum upstream lo describe como
     /// "username that should be used for legacy hash (for proper casing)").
     pub legacy_player_name_casing: String,
+    /// Fase 16: versión de la API del motor del servidor
+    /// ([`lcore::API_VERSION`]).
+    #[serde(default)]
+    pub api_version: u32,
 }
 
 /// Payload de [`crate::TOCLIENT_AUTH_ACCEPT`] (servidor → cliente,

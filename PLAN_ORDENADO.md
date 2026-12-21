@@ -2,7 +2,7 @@
 
 > Lista unificada y en orden. Los nombres viejos van entre paréntesis para
 > comparar con los documentos del repo.
-> Última actualización: 2026-12-21 (Fase 14 cerrada y publicada; Fase 15 en curso).
+> Última actualización: 2026-12-21 (Fase 15 cerrada y publicada; Fase 16 en curso).
 
 ---
 
@@ -24,6 +24,7 @@
 | 12 | Pulido final | Dead zone del joystick (evitar tembleque en reposo), feedback de botones HUD, paleta de colores por bloque. Push a `wip/fase-12-pulido`. |
 | 13 | Mundo completo para mods | Metadatos de nodo (SetNodeMetadata/RemoveNodeMetadata/GetNodeMetadata, evento NodeMetadataChange, capacidad NodeMetadata), clima (SetWeather/GetWeather, evento WeatherChange), campo weather en Inner. Push a `wip/fase-13-mundo-mods`. |
 | 14 | Ítems, herramientas y máquinas | Registro de ítems (item_defs con nombre, stack_max, grupo, herramienta, comida, combustible), herramientas con daño y durabilidad, armaduras, comida, recetas, hornos, máquinas, líquidos y drops (ola A5). Push a `wip/fase-14-items-herramientas-maquinas`. |
+| 15 | Audio | Crate `laudio` con `SoundDef`, `SoundType`, `SoundRegistry`, `SoundInstance`, `AudioEngine`. Sonidos 2D/3D, música de fondo (una pista a la vez), ambiente con bucle, atenuación 3D por distancia desde el oyente, limpieza de instancias terminadas. Push a `wip/fase-15-audio`. |
 
 ---
 
@@ -31,21 +32,13 @@
 
 | # | Fase | Qué falta |
 |---|---|---|
-| 15 | Audio (rama `wip/fase-15-audio`) | **Sonidos 2D**: UI, clics, notificaciones sin posición en el mundo. **Sonidos 3D**: posicionados en el mundo con atenuación por distancia desde la cámara. **Música de fondo**: bucle y transiciones. **Sonidos de ambiente**: viento, agua, cuevas según bioma/entorno. API para mods: disparar sonidos por comando/evento. Integración en landroid/lserver. |
-
----
-
-## LO QUE SIGUE, EN ORDEN
-
-| # | Fase | Qué se hará |
-|---|---|---|
-| 16 | Rendimiento + APK final + evolución segura | Optimización máxima, benchmarks en CI, `api_version`, tests de contrato con mods, migraciones/backups del guardado y rollback (ola A11). |
+| 16 | Rendimiento + APK final + evolución segura (rama `wip/fase-16-rendimiento-apk-final`) | **Optimización máxima**: LTO, `codegen-units=1`, `strip`, `panic=abort`. **Benchmarks en CI**. **`api_version`**: versionado de API para retrocompatibilidad de mods. **Tests de contrato con mods**. **Migraciones/backups del guardado (LRS1) y rollback**. **APK final** con md5. |
 
 ---
 
 ## En una sola frase
 
-**1 → 14 ya están hechas (11 en `wip/fase-11-shaders`, 12 en `wip/fase-12-pulido`, 13 en `wip/fase-13-mundo-mods`, 14 en `wip/fase-14-items-herramientas-maquinas`) · ahora vamos por la 15 (Audio: sonidos 2D/3D, música, ambiente, API para mods) · después 16, y al final de la 16 sale el APK final.**
+**1 → 15 ya están hechas (11 en `wip/fase-11-shaders`, 12 en `wip/fase-12-pulido`, 13 en `wip/fase-13-mundo-mods`, 14 en `wip/fase-14-items-herramientas-maquinas`, 15 en `wip/fase-15-audio`) · ahora vamos por la 16 (Rendimiento, `api_version`, tests de contrato, migraciones/backup LRS1, APK final) · al final de la 16 sale el APK final.**
 
 ---
 
