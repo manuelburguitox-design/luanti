@@ -1,7 +1,5 @@
 //! Definicion de sonido y registro de sonidos.
-//!
-//! Subset de la definicion de sonido de motores de voxeles: nombre,
-//! tipo, archivo de origen, volumen, pitch y bucle.
+//! Subset de la definicion de sonido de motores de voxeles.
 
 use lcore::V3S;
 use serde::{Deserialize, Serialize};
@@ -10,41 +8,34 @@ use thiserror::Error;
 /// Tipo de sonido: determina como se reproduce y como se atenuara.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SoundType {
-    /// Sonido 2D (sin posicion en el mundo): UI, clics, notificaciones.
-    /// Se reproduce a volumen completo sin atenuacion.
+    /// Sonido 2D (sin posicion en el mundo).
     Effect2D,
-    /// Sonido 3D (posicionado en el mundo): pasos, cavar, colocar, explosiones.
-    /// Se atenua por distancia respecto al oyente.
+    /// Sonido 3D (posicionado en el mundo).
     Effect3D,
-    /// Musica de fondo: bucle, transicion suave entre pistas, un solo
-    /// pista a la vez.
+    /// Musica de fondo.
     Music,
-    /// Sonido de ambiente: viento, agua, cuevas. Bucle, atenuacion suave.
+    /// Sonido de ambiente.
     Ambient,
 }
 
 /// Definicion de un sonido: propiedades compartidas por todos los tipos.
-///
-/// No deriva Eq porque contiene f32 (volumen, pitch), que no implementa
-/// Eq. Usa PartialEq para comparaciones.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SoundDef {
-    /// Nombre unico del sonido (p. ej. default:dig_stone, music:day).
+    /// Nombre unico del sonido.
     pub name: String,
-    /// Ruta o identificador del archivo de audio (p. ej. sounds/dig.ogg).
-    /// El backend de audio nativo lo resuelve a un buffer real.
+    /// Ruta o identificador del archivo de audio.
     #[serde(default)]
     pub source: String,
-    /// Tipo de sonido: determina reproduccion y atenuacion.
+    /// Tipo de sonido.
     #[serde(default)]
     pub sound_type: SoundType,
-    /// Volumen (0.0 = silencio, 1.0 = normal, >1.0 = amplificado).
+    /// Volumen (0.0 = silencio, 1.0 = normal).
     #[serde(default = "default_volume")]
     pub volume: f32,
-    /// Pitch (1.0 = normal, >1.0 = mas agudo, <1.0 = mas grave).
+    /// Pitch (1.0 = normal).
     #[serde(default = "default_pitch")]
     pub pitch: f32,
-    /// Se repite en bucle? (musica y ambiente suelen hacer loop).
+    /// Se repite en bucle.
     #[serde(default = "default_false")]
     pub loop_: bool,
 }
@@ -56,7 +47,7 @@ impl Default for SoundDef {
 }
 
 impl SoundDef {
-    /// Crea un sonido 2D con nombre y descripcion de fuente.
+    /// Crea un sonido 2D con nombre y fuente.
     #[must_use]
     pub fn new(name: impl Into<String>, source: impl Into<String>) -> Self {
         Self {
@@ -108,7 +99,7 @@ impl SoundDef {
         self.sound_type == SoundType::Ambient
     }
 
-    /// Es el sonido de bucle (musica o ambiente con loop)?
+    /// Es el sonido de bucle?
     #[must_use]
     pub fn is_looping(&self) -> bool {
         self.loop_ && (self.is_music() || self.is_ambient())
@@ -133,26 +124,25 @@ impl SoundInstanceId {
     }
 }
 
-/// Instancia de sonido activa: un sonido definido reproduciendose (o a punto
-/// de reproducirse) con sus parametros de instancia.
+/// Instancia de sonido activa.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SoundInstance {
     /// Identificador unico de la instancia.
     pub id: SoundInstanceId,
-    /// Nombre del sonido definido (resuelto contra el registro).
+    /// Nombre del sonido definido.
     pub sound_name: String,
-    /// Tipo de sonido (copia de la definicion para atenuacion rapida).
+    /// Tipo de sonido.
     pub sound_type: SoundType,
-    /// Posicion en el mundo (solo para sonidos 3D; para 2D es irrelevante).
+    /// Posicion en el mundo (solo para sonidos 3D).
     pub position: Option<[f32; 3]>,
-    /// Ganancia de instancia (modifica el volumen base del sonido).
+    /// Ganancia de instancia.
     #[serde(default = "default_volume")]
     pub gain: f32,
     /// Esta reproduciendose?
     pub playing: bool,
     /// Ha terminado de reproducirse?
     pub finished: bool,
-    /// Se repite en bucle? (copia de la definicion para tick rapido).
+    /// Se repite en bucle?
     pub looping: bool,
 }
 
@@ -185,9 +175,6 @@ pub enum SoundRegistryError {
 }
 
 /// Registro de sonidos: nombre -> SoundDef e id -> SoundDef.
-///
-/// Los ids se asignan secuencialmente al registrar. La iteracion es
-/// determinista (orden de registro) gracias a BTreeMap por nombre.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SoundRegistry {
     /// Nombre -> id.
@@ -218,11 +205,6 @@ impl SoundRegistry {
     }
 
     /// Registra un sonido y devuelve su id asignado.
-    ///
-    /// # Errors
-    ///
-    /// [SoundRegistryError::EmptyName] si el nombre esta vacio;
-    /// [SoundRegistryError::DuplicateName] si el nombre ya existe.
     pub fn register(&mut self, def: SoundDef) -> Result<SoundId, SoundRegistryError> {
         if def.name.is_empty() {
             return Err(SoundRegistryError::EmptyName);
@@ -259,7 +241,7 @@ impl SoundRegistry {
         self.id_of(name).and_then(|id| self.by_id.get(&id))
     }
 
-    /// Lista todos los ids en orden de registro (ascendente por id).
+    /// Lista todos los ids en orden de registro.
     #[must_use]
     pub fn ids(&self) -> Vec<SoundId> {
         let mut ids: Vec<SoundId> = self.by_id.keys().copied().collect();
