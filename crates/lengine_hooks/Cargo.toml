@@ -1,0 +1,13 @@
+[package]
+name = "lengine_hooks"
+description = "Engine hooks profundos para el motor Luanti (Fase 17)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lcore = { path = "../lcore" }
+lmods = { path = "../lmods" }
+serde = { workspace = true }
+thiserror = { workspace = true }
