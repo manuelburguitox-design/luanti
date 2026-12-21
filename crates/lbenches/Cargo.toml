@@ -13,17 +13,5 @@ lserver = { path = "../lserver" }
 lmods = { path = "../lmods" }
 criterion = "0.5"
 
-[[bench]]
-name = "map_generation"
-harness = false
-
-[[bench]]
-name = "block_serialization"
-harness = false
-
-[[bench]]
-name = "mod_command_drain"
-harness = false
-
 [dev-dependencies]
 criterion = "0.5"
