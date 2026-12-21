@@ -200,6 +200,9 @@ pub fn spawn_net(
 }
 
 /// App completa del event loop (ver el módulo).
+/// `#[allow(dead_code)]`: varios campos solo se leen en target Android
+/// (el módulo es cfg android); el build de host marca dead-code.
+#[allow(dead_code)]
 pub struct App {
     instance: wgpu::Instance,
     /// Backends del `instance` actual (etiqueta para los logs de

@@ -59,6 +59,12 @@ pub const TAP_MAX_DURATION_MS: u128 = 350;
 /// Sensibilidad de la mirada: grados de yaw/pitch por píxel de swipe.
 pub const LOOK_SENSITIVITY_DEG_PER_PX: f32 = 0.22;
 
+/// Radio muerto del joystick: fracción (0..1) del radio del joystick por
+/// debajo de la cual el eje se devuelve como [0, 0]. Evita el "tembleque"
+/// del personaje cuando el dedo está quieto pero hay ruido táctil o el
+/// dedo no vuelve exactamente al ancla al soltar.
+pub const JOYSTICK_DEAD_ZONE: f32 = 0.15;
+
 /// Velocidad de vuelo del frontend (bloques/segundo) con la config por
 /// defecto (la consume [`crate::app`] en `update`; vive aquí para que el
 /// juego por defecto la ajuste desde datos —ola A2c).
@@ -627,6 +633,11 @@ fn joystick_axis(anchor: (f64, f64), pos: (f64, f64), radius: f64) -> [f32; 2] {
     // antes o después del intercambio de ejes.
     let mut axis = [-dy as f32, dx as f32];
     let length = (axis[0] * axis[0] + axis[1] * axis[1]).sqrt();
+    // Dead zone: desplazamientos muy pequeños del dedo (ruido táctil, dedo
+    // quieto) no mueven al personaje.
+    if length < JOYSTICK_DEAD_ZONE {
+        return [0.0; 2];
+    }
     if length > 1.0 {
         axis[0] /= length;
         axis[1] /= length;
@@ -703,6 +714,28 @@ mod tests {
         // abajo = atrás).
         assert!(axis[1] > 0.7, "strafe derecha: {axis:?}");
         assert!(axis[0] < -0.7, "abajo = atrás: {axis:?}");
+    }
+
+    #[test]
+    fn joystick_dead_zone_returns_zero_for_small_displacement() {
+        let mut c = controls();
+        c.on_start(1, 100.0, 100.0, 0);
+        // Desplazamiento de 5 px con radio 80 → longitud normalizada 5/80 =
+        // 0.0625 < dead_zone 0.15 → eje cero (sin tembleque).
+        c.on_move(1, 105.0, 100.0);
+        let axis = c.move_axis();
+        assert_eq!(axis, [0.0; 2], "desplazamiento dentro del dead zone");
+    }
+
+    #[test]
+    fn joystick_beyond_dead_zone_returns_nonzero() {
+        let mut c = controls();
+        c.on_start(1, 100.0, 100.0, 0);
+        // Desplazamiento de 20 px con radio 80 → 20/80 = 0.25 > 0.15 → eje
+        // distinto de cero.
+        c.on_move(1, 120.0, 100.0);
+        let axis = c.move_axis();
+        assert_ne!(axis, [0.0; 2], "desplazamiento fuera del dead zone");
     }
 
     #[test]

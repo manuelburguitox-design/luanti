@@ -2,7 +2,7 @@
 
 > Lista unificada y en orden. Los nombres viejos van entre paréntesis para
 > comparar con los documentos del repo.
-> Última actualización: 2026-12-20.
+> Última actualización: 2026-12-21 (Fase 11 cerrada y publicada; Fase 12 en curso).
 
 ---
 
@@ -19,6 +19,7 @@
 | 7 | App Android | Frontend táctil, HUD visible, colores por bloque y APK funcionando en el teléfono (fases 7a y 7b). |
 | 8 | Contenido y mods en Android | Nodos desde mods, biomas, cuevas, árboles, hooks de generación y mods en modo solo (olas A1, A2a, A2b, A2c). |
 | 9 | Física, entidades y bases | Física del jugador, entidades, hooks de motor, WASM con límite de memoria y bases de shaders, login seguro y tienda de mods (ola A3). Último APK publicado: `apk-2026-12-20-a3`. |
+| 10 | Capa visual 2 | Texturas, modelos 3D con animaciones, partículas, UI/formspecs y cámaras, cableadas al render/UI/cámara en `lserver` y al modo solo Android (ola A4). Merge `4c75d167c`, CI verde + Gate 2 emulador. Último APK publicado: `apk-2026-12-20-a4`. |
 
 ---
 
@@ -26,7 +27,7 @@
 
 | # | Fase | Qué falta |
 |---|---|---|
-| 10 | Capa visual 2 (rama `wip/ola-a4-visual`) | Texturas, modelos 3D con animaciones, partículas, UI/formspecs y cámaras. Hecho: las 5 piezas nuevas y su API para mods. Falta: 1) arreglar el formato (`cargo fmt`, es lo único que falla en CI); 2) conectar de verdad esas piezas al render para que se vean en el juego; 3) pasar los gates y publicar. |
+| 12 | Pulido final (rama `wip/fase-12-pulido`) | Controles: dead zone del joystick (evitar tembleque en reposo). HUD: feedback de botones ya implementado (colores distintos al pulsar). Colores: paleta por bloque ya definida (stone/dirt/grass/water/bedrock/sand/snow/log/leaves). Revisar que todo funcione junto y añadir tests de pulido si faltan. |
 
 ---
 
@@ -34,8 +35,6 @@
 
 | # | Fase | Qué se hará |
 |---|---|---|
-| 11 | Conectar shaders, tienda y login seguro | Las bases ya están hechas en la Fase 9; falta enchufarlas de verdad a la app: shaders opt-in (capa 3), tienda de mods dentro del APK y SRP-6a + TLS. |
-| 12 | Pulido final | Controles, HUD y colores (pulido 7b). |
 | 13 | Mundo completo para mods | Metadata e inventarios por nodo, callbacks de nodo, protección/dueño, clima y chunks (ola A4 de la tabla). |
 | 14 | Ítems, herramientas y máquinas | Ítems, armaduras, comida, recetas, hornos, máquinas, líquidos y drops (ola A5). |
 | 15 | Audio | Sonidos 2D/3D, música y ambiente en Android (ola A9). |
@@ -45,7 +44,7 @@
 
 ## En una sola frase
 
-**1 → 9 ya están hechas · ahora vamos por la 10 (Capa visual 2) · después 11 → 16, y al final de la 16 sale el APK final.**
+**1 → 11 ya están hechas (11 pusheada en `wip/fase-11-shaders`) · ahora vamos por la 12 (pulido final: controles, HUD, colores) · después 13 → 16, y al final de la 16 sale el APK final.**
 
 ---
 
