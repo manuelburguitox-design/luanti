@@ -1579,3 +1579,71 @@ anterior; este cambio aplica de la ola 2 en adelante.)
 - **Siguiente paso (Fase 11)**: cableado real de lshader (capa 3: efectos curados → DSL sandboxed → WGSL crudo con consentimiento), tienda de mods lpkg dentro del APK y login seguro SRP-6a + TLS (lsecure) en landroid/lserver.
 - Regla: nunca trabajar en master directamente (siempre wip/* → CI verde → gates → merge árbol idéntico → release APK+md5 → NOTES/RESUME).
 
+
+
+## ACTUALIZACIÓN 2026-12-21 21:00 UTC — FASE 17 CERRADA Y APK FINAL PUBLICADO
+
+- **Fase 17 CERRADA**: rama `fix/fase-17-ci` (partiendo de `master` `9e5cc3b2b`)
+  con los arreglos que desbloquearon el CI, CI verde en el run `50896137187`
+  (6/6 jobs: fmt+clippy+build+test, android check, APK debug, Gate 2 emulador,
+  benchmarks y APK final release; **1160 tests pasaron, 0 fallaron, 1 ignorado**,
+  clippy sin warnings, emulador con "first frame rendered" y logcat limpio).
+  Merge fast-forward a `master` (árbol idéntico al commit verificado).
+- **Qué se arregló para desbloquear el CI**:
+  - `cargo fmt --all` en todo el workspace.
+  - `lmods/tests/contract.rs`: raw string `r##"..."##` (el TOML con
+    `color = "#ff0000"` cerraba el `r#"..."#`) e import de `Capability` desde
+    `lmods::manifest`; `assert!(API_VERSION > 0)` con valor no constante para
+    clippy.
+  - Hosts de test de `lmods` (`tests/lmods.rs`, `tests/wasm.rs`) y
+    `landroid/src/solo_mods.rs`: cubrir las variantes nuevas de `ModCommand`/
+    `ModQuery` (`SetWeather`, `RegisterItem`, `_ItemPlaceholder`,
+    `SetNodeMetadata`/`RemoveNodeMetadata`, `GetNodeMetadata`, `GetWeather`,
+    `GetItem`, `GetApiVersion`).
+  - `laudio`: `SoundId` con `Display`, `SoundInstanceId` con `Display`,
+    `Default` en `SoundType` (derive) y `AudioEngine`, exports de `lib.rs`,
+    derives serde corregidos (`SoundDef` con `f32` no deriva `Eq`), `stop()`
+    devuelve `false` si la instancia ya estaba terminada; tests de engine
+    importan `SoundDef`.
+  - `lfluids`: la lava/magma nace con daño por contacto (4/6; agua 0) y la
+    interacción agua-lava se evalúa ANTES de la gravedad (si no, el `continue`
+    de la caída la saltaba); además no duplica posiciones en
+    `obsidian_formed`.
+  - `litems`: `ItemType` deriva `Default` (`#[default] Raw`), test de líquidos
+    por referencia (`borrow of moved value`), `Eq` fuera de structs con `f32`.
+  - `lworldgen_mods`: `Eq` fuera de `BiomeDef`/`DecorationDef`/`TreeDef` (tienen
+    `f32`), import `V3S` sin uso; `lbenches`: dependencia `lworldgen`, imports
+    `TerrainGenerator`/`WorldGenSettings` y firma `query(&ModQuery)`;
+    `lengine_hooks`: helpers `is_*` en `HookType`, `or_default()`;
+    `lparticles_linked`: `ok_or`, `is_empty()`, `Default` de `ParticleDef` en
+    `tick`; `lnet`/`lclient`/`lserver`: `api_version: lcore::API_VERSION` en
+    todos los `ToServerInit`/`ToClientHello` (incluido el doctest de `lnet`),
+    `get_metadata` sin `&` redundante.
+  - `landroid`: eliminado campo `controls_config` sin uso (`dead_code`).
+- **Contenido de la Fase 17 (crates nuevos, lógica pura + tests)**:
+  - `lfluids`: `FluidType` (Water/Lava/Magma), `FluidDef`, `FluidState`,
+    `FluidSystem` (propagación con gravedad y lateral, source vs flowing,
+    evaporación, interacción agua-lava → obsidiana, daño por contacto).
+  - `lparticles_linked`: `ParticleType` (Smoke/Fire/Bubbles/Sparks/Dust/Magic),
+    `ParticleDef`, `ParticleState` con vínculo a nodo o entidad,
+    `ParticleSystem` (emisión, gravedad, expiración, seguimiento de entidad).
+  - `lworldgen_mods`: `WorldGenType` (Biome/Decoration/Tree/Ore/Structure),
+    `WorldGenDef`, `BiomeDef`, `DecorationDef`, `TreeDef`, `WorldGenSystem`
+    (registro determinista y consulta por chunk/altura/bioma).
+  - `lengine_hooks`: `HookType` (PhysicsStep, RenderFrame, ChunkGenerated,
+    NodeChanged, WorldTick, EntityDamage, DayNightCycle), `EngineHookDef`,
+    `EngineHookSystem` (registro por prioridad y despacho con estado).
+  - Materiales y post-proceso: `ltextures::MaterialDef` (alpha/transparencia,
+    textura emisiva, animación), `lshader` con efectos curados (incl. color
+    grading de post-proceso), DSL sandboxed y WGSL crudo solo con
+    consentimiento (`raw_shaders`).
+- **Release pública `apk-2026-12-21-final`** (tag publicado 2026-12-21):
+  - Asset instalable: `app-debug.apk` (arm64-v8a, `libmain.so` Deflated,
+    firmado con clave debug como las releases a3/a4), **7.178.051 bytes**,
+    **md5 `65ada142959021802eea7b0bd327da62`**.
+  - Artefacto `luanti-android-release` del CI: `app-release-unsigned.apk`
+    (build release con LTO/codegen-units=1/strip/panic=abort), 6.214.144 bytes,
+    md5 `1315c846cc0eb2d82266daf31708c296` (sin firmar; no instalable tal cual).
+  - URL: https://github.com/manuelburguitox-design/luanti/releases/tag/apk-2026-12-21-final
+- **Siguiente paso**: contenido y juegos por defecto mediante mods (Adenda 4);
+  el motor base (fases 1→17) queda cerrado.

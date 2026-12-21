@@ -2,7 +2,7 @@
 
 > Lista unificada y en orden. Los nombres viejos van entre paréntesis para
 > comparar con los documentos del repo.
-> Última actualización: 2026-12-21 (Fase 16 código publicado en master; Fase 17 en curso).
+> Última actualización: 2026-12-21 (Fases 1→17 hechas; APK final de la Fase 17 publicado).
 
 ---
 
@@ -26,23 +26,22 @@
 | 14 | Ítems, herramientas y máquinas | Registro de ítems (item_defs con nombre, stack_max, grupo, herramienta, comida, combustible), herramientas con daño y durabilidad, armaduras, comida, recetas, hornos, máquinas, líquidos y drops (ola A5). Push a `wip/fase-14-items-herramientas-maquinas`. |
 | 15 | Audio | Crate `laudio` con `SoundDef`, `SoundType`, `SoundRegistry`, `SoundInstance`, `AudioEngine`. Sonidos 2D/3D, música de fondo (una pista a la vez), ambiente con bucle, atenuación 3D por distancia desde el oyente, limpieza de instancias terminadas. Push a `wip/fase-15-audio`. |
 | 16 | Rendimiento, API version y evolución segura | Optimización máxima (LTO, codegen-units=1, strip, panic=abort). `api_version` negociada en handshake. Tests de contrato con mods. Migraciones/backups del guardado (LRS1) y rollback. Benchmarks en CI. Código pusheado a `wip/fase-16-rendimiento-apk-final` y mergeado a `master`. |
-| 17 | Fluidos, partículas vinculadas y generación por mod (rama `wip/fase-17-fluidos-particulas-generacion`) | **Fluidos con flujo real**: agua, lava, magma con propagación, source vs flowing, daño por contacto. **Partículas vinculadas**: emisores anclados a entidades y nodos (humo sobre fogata, burbujas bajo agua, chispas al cavar). **Generación de mundo por mod**: registro de biomas, cuevas, árboles desde mods. **Engine hooks profundos**: on_step de física, on_frame de render, on_chunk_generated. **Materiales y post-proceso por mod**: texturas translúcidas, reflectantes, emisivas, WGSL crudo con consentimiento. |
+| 17 | Fluidos, partículas vinculadas y generación por mod | **Fluidos con flujo real** (`lfluids`): agua, lava, magma con propagación, source vs flowing, daño por contacto e interacción agua-lava (obsidiana). **Partículas vinculadas** (`lparticles_linked`): emisores anclados a entidades y nodos (humo, fuego, burbujas, chispas, polvo, magia). **Generación de mundo por mod** (`lworldgen_mods`): registro de biomas, decoraciones, árboles, minerales y estructuras. **Engine hooks profundos** (`lengine_hooks`): physics_step, render_frame, chunk_generated, node_changed, world_tick, entity_damage, day_night. **Materiales y post-proceso por mod**: texturas translúcidas/emisivas (`ltextures`), efectos curados con color grading (`lshader`) y WGSL crudo solo con consentimiento (`raw_shaders`). CI verde (run `50896137187`, 6/6 jobs, 1160 tests OK, Gate 2 emulador OK), merge a `master` y release **`apk-2026-12-21-final`**. |
 
 ---
 
 ## AHORA MISMO ESTAMOS AQUÍ
 
-## AHORA MISMO ESTAMOS AQUÍ
-
-| # | Fase | Qué falta |
-|---|---|---|
-| 17 | Fluidos, partículas vinculadas y generación por mod (rama `wip/fase-17-fluidos-particulas-generacion`) | **Fluidos con flujo real**: agua, lava, magma con propagación, source vs flowing, daño por contacto. **Partículas vinculadas**: emisores anclados a entidades y nodos. **Generación de mundo por mod**: registro de biomas, cuevas, árboles desde mods. **Engine hooks profundos**: on_step, on_frame, on_chunk_generated. **Materiales y post-proceso por mod**: texturas translúcidas, reflectantes, emisivas, WGSL crudo con consentimiento. |
+No hay ninguna fase en curso: **1 → 17 están hechas** y el APK final está
+publicado en la release `apk-2026-12-21-final`. Lo siguiente es contenido y
+juegos por defecto mediante mods (Adenda 4), sin tocar la ruta crítica del
+motor.
 
 ---
 
 ## En una sola frase
 
-**1 → 16 ya están hechas (código en master) · ahora vamos por la 17 (fluidos con flujo real, partículas vinculadas, generación de mundo por mod, engine hooks profundos, materiales y post-proceso por mod) · al final de la 17 sale el APK final.**
+**1 → 17 ya están hechas (código en `master`, CI verde + Gate 2 + APK final publicado) · el siguiente trabajo es contenido/juegos por defecto mediante mods.**
 
 ---
 

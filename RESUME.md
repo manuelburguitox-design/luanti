@@ -1,7 +1,31 @@
 # RESUME.md — Estado del proyecto Luanti→Rust (mantenido por el supervisor/cloud agent)
 
-Actualizado: 2026-12-20 ~17:50 UTC por el supervisor de la nube.
-Modelo activo: `nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b` (Qwen4 en NIM daba 429 persistente).
+Actualizado: 2026-12-21 ~21:00 UTC (cierre de la Fase 17 y publicación del APK final).
+
+---
+
+## ESTADO ACTUAL (2026-12-21) — FASES 1→17 HECHAS, APK FINAL PUBLICADO
+
+- `master` incluye la Fase 17 cerrada: `fix/fase-17-ci` (CI verde en el run
+  `50896137187`, 6/6 jobs: fmt+clippy+build+test, android check, APK debug,
+  Gate 2 emulador, benchmarks, APK final release; 1160 tests OK / 0 fallos,
+  clippy sin warnings) mergeado fast-forward con árbol idéntico.
+- Release pública **`apk-2026-12-21-final`**:
+  https://github.com/manuelburguitox-design/luanti/releases/tag/apk-2026-12-21-final
+  - Asset instalable: `app-debug.apk`, 7.178.051 bytes,
+    md5 `65ada142959021802eea7b0bd327da62` (arm64-v8a, .so Deflated, firmado debug).
+  - Artefacto CI `luanti-android-release`: `app-release-unsigned.apk`
+    (release sin firmar), 6.214.144 bytes, md5 `1315c846cc0eb2d82266daf31708c296`.
+- Fase 17 incluye: `lfluids` (agua/lava/magma, flujo, source vs flowing,
+  daño por contacto, obsidiana), `lparticles_linked` (partículas ancladas a
+  nodos/entidades), `lworldgen_mods` (biomas, decoraciones, árboles, minerales,
+  estructuras desde mods), `lengine_hooks` (physics_step, render_frame,
+  chunk_generated, node_changed, world_tick, entity_damage, day_night),
+  materiales translúcidos/emisivos en `ltextures` y post-proceso/WGSL crudo
+  con consentimiento en `lshader`.
+- **No hay fase en curso.** Lo siguiente es contenido y juegos por defecto
+  mediante mods (Adenda 4). El texto de abajo (2026-12-20) queda como
+  contexto histórico del Codespace.
 
 ---
 
