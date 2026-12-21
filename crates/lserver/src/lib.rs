@@ -277,6 +277,9 @@ pub mod framing;
 pub mod inventory;
 /// Servidor dedicado ([`Server`], [`Server::run`] y el manejo de conexiones).
 pub mod server;
+/// Login seguro SRP-6a (Fase 11, capa 3): primitives criptograficos del
+/// servidor para autenticar sin enviar la password en claro.
+pub mod srp_login;
 
 /// Streaming del área de spawn: lote paralelo (rayon) + `TOCLIENT_BLOCKDATA`
 /// en orden canónico (módulo interno de las fases 2-3).

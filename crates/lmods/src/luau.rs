@@ -1145,6 +1145,9 @@ fn parse_command(name: &str, args: &[Value<'_>]) -> std::result::Result<ModComma
             form_id: crate::api::FormId(parse_string(args, 0, "close_form")?),
             player: parse_string(args, 1, "close_form")?,
         }),
+        "set_postprocess_effect" => Ok(ModCommand::SetPostprocessEffect {
+            wgsl: parse_string(args, 0, "set_postprocess_effect")?,
+        }),
         other => Err(format!("unknown command '{other}'")),
     }
 }
@@ -3056,6 +3059,22 @@ mod tests {
         assert!(parse_command("register_camera_sequence", &[sequence]).is_err());
         // open_form sin jugador.
         assert!(parse_command("open_form", &[text_value(&lua, "form")]).is_err());
+    }
+
+    #[test]
+    fn parse_visual_set_postprocess_effect() {
+        let lua = Lua::new().expect("vm");
+        let wgsl = text_value(&lua, "@fragment fn fs_main(@location(0) c: vec4<f32>) -> @location(0) vec4<f32> { return c; }");
+        assert_eq!(
+            parse_command("set_postprocess_effect", &[wgsl]).expect("parse"),
+            ModCommand::SetPostprocessEffect {
+                wgsl: "@fragment fn fs_main(@location(0) c: vec4<f32>) -> @location(0) vec4<f32> { return c; }".into(),
+            }
+        );
+        // Sin argumento: error.
+        assert!(parse_command("set_postprocess_effect", &[]).is_err());
+        // Argumento que no es texto: error.
+        assert!(parse_command("set_postprocess_effect", &[Value::Integer(1)]).is_err());
     }
 
     #[test]

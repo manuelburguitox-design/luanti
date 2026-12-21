@@ -762,6 +762,11 @@ impl ModHostAccess for ServerHost {
             | ModCommand::RemoveEmitter { .. }
             | ModCommand::OpenForm { .. }
             | ModCommand::CloseForm { .. }
+            // Fase 11 (capa 3): el efecto de post-proceso también se aplicó
+            // arriba con `VisualState::apply` (queda retenido en el estado
+            // visual); lserver es headless y no lo dibuja — lo consume el
+            // render (landroid/lclient). Existe aquí solo para exhaustividad.
+            | ModCommand::SetPostprocessEffect { .. }
             | ModCommand::_ItemPlaceholder => {}
         }
         Ok(())

@@ -98,8 +98,10 @@ use crate::boot;
 use crate::controls::{ControlsConfig, TapAction, TouchControls};
 use crate::diag;
 use crate::hud;
+use crate::mod_store::ModStore;
 use crate::net::{self, AppEvent, EventSink, NetCommand};
 use crate::ray::MAX_REACH;
+use crate::secure_login::SecureLogin;
 use crate::solo::{self, LocalClock};
 use crate::solo_mods::{SoloMods, LOCAL_PLAYER, MODS_DIR};
 use crate::window_handle::OwnedWindowHandle;
@@ -260,6 +262,18 @@ pub struct App {
     /// Al desaparecer la cámara del mod se restauran los planos/fov por
     /// defecto de la vista del jugador.
     mod_camera_active: bool,
+    /// Tienda de mods dentro del APK (Fase 11, capa 3): catalogo +
+    /// instalacion de paquetes `.lpak` (solo Android).
+    /// `#[allow(dead_code)]`: solo se usa en target Android; el build de host
+    /// no compila este modulo (cfg android).
+    #[allow(dead_code)]
+    mod_store: Option<ModStore>,
+    /// Sesion de login seguro SRP-6a del cliente (Fase 11, capa 3): fluye el
+    /// handshake SRP con el servidor sin enviar la password en claro
+    /// (solo Android).
+    /// `#[allow(dead_code)]`: idem, solo Android.
+    #[allow(dead_code)]
+    secure_login: Option<SecureLogin>,
 }
 
 /// Instance con los backends PRIMARIOS: SOLO GLES. Decisión documentada
@@ -356,6 +370,13 @@ impl App {
             first_frame_logged: false,
             adapter_info_logged: false,
             mod_camera_active: false,
+            // Fase 11 (capa 3): tienda de mods lista para instalar paquetes
+            // .lpak desde el catalogo. No falla el arranque si algo falla.
+            mod_store: ModStore::new(mods_dir.to_path_buf()).ok(),
+            // Fase 11 (capa 3): sesion SRP-6a lista para activarse al
+            // conectar a un servidor (login seguro sin password en claro).
+            // None = sin sesion activa.
+            secure_login: None,
         }
     }
 
@@ -847,6 +868,14 @@ impl App {
         // jugador en este frame; al desaparecer se restauran los valores por
         // defecto de la cámara del jugador.
         self.apply_mod_camera();
+        // Fase 11: aplicar el efecto de post-proceso (shader de mod) a la
+        // escena dibujada. Se reaplica cada frame mientras el mod mantenga
+        // el WGSL activo (el renderizador lo descarta al recibir None).
+        if let Some(wgsl) = self.mods.visual().postprocess_wgsl() {
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_postprocess_effect(Some(wgsl));
+            }
+        }
     }
 
     /// Aplica la cámara activa de mods (ola A4) sobre `self.camera`:

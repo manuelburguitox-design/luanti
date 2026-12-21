@@ -74,16 +74,19 @@ impl ResolvedShader {
     }
 }
 
-/// WGSL del shader *passthrough* seguro: devuelve el color de entrada sin
-/// modificar. Siempre válido para naga.
+/// WGSL del shader *passthrough* seguro: copia la textura de escena sin
+/// modificarla (mismo interfaz de post-proceso que los efectos: UV por
+/// `@location(0)`, escena en `@group(0) @binding(1)` + sampler en 2).
+/// Siempre válido para naga.
 const PASSTHROUGH_WGSL: &str = r#"// Shader passthrough seguro (fallback de lshader).
-@group(0) @binding(0) var<uniform> uni: Uniforms;
-
 struct Uniforms {};
+@group(0) @binding(0) var<uniform> uni: Uniforms;
+@group(0) @binding(1) var scene_texture: texture_2d<f32>;
+@group(0) @binding(2) var scene_sampler: sampler;
 
 @fragment
-fn fs_main(@location(0) color: vec4<f32>) -> @location(0) vec4<f32> {
-    return color;
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    return textureSample(scene_texture, scene_sampler, uv);
 }
 "#;
 
@@ -238,7 +241,8 @@ mod tests {
         assert!(resolved.is_fallback());
         assert!(resolved.error.is_some());
         assert_eq!(resolved.plan.kind, ShaderKind::Passthrough);
-        assert!(resolved.plan.wgsl.contains("return color;"));
+        // El passthrough de post-proceso copia la textura de escena.
+        assert!(resolved.plan.wgsl.contains("textureSample"));
     }
 
     #[test]

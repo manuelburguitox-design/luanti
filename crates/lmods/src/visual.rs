@@ -132,6 +132,9 @@ pub struct VisualState {
     time: f64,
     /// Estado del generador determinista (xorshift64*).
     rng: u64,
+    /// WGSL del efecto de post-proceso activo (capa 3), si hay alguno.
+    /// `None` = passthrough (la escena se muestra sin modificar).
+    postprocess_wgsl: Option<String>,
 }
 
 impl Default for VisualState {
@@ -156,6 +159,7 @@ impl VisualState {
             events: Vec::new(),
             time: 0.0,
             rng: PARTICLE_RNG_SEED,
+            postprocess_wgsl: None,
         }
     }
 
@@ -223,6 +227,13 @@ impl VisualState {
             bound_to_entity: camera.target_entity.is_some(),
             sequence_active: camera.active_sequence.is_some(),
         })
+    }
+
+    /// WGSL del efecto de post-proceso activo (capa 3), si hay alguno.
+    /// `None` = passthrough (la escena se muestra sin modificar).
+    #[must_use]
+    pub fn postprocess_wgsl(&self) -> Option<&str> {
+        self.postprocess_wgsl.as_deref()
     }
 
     /// Formularios abiertos para `player` (en orden de apertura, sin
@@ -340,6 +351,10 @@ impl VisualState {
                 .ui
                 .close_form(form_id.clone(), player)
                 .map_err(|error| error.to_string()),
+            ModCommand::SetPostprocessEffect { wgsl } => {
+                self.postprocess_wgsl = Some(wgsl.clone());
+                Ok(())
+            }
             _ => return None,
         };
         Some(result)
@@ -1100,6 +1115,29 @@ mod tests {
                 message: "hi".into()
             })
             .is_none());
+    }
+
+    #[test]
+    fn postprocess_effect_is_stored_and_exposed() {
+        let mut state = VisualState::new();
+        // Sin efecto activo: passthrough (el host dibuja la escena sin Post).
+        assert_eq!(state.postprocess_wgsl(), None);
+        // Fase 11 (capa 3): el comando es visual y retiene el WGSL resuelto.
+        let wgsl = "@fragment fn fs_main() -> @location(0) vec4<f32> { \
+                    return vec4<f32>(1.0, 0.5, 0.25, 1.0); }";
+        assert_eq!(
+            state.apply(&ModCommand::SetPostprocessEffect { wgsl: wgsl.into() }),
+            Some(Ok(()))
+        );
+        assert_eq!(state.postprocess_wgsl(), Some(wgsl));
+        // Un segundo comando sobrescribe el efecto anterior (último gana).
+        assert_eq!(
+            state.apply(&ModCommand::SetPostprocessEffect {
+                wgsl: String::new()
+            }),
+            Some(Ok(()))
+        );
+        assert_eq!(state.postprocess_wgsl(), Some(""));
     }
 
     #[test]
