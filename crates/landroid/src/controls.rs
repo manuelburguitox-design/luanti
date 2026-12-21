@@ -20,10 +20,9 @@
 //!   normaliza por el radio del joystick del layout (proporcional a la
 //!   pantalla) y se clampa al disco unitario. El eje alimenta
 //!   [`TouchControls::move_axis`] como `(adelante, strafe)` en `[-1, 1]`
-//!   (orden corregido en el Gate 3: antes venía invertido). **v1 = vuelo
-//!   libre**: el frontend aplica el eje a lo largo del vector `forward` de la
-//!   cámara (incluida su componente vertical) y su vector `right` — sin
-//!   gravedad ni colisiones (diferido, documentado).
+//!   (orden corregido en el Gate 3: antes venía invertido). El frontend
+//!   proyecta el eje en el plano horizontal de la cámara y simula al jugador
+//!   con `lphys` (gravedad, colisión y daño por caída).
 //! * **Mitad derecha = zona de mirada (`Look`)**: swipe. Cada evento
 //!   `Moved` acumula delta de yaw/pitch en grados en
 //!   [`TouchControls::take_look_delta`] (se consume cada frame). Convención de
@@ -59,9 +58,9 @@ pub const TAP_MAX_DURATION_MS: u128 = 350;
 /// Sensibilidad de la mirada: grados de yaw/pitch por píxel de swipe.
 pub const LOOK_SENSITIVITY_DEG_PER_PX: f32 = 0.22;
 
-/// Velocidad de vuelo del frontend (bloques/segundo) con la config por
-/// defecto (la consume [`crate::app`] en `update`; vive aquí para que el
-/// juego por defecto la ajuste desde datos —ola A2c).
+/// Velocidad de movimiento por defecto (bloques/segundo) del ajuste
+/// `controls.toml`. Se conserva en el formato por compatibilidad; la
+/// velocidad efectiva del jugador la fija `lphys`/`SetPhysics`.
 pub const DEFAULT_MOVE_SPEED: f32 = 8.0;
 
 /// Ajuste de controles configurable por datos (ola A2c): el juego por
@@ -70,12 +69,14 @@ pub const DEFAULT_MOVE_SPEED: f32 = 8.0;
 /// constantes históricas de este módulo, así que un fichero ausente o
 /// parcial deja los controles EXACTAMENTE como hasta ahora.
 ///
-/// Subset v1: lo que el modo solo consume hoy (velocidad de vuelo,
-/// sensibilidad de mirada y detección de tap). Geometría de botones/joystick
-/// del HUD y ejes de cámara: fases posteriores (A3+).
+/// Campos: sensibilidad de mirada, slop y duración máxima de tap (los aplica
+/// [`TouchControls::apply_config`]) y `move_speed` (se conserva por
+/// compatibilidad; la velocidad efectiva del jugador la fija `lphys`). La
+/// geometría de botones/joystick del HUD no es configurable.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ControlsConfig {
-    /// Velocidad de vuelo en bloques/segundo (la aplica el frontend).
+    /// Velocidad en bloques/segundo (se conserva por compatibilidad; la
+    /// velocidad efectiva del jugador la fija `lphys`/`SetPhysics`).
     #[serde(default = "default_move_speed")]
     pub move_speed: f32,
     /// Grados de yaw/pitch por píxel de swipe (mirada).
@@ -274,9 +275,9 @@ impl TouchControls {
     }
 
     /// Aplica el ajuste por datos (ola A2c): sensibilidad de mirada, slop y
-    /// duración máxima de tap. La velocidad de vuelo la consume el frontend
-    /// ([`ControlsConfig::move_speed`]); la geometría del HUD no es
-    /// configurable en este subset. Sanitización: valores no finitos o
+    /// duración máxima de tap. `move_speed` se conserva por compatibilidad
+    /// (la velocidad efectiva la fija `lphys`); la geometría del HUD no es
+    /// configurable. Sanitización: valores no finitos o
     /// negativos se ignoran (se conserva el anterior) — un `controls.toml`
     /// roto no puede dejar los controles inutilizables.
     pub fn apply_config(&mut self, config: &ControlsConfig) {

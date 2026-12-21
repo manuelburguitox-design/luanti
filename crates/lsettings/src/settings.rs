@@ -1,18 +1,20 @@
 //! Estructuras de configuración tipadas y su carga/guardado en TOML.
 //!
 //! El archivo de configuración es [`DEFAULT_CONFIG_PATH`] (`luanti.toml`),
-//! con cinco secciones: `[server]`, `[world]`, `[lighting]`, `[chat]` y
-//! `[mods]`. Cualquier sección o campo ausente usa el default documentado
-//! (todos los structs llevan `#[serde(default)]` a nivel de struct Y de
-//! campo), de modo que los archivos TOML parciales son válidos.
+//! con siete secciones: `[server]`, `[world]`, `[lighting]`, `[chat]`,
+//! `[auth]`, `[daynight]` y `[mods]`. Cualquier sección o campo ausente usa
+//! el default documentado (todos los structs llevan `#[serde(default)]` a
+//! nivel de struct Y de campo), de modo que los archivos TOML parciales son
+//! válidos.
 //!
 //! ## Política de defaults (fase 5 de `NOTES.md`)
 //!
 //! Toda funcionalidad nueva viene **apagada por defecto** (opt-in):
-//! `world.save_enabled`, `lighting.enabled` y `chat.enabled` son `false`
-//! hasta que el usuario los active explícitamente en el archivo. Los
-//! `Default` manuales de abajo codifican esa política (no los `Default`
-//! "mudos" de serde).
+//! `world.save_enabled`, `lighting.enabled`, `chat.enabled`, `auth.enabled`,
+//! `daynight.enabled` y `mods.dangerous_capabilities` son `false` hasta que
+//! el usuario los active explícitamente en el archivo. Los `Default`
+//! manuales de abajo codifican esa política (no los `Default` "mudos" de
+//! serde).
 
 use std::fs;
 use std::path::Path;
@@ -155,10 +157,11 @@ pub struct ChatSettings {
 /// propietario: opt-in.
 ///
 /// **Advertencia de seguridad (honestidad por encima de todo)**: con
-/// `auth.enabled = true` la contraseña viaja EN CLARO por TCP hasta la fase 7
-/// (SRP-6a/TLS, como hace el Luanti upstream). En reposo `lauth` hashea con
-/// `sha256(salt||password)`, pero el cable de la ola 2 no cifra. No activar en
-/// redes no confiables.
+/// `auth.enabled = true` la contraseña viaja EN CLARO por TCP. El crate
+/// `lsecure` implementa SRP-6a (RFC 5054) y TLS, pero su cableado al
+/// servidor dedicado no está en `master`. En reposo `lauth` hashea con
+/// `sha256(salt||password)`, pero el cable no cifra. No activar en redes no
+/// confiables.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AuthSettings {
@@ -413,13 +416,19 @@ const EXAMPLE_HEADER: &str = "\
 #   - lighting.enabled   = true  → iluminación completa
 #   - chat.enabled       = true  → chat por cable
 #   - auth.enabled       = true  → login de jugadores
-#     (OJO: la contraseña viaja EN CLARO por TCP hasta la
-#      fase 7 / SRP-6a+TLS; no activar en redes no confiables)
+#     (OJO: el login del servidor dedicado viaja EN CLARO por
+#      TCP; lsecure implementa SRP-6a+TLS pero su cableado al
+#      servidor no está en master; no exponer en redes no
+#      confiables)
 #   - daynight.enabled   = true  → ciclo día/noche
+#   - mods.dangerous_capabilities = true → permite mods con
+#     capacidades peligrosas (engine_hooks, raw_shaders,
+#     texture_packs, models); solo con consentimiento explícito
 #
 # Campos principales: server.bind_addr, world.seed,
 # world.gen_radius, world.world_dir, daynight.time_speed,
-# mods.dir, mods.runtime (\"luau\" o \"wasm\").
+# mods.dir, mods.runtime (\"luau\" o \"wasm\"),
+# mods.dangerous_capabilities.
 # ============================================================
 ";
 

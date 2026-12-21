@@ -3,6 +3,17 @@
 Registro de decisiones de la migración de Luanti a Rust. Cada fase añade aquí
 su *porqué*, para que quien continúe (personas o agentes) entienda el contexto.
 
+> **ORDEN VIGENTE DEL PROPIETARIO (2026-12-21) — PROHIBIDO COMPILAR O
+> EJECUTAR NADA EN EL TELÉFONO.** Ni `cargo` en ninguna de sus formas
+> (`check`, `clippy`, `fmt`, `build`, `test`, `run`, `bench`, `doc`, `ndk`),
+> ni Gradle, NDK, emulador ni ningún binario del proyecto en el dispositivo.
+> El teléfono solo se usa para editar archivos, git/API y leer logs. **Toda**
+> compilación, formato, lint, test, build de APK y Gate 2 corre EXCLUSIVAMENTE
+> en la nube (GitHub Actions, `.github/workflows/ci.yml`). Las entradas
+> históricas de esta bitácora que mencionan compilación liviana en el teléfono
+> (`cargo check`/`clippy`/`fmt`) están **SUPERADAS** por esta orden y se
+> conservan solo como registro histórico.
+
 ---
 
 ## 2026-12-17 — Fase 0: vaciar `luanti-bgfx` y forkear `luanti`
@@ -720,6 +731,8 @@ C++, ciclo día/noche, jugadores/auth completos, metadatos de nodos.
 no compila): los agentes NO corren `cargo build/test/clippy/check` —
 escriben código y `cargo fmt` únicamente; el orquestador verifica en las
 ramas `wip/*` con GitHub Actions y corrige con base en los logs de CI.
+*(Nota 2026-12-21: la orden vigente prohíbe también `cargo fmt` y cualquier
+`cargo` en el teléfono; ver el aviso al inicio de esta bitácora.)*
 
 ### `lserver` + `lclient` — fase 5, ola 2 (2026-12-17)
 
@@ -1395,7 +1408,14 @@ configurables por datos. Detalle:
   en `/sdcard/Download/luanti-log.txt` (Termux:
   `~/storage/downloads/luanti-log.txt`).
 
-## Flujo de compilación (decisión del propietario, 2026-12-17)
+## Flujo de compilación (decisión del propietario, 2026-12-17) — SUPERADO
+
+> **SUPERADO por la ORDEN DEL PROPIETARIO del 2026-12-21: PROHIBIDO compilar
+> o ejecutar nada en el teléfono.** Ya no se permite ni `cargo check` ni
+> `cargo clippy` livianos en el dispositivo: nada de `cargo` (`check`,
+> `clippy`, `fmt`, `build`, `test`, `run`), Gradle, NDK, emulador ni binarios
+> del proyecto en el teléfono. Toda la verificación corre EXCLUSIVAMENTE en
+> GitHub Actions. Se conserva el texto siguiente solo como historia.
 
 Modo elegido para los agentes de implementación (a partir de la ola 2 de la
 fase 6):
@@ -1415,6 +1435,9 @@ Así el celular solo hace trabajo ligero (check/clippy) y la compilación pesada
 anterior; este cambio aplica de la ola 2 en adelante.)
 
 ## Plan de migración (fases)
+
+> Lista histórica de las fases 0→7; el estado vigente es `PLAN_ORDENADO.md`
+> (fases 1→17 cerradas el 2026-12-21).
 
 - [x] Fase 0: backups, vaciado del repo viejo y fork.
 - [x] Fase 1: eliminar motor C++; fundación Rust (workspace, CI, `lcore`,
@@ -1436,11 +1459,12 @@ anterior; este cambio aplica de la ola 2 en adelante.)
       día/noche, metadatos, runtime WASM; 575 tests). Ola 3 + gameplay ✅
       (`lrender` wgpu 31 + inventario/crafteo + puentes de mods; 661 tests;
       merge `6d0ecb2`).
-- [ ] Fase 7 (Camino A — ver "Hoja de ruta confirmada"): frontend Android
+- [x] Fase 7 (Camino A — ver "Hoja de ruta confirmada"): frontend Android
       (pantalla táctil + cámara + controles; el renderizador corriendo en el
       teléfono del propietario) → juego por defecto estilo Minecraft (Luau,
       original; la capa de gameplay inventario/crafteo YA está mergeada) →
-      SRP-6a + transporte seguro (TLS).
+      SRP-6a + transporte seguro (TLS). (Completada junto con las fases
+      8→17; ver `PLAN_ORDENADO.md`.)
 - [ ] Futuro opcional (fuera de la ruta crítica): compatibilidad de cable
       MTP/UDP con el cliente/servidor oficial de Luanti (interop C++).
 
@@ -1532,7 +1556,10 @@ APK+md5, NOTES/RESUME actualizados).
   regresiones). Al finalizar: un solo ciclo CI verde + Gate 2 + Gate 1 +
   release APK final + md5 + NOTES/RESUME actualizados con HEAD `c72a9d7d4`.
 
-## Flujo de compilación (decisión del propietario, 2026-12-17)
+## Flujo de compilación (decisión del propietario, 2026-12-17) — SUPERADO
+
+> **SUPERADO por la ORDEN DEL PROPIETARIO del 2026-12-21: PROHIBIDO compilar
+> o ejecutar nada en el teléfono.** Se conserva solo como historia.
 
 Modo elegido para los agentes de implementación (a partir de la ola 2 de la
 fase 6):
@@ -1647,3 +1674,68 @@ anterior; este cambio aplica de la ola 2 en adelante.)
   - URL: https://github.com/manuelburguitox-design/luanti/releases/tag/apk-2026-12-21-final
 - **Siguiente paso**: contenido y juegos por defecto mediante mods (Adenda 4);
   el motor base (fases 1→17) queda cerrado.
+
+
+## ACTUALIZACIÓN 2026-12-21 21:15 UTC — DOCUMENTACIÓN PUESTA AL DÍA (CIERRE FASE 17)
+
+- **Puesta al día de todos los documentos del proyecto** tras cerrar la
+  Fase 17 (código en `master` `4f593efd2`, release `apk-2026-12-21-final`):
+  - `README.md`: reescrito con el estado real (fases 1→17, 30 crates, tabla
+    de crates completa, capacidades 19 / 4 peligrosas, stack Android con
+    modos Luau y física, CI 6 jobs + Gate 2, release final con md5, enlaces
+    a PLAN/NOTES/RESUME/AGENTS/SECURITY/landroid). Corregido: ya no dice
+    "fases 1-5" ni atribuye post-proceso GPU a `lrender`/`landroid` (el
+    post-proceso de shaders de la fase 11 está en la rama
+    `wip/fase-11-shaders`).
+  - `PLAN_ORDENADO.md`: aclarado el alcance del cierre (crates nuevos de la
+    Fase 17 como lógica pura + tests, aislados del runtime) y el estado real
+    de las ramas `wip/fase-11-shaders` y `wip/fase-12-pulido` (sin mergear a
+    `master`; los crates `lshader`/`lpkg`/`lsecure` sí están en `master`
+    desde A3).
+  - `RESUME.md`: reescrito y limpio (estado actual, release, APK/md5, ramas
+    pendientes, siguiente paso, verificación). Eliminado el contenido
+    obsoleto de workers tmux/Codespace y checklists con fases pendientes que
+    contradecían el cierre de la Fase 17.
+  - `AGENTS.md`: nota de estado actualizada, ownership de docs raíz y stack
+    de dependencias del workspace al día (incluye wgpu, winit, glam, etc.),
+    y sección 5 marcada como contrato de los crates base (fases 1–5) con
+    puntero a README/NOTES/rustdoc para los crates de fases 6→17.
+  - `SECURITY.md`: reescrito para el fork en Rust (sandbox de mods
+    Luau/WASM, doble barrera de capacidades, consentimiento de capacidades
+    peligrosas, alcance de `lpkg`, protocolo TCP sin cifrar documentado y
+    `lsecure`, APK debug; reporte privado vía GitHub Security Advisories del
+    fork, manteniendo el contacto de upstream para fallos que también le
+    afecten).
+  - `crates/landroid/README.md`: reescrito con el estado real (fases 7→17):
+    mods Luau en modo solo, física `lphys`, HUD, partículas/formularios/
+    cámaras de mods, límites documentados actualizados (sin salto/vuelo,
+    texturas/modelos sin cablear al render, sin inventario/crafteo/chat
+    visible, sin WASM), compilación, Gate 2, diagnóstico y root cause de la
+    pantalla negra conservados, y lista de tests actualizada.
+  - Rustdoc y configuración: `landroid` (`lib.rs`, `solo.rs`, `controls.rs`,
+    `Cargo.toml`) actualizado a la física/HUD/mods actuales (ya no dice
+    "vuelo libre sin HUD"); `lsettings` (`lib.rs`, `settings.rs`: cabecera
+    de `default_toml` con la advertencia de auth al día y
+    `dangerous_capabilities`); avisos de auth del servidor (`lserver`
+    `lib.rs`/`server.rs`/`config.rs`) actualizados (TCP en claro; `lsecure`
+    existe pero su cableado no está en `master`); `luanti.example.toml`
+    sincronizado (añadido `dangerous_capabilities = false` y comentario de
+    auth actualizado).
+  - `doc/`: se conserva intacta como documentación original de Luanti de
+    referencia (el estado del fork está en los documentos raíz).
+- **ORDEN DEL PROPIETARIO (2026-12-21): PROHIBIDO compilar o ejecutar nada
+  en el teléfono.** Ni `cargo check`, `clippy`, `fmt`, `build`, `test`, `run`
+  ni Gradle/NDK/emulador; el teléfono solo se usa para editar archivos,
+  git/API y leer logs. Toda la verificación (fmt, clippy, build, tests,
+  android check, APK, Gate 2, benchmarks) corre únicamente en GitHub Actions.
+  Actualizados `AGENTS.md` §3/§6, `README.md`, `RESUME.md`,
+  `PLAN_ORDENADO.md` (regla de trabajo) y `crates/landroid/README.md` para
+  reflejarlo: antes se permitía `cargo check`/`cargo clippy` livianos en el
+  teléfono y ahora está prohibido también eso. La orden quedó como aviso
+  destacado al inicio de `AGENTS.md`, `README.md`, `RESUME.md`,
+  `PLAN_ORDENADO.md`, `NOTES.md` y `crates/landroid/README.md`, y se marcaron
+  como **SUPERADO** los dos antiguos apartados "Flujo de compilación" de esta
+  bitácora.
+- El push de este cierre a `master` dispara un run nuevo de CI (solo
+  docs/comentarios; el código verificado sigue siendo `1fcc56eaf`, run
+  `50896137187` 6/6 verde).

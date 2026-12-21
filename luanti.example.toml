@@ -21,10 +21,9 @@ enabled = false # iluminación completa (propagación + param1)
 enabled = false # chat por cable cliente<->servidor
 
 [auth]
-# Login de jugadores (fase 6). OJO: la contraseña viaja EN CLARO por TCP
-# hasta la fase 7 (SRP-6a/TLS como el Luanti upstream); en reposo la
-# contraseña se hashea (sha256(salt||password)). No activar en redes no
-# confiables.
+# Login de jugadores. OJO: el login del servidor dedicado viaja EN CLARO
+# por TCP; el crate lsecure implementa SRP-6a+TLS pero su cableado al
+# servidor no está en master. No activar en redes no confiables.
 enabled = false
 
 [daynight]
@@ -34,3 +33,4 @@ time_speed = 72    # minutos de juego por minuto real (upstream: 72 → día = 1
 [mods]
 dir = "mods"      # directorio de mods
 runtime = "luau"  # runtime de scripts: "luau" (default) o "wasm" (wasmtime)
+dangerous_capabilities = false # consentimiento explícito para engine_hooks, raw_shaders, texture_packs y models

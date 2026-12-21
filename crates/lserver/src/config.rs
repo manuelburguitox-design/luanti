@@ -218,10 +218,11 @@ pub struct ServerConfig {
     ///
     /// # Advertencia de seguridad (honestidad por encima de todo)
     ///
-    /// Con este gate activo la contraseña viaja **EN CLARO** por TCP hasta
-    /// la fase 7 (SRP-6a/TLS, como hace el Luanti upstream): en reposo
-    /// `lauth` hashea con `sha256(salt||password)`, pero el cable de la ola
-    /// 2 no cifra. **No activar en redes no confiables.**
+    /// Con este gate activo la contraseña viaja **EN CLARO** por TCP: el
+    /// crate `lsecure` implementa SRP-6a+TLS pero su cableado al servidor
+    /// dedicado no está en `master`. En reposo `lauth` hashea con
+    /// `sha256(salt||password)`, pero el cable no cifra. **No activar en
+    /// redes no confiables.**
     pub auth_enabled: bool,
     /// Gate del ciclo día/noche (fase 6, ola 2; ajuste `daynight.enabled`).
     ///

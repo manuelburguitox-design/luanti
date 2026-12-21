@@ -18,7 +18,7 @@
 //! ([`WorldState::apply_local_edit`]) y el día/noche lo alimenta
 //! [`LocalClock`] (tiempo transcurrido → [`crate::sky::sun_ratio`]).
 //!
-//! # Qué NO es (límites documentados, v1)
+//! # Qué NO es (límites documentados)
 //!
 //! * **Sin guardado**: el mundo es efímero por sesión (al cerrar la app se
 //!   pierden los edits; la persistencia `lpersist` es de `lserver`).
@@ -26,8 +26,9 @@
 //! * **Mundo acotado**: [`SOLO_RADIUS`] chunks alrededor del spawn; las
 //!   ediciones fuera del mundo cargado se rechazan
 //!   ([`WorldState::apply_local_edit`], regla 2).
-//! * Sin gravedad/colisiones (vuelo, como v1), sin HUD, sin texturas (colores
-//!   sólidos) y sin input de semilla (constante [`SOLO_SEED`]).
+//! * Sin input de semilla (constante [`SOLO_SEED`]) y sin texturas (colores
+//!   sólidos). El HUD, la física del jugador (`lphys`) y los mods viven en
+//!   [`crate::hud`], [`crate::app`] y [`crate::solo_mods`].
 //!
 //! # Determinismo
 //!

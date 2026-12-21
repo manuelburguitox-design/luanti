@@ -38,7 +38,8 @@
 //!    contra [`lauth::AuthManager`] (usuario desconocido → auto-registro) y
 //!    responde `TOCLIENT_LOGIN_OK` o `TOCLIENT_ACCESS_DENIED` + cierre; las
 //!    acciones previas al login se descartan con log. **La contraseña viaja
-//!    EN CLARO por TCP hasta la fase 7 (SRP-6a/TLS)**; en reposo `lauth`
+//!    EN CLARO por TCP** (el crate `lsecure` implementa SRP-6a+TLS pero su
+//!    cableado al servidor dedicado no está en `master`); en reposo `lauth`
 //!    hashea con `sha256(salt||password)`. Con el gate apagado (default) no
 //!    hay login: el flujo sigue a las fases 1-5.
 //! 4. **Solo tras el login (o el `INIT2` sin auth)** streamea el área de

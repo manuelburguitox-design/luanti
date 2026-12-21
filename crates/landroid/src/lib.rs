@@ -1,10 +1,13 @@
 //! # landroid — frontend Android jugable del motor Luanti en Rust
 //!
-//! La app COMPLETA (fase 7): **modo solo** — mundo local instantáneo SIN
-//! servidor — con controles táctiles, día/noche local y edits locales,
-//! empaquetada como APK arm64. El cliente de red ([`net`]) queda en el
-//! crate (testeado) para el switch futuro cuando exista infra de
-//! servidor; el arranque ya no lo necesita.
+//! La app Android (fases 7→17): **modo solo** — mundo local instantáneo SIN
+//! servidor — con HUD táctil visible (joystick + botones ROMPER/PONER),
+//! colores por bloque, día/noche local, física del jugador ([`lphys`]),
+//! mods sandboxed en Luau con hot reload ([`solo_mods`]), partículas,
+//! formularios y cámaras de mods, y edición local; empaquetada como APK
+//! arm64. El cliente de red ([`net`]) queda en el crate (testeado) para el
+//! switch futuro cuando exista infra de servidor; el arranque ya no lo
+//! necesita.
 //!
 //! ## Arquitectura
 //!
@@ -21,9 +24,13 @@
 //! |         |   async con pollster en Resumed; se DROPA en Suspended)      |
 //! |         |-- solo: en el PRIMER Resumed genera el mundo local           |
 //! |         |   (lworldgen, rayon) + mallado inicial completo              |
+//! |         |-- solo_mods::SoloMods: mods Luau (capacidades, hooks, hot    |
+//! |         |   reload, entidades/física y estado visual de mods)          |
 //! |         |-- controls::TouchControls: máquina de estados táctil (pura)  |
+//! |         |-- hud: HUD 2D (joystick, botones, formularios, partículas)   |
 //! |         |-- ray::raycast: DDA voxel cámara->objetivo (pura)            |
 //! |         |-- solo::LocalClock: día/noche local -> sky::sun_ratio        |
+//! |         |-- lphys: cuerpo del jugador (gravedad, colisión, daño)       |
 //! |         +-- world::WorldState: réplica del Map + registro CPU de       |
 //! |             mallas (re-subida tras Suspended/Resumed) + diffs->mallado |
 //! |             + ediciones locales (apply_local_edit: cavar/colocar)      |
@@ -36,13 +43,16 @@
 //!
 //! ## Mapeo de controles táctiles (elección documentada, ver [`controls`])
 //!
-//! * **Mitad izquierda**: joystick virtual → vuelo libre (v1 sin
-//!   gravedad/colisiones, diferido). Arriba = volar hacia donde se mira.
+//! * **Mitad izquierda**: joystick virtual → movimiento en el plano
+//!   horizontal relativo a la cámara (`adelante`/`strafe`); la gravedad y
+//!   las colisiones las aplica [`lphys`] contra el mundo solo.
 //! * **Mitad derecha**: swipe = mirar (yaw/pitch).
 //! * **Tap** (mitad derecha): cavar el bloque objetivo (raycast DDA →
 //!   [`world::WorldState::apply_local_edit`] con [`solo::DIG_CONTENT`]).
 //! * **Segundo dedo** (mitad derecha): colocar piedra en la cara adyacente
 //!   ([`solo::PLACE_CONTENT`]; v1 sin inventario).
+//! * **Botones del HUD** (ROMPER/PONER): misma acción que tap/segundo dedo,
+//!   con prioridad sobre las zonas de toque y feedback visual.
 //!
 //! ## Día/noche (local)
 //!
@@ -55,16 +65,22 @@
 //! modo red, `TOCLIENT_TIME_OF_DAY` del servidor actualizaría la misma hora
 //! (gate `daynight.enabled = true` en `luanti.toml`).
 //!
-//! ## Límites v1 (documentados, no son bugs)
+//! ## Límites (documentados, no son bugs)
 //!
 //! * **Modo solo efímero**: sin guardado/carga (al cerrar la app se
 //!   pierden los edits), sin multijugador.
 //! * **Mundo acotado**: [`solo::SOLO_RADIUS`] chunks alrededor del spawn;
 //!   editar fuera del mundo cargado se rechaza (no hay bloques flotantes).
-//! * Sin gravedad/colisiones: vuelo libre.
-//! * Sin HUD (inventario/crafteo visual: el cable se construye en paralelo;
-//!   esta app no lo consume todavía).
-//! * Sin texturas: [`lrender`] usa color base sólido.
+//! * Sin botón de salto ni vuelo libre: el joystick mueve en horizontal y
+//!   [`lphys`] aplica gravedad/colisión/daño por caída; un mod con capacidad
+//!   `physics` puede sobrescribir la física (`SetPhysics`).
+//! * Sin texturas/modelos 3D en el render: [`lrender`] usa color base sólido
+//!   por contenido (los comandos visuales de texturas/modelos se registran en
+//!   `VisualState` pero no cambian el render Android).
+//! * Sin inventario/crafteo/chat visibles en modo solo: los comandos de
+//!   inventario/crafteo, `RegisterItem` y `SetWeather` no tienen efecto
+//!   (subset documentado en [`solo_mods`]); el chat de mods va al log.
+//! * Sin WASM en Android: `lmods` se compila solo con Luau.
 //! * Bedrock y agua no cavables; colocación siempre con piedra (sin
 //!   inventario) — [`world::WorldState::apply_local_edit`].
 //! * Un solo `EventLoop` por proceso (limitación de winit 0.30): si el OS
@@ -101,12 +117,14 @@
 //!
 //! ## Tests
 //!
-//! La lógica pura ([`controls`], [`ray`], [`solo`], [`world`], [`sky`],
-//! [`net`], [`diag`], [`boot`]) se testea en host (CI): generación
-//! determinista del mundo solo, ediciones locales, ciclo día/noche,
-//! diffs→mallado, backoff de red, formateo/rotación/retención del logger y
-//! política de fallback GPU (con bootstrap inyectable, sin GPU)…; la ruta
-//! GPU/táctil de verdad se prueba en el dispositivo (la CI no tiene GPU).
+//! La lógica pura ([`controls`], [`hud`], [`ray`], [`solo`], [`world`],
+//! [`sky`], [`net`], [`diag`], [`boot`], [`device_info`], [`solo_mods`]) se
+//! testea en host (CI): generación determinista del mundo solo, ediciones
+//! locales, ciclo día/noche, diffs→mallado, backoff de red,
+//! formateo/rotación/retención del logger, política de fallback GPU (con
+//! bootstrap inyectable, sin GPU), mods del modo solo (capacidades, hooks,
+//! física/entidades, hot reload, estado visual)…; la ruta GPU/táctil de
+//! verdad se prueba en el dispositivo y en el emulador (Gate 2).
 //! `cargo test -p landroid` en la CI.
 
 // --- Módulos puros (compilan y se testean en cualquier target) ---

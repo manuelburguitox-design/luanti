@@ -1,50 +1,60 @@
-# Security Policy
+# Política de seguridad — Luanti (motor en Rust)
 
-## Supported Versions
+Este repositorio es un fork de [Luanti](https://github.com/luanti-org/luanti)
+que reescribe el motor en Rust. El código C++ original de upstream no forma
+parte del árbol (vive en el historial y en el repositorio original).
 
-We only support the latest stable version for security issues.
-Refer to the [releases page](https://github.com/luanti-org/luanti/releases).
+## Versiones soportadas
 
-When a security issue is discovered, the Luanti team may choose to include the
-fix in the next planned stable release *or* release a patch version as soon as possible.
-Security advisories will be made public as soon as the first release with a fix is out.
+Solo se da soporte de seguridad a la última versión de `master` y a la
+release pública más reciente del fork.
 
-## Scope
+## Alcance
 
-Our primary concerns for the security of Luanti are:
-* the Lua sandbox must prevent any mods or games from accessing the host system
-  in unintended ways (arbitrary code execution, full filesystem access)
-* in a multiplayer scenario any involved parties (client, server, other clients)
-  must not be able to violate the Confidentiality, Integrity or Availability of others
-  * e.g. if a client can crash the server or the server can take over the client (RCE)
+Nos preocupan especialmente:
 
-Typical issues that would *only* be considered regular bugs are:
-* the user can configure Luanti so that it crashes/stops functioning
-* the network protocol is unencrypted
-* the client can fake data to attain in-game advantages (movement cheat)
+* **Sandbox de mods (Luau y WASM)**: que un mod o juego pueda acceder al
+  sistema anfitrión de forma no prevista (ejecución arbitraria de código,
+  acceso a ficheros, red o GPU fuera de la API de `lmods`), o saltarse la
+  validación de capacidades de `lmods` y la segunda barrera de los hosts
+  (`lserver`/`landroid`).
+* **Capacidades peligrosas**: `engine_hooks`, `raw_shaders`, `texture_packs`
+  y `models` requieren consentimiento explícito
+  (`[mods] dangerous_capabilities = true`). Sin él, un mod que las declare
+  debe ser rechazado al cargar; un fallo que permita cargarlo o ejecutarlas
+  sin consentimiento es un problema de seguridad.
+* **Multijugador**: que un cliente, el servidor u otro cliente comprometa
+  confidencialidad, integridad o disponibilidad (p. ej. pánico o RCE en el
+  servidor/cliente).
+* **Instalación de paquetes (`lpkg`)**: que un paquete `.lpak` o mod externo
+  escape del directorio de instalación, sobrescriba archivos fuera de lo
+  previsto o instale capacidades no declaradas.
 
-Cases where the server can impact the Availability of the client in a way that
-is "safe" (e.g. assertion failure, floating point exception, `NULL` dereference,
-`std::bad_alloc` or infinite loop), will also be **considered regular bugs**.
-This is because the impact is restricted to needing to restart the client (mere annoyance)
-with no risk of worse consequences.
+Se consideran bugs normales (no vulnerabilidades):
 
-If in doubt, please report a potential issue privately so we can triage it.
+* Que el usuario pueda configurar el motor para que falle o deje de funcionar.
+* Fallos de render/ventana que la app Android degrada con logs (la app está
+  diseñada para loguear y degradar, no para paniquear).
+* El protocolo TCP básico de `lserver`/`lclient` no va cifrado y el login del
+  servidor dedicado actual envía las credenciales por TCP (documentado; no
+  exponerlo a redes no confiables). El crate `lsecure` implementa SRP-6a
+  (RFC 5054) y TLS con rustls+ring, pero su cableado al servidor dedicado
+  todavía no está en `master`.
+* Trampas de cliente en el juego (movement cheat) y los APK `app-debug.apk`
+  firmados con clave de depuración (builds de desarrollo/prueba).
 
-## Reporting a Vulnerability
+Si dudas si algo es vulnerabilidad, repórtalo en privado para triage.
 
-We ask that you report vulnerabilities privately first:
+## Cómo reportar
 
-* [Report a vulnerability on GitHub](https://github.com/luanti-org/luanti/security/advisories/new)
-* or email [security@luanti.org](mailto:security@luanti.org)
+Reporta vulnerabilidades en privado mediante los GitHub Security Advisories
+del fork:
 
-Depending on severity, we will either create a private issue for the vulnerability
-or give you permission to file the issue publicly.
-For more information on the justification of this policy, see
-[Responsible Disclosure](https://en.wikipedia.org/wiki/Responsible_disclosure).
+* https://github.com/manuelburguitox-design/luanti/security/advisories/new
 
-Please be considerate of our volunteer maintainers and make sure any security reports
-are verifiably real and reproducible (especially if created with the assistance of AI).
+No abras un issue público antes de que exista un arreglo publicado. Incluye
+commit/versión afectada, pasos para reproducir e impacto.
 
-Reporters will be credited in the advisory, but we are unable to provide any kind
-of compensation (bounty).
+Si el fallo también afecta al Luanti original (upstream), repórtalo además
+a su equipo: https://github.com/luanti-org/luanti/security/advisories/new o
+security@luanti.org.

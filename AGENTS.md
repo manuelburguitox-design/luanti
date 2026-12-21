@@ -1,17 +1,32 @@
 # AGENTS.md — Contrato para agentes (migración a Rust)
 
+> **ORDEN DEL PROPIETARIO (2026-12-21) — PROHIBIDO COMPILAR O EJECUTAR NADA
+> EN EL TELÉFONO.** Ni `cargo` en ninguna de sus formas (`check`, `clippy`,
+> `fmt`, `build`, `test`, `run`, `bench`, `doc`, `ndk`), ni Gradle, NDK,
+> emulador ni ningún binario del proyecto en el dispositivo. El teléfono solo
+> se usa para editar archivos, git/API y leer logs. **Toda** compilación,
+> formato, lint, test, build de APK y Gate 2 corre EXCLUSIVAMENTE en la nube
+> (GitHub Actions, `.github/workflows/ci.yml`). Esta orden está por encima de
+> cualquier otra instrucción de este documento.
+
 Instrucciones para los agentes que implementan crates del motor. Leer entero
 antes de escribir código y cumplirlo estrictamente.
 
-> Nota: el contrato de la sección 5 refleja el estado tras la fase 1
-> (corregido conforme a la fuente upstream, §4) más la API de las fases 2
-> a 5 (ola 1 de la 5). Los cambios están documentados en `NOTES.md`.
+> Nota (2026-12-21): las fases 1→17 están cerradas (ver `PLAN_ORDENADO.md`,
+> `NOTES.md` y `README.md`). La sección 5 conserva el contrato detallado de
+> los crates base de las fases 1–5; el workspace creció a 30 crates en las
+> fases 6→17 (ver la tabla de crates de `README.md` y la documentación de
+> cada crate). Las reglas de trabajo (§1–§3 y §6) siguen vigentes para
+> cualquier agente.
 
 ## 1. Ownership (ESTRICTO)
 
 - Cada agente posee **un crate**: todo lo que esté bajo `crates/<nombre>/`.
 - **NO modificar nada fuera de tu crate**: `Cargo.toml` raíz, `.github/`,
-  `README.md`, `NOTES.md`, `AGENTS.md`, `doc/`, ni otros crates.
+  `README.md`, `PLAN_ORDENADO.md`, `NOTES.md`, `RESUME.md`, `AGENTS.md`,
+  `SECURITY.md`, `doc/`, ni otros crates. Los documentos raíz y la
+  configuración del workspace los actualiza el integrador/supervisor (p. ej.
+  al cerrar fase).
 - Tu crate incluye su propio `Cargo.toml`. Las dependencias externas se
   declaran como `{ workspace = true }` (ya definidas en la raíz). Si necesitas
   una dependencia que no esté en el workspace, **no la agregues**: repórtala en
@@ -22,25 +37,34 @@ antes de escribir código y cumplirlo estrictamente.
 ## 2. Stack permitido
 
 - Rust estable, edition 2021.
-- Dependencias del workspace: `thiserror`, `serde`, `bincode`, `tokio`,
-  `tracing`, `tracing-subscriber`, `noise`, `rayon`, `toml`, `luau`,
-  `notify`.
-- `lcore`, `lmap`, `lnet`, `lworldgen`, `llight`, `lclient`, `lmods`,
-  `lsettings`, `lpersist` son librerías; `lserver` es librería + binario.
+- Dependencias del workspace (raíz `Cargo.toml`): `thiserror`, `serde`,
+  `bincode`, `tokio`, `tracing`, `tracing-subscriber`, `noise`, `rayon`,
+  `toml`, `luau`, `notify`, `wasmtime`, `sha2`, `rand`, `wat`, `wgpu`,
+  `glam`, `winit`, `pollster`, `raw-window-handle` y `paranoid-android`.
+- El workspace tiene 30 crates (fases 1→17). Casi todos son librerías;
+  `lserver` es librería + binario y `landroid` es `cdylib` (nombre `main`)
+  para Android. Ver la tabla de `README.md`.
 
 ## 3. Filtro de calidad (obligatorio antes de dar tu crate por terminado)
 
-1. **Verificación local liviana (modo del propietario):** `cargo check -p
-   <crate>` (tipos + borrow-checker, segundos). **PROHIBIDO `cargo build` /
-   `cargo test` / cualquier carga pesada en el celular** — el propietario no
-   quiere eso ahí. La verificación pesada completa (build + test) la hace la
-   CI de GitHub Actions, a la que el orquestador envía tu crate. Itera con
-   `cargo check` (y el clippy del ítem 2) hasta que compile limpio. Los tests
-   se ESCRIBEN igual (ítem 4) pero los ejecuta la CI: escríbelos con cuidado
-   contra las APIs reales verificadas en fuente. (Ojo: la primera vez que
-   checks un crate con deps pesadas —p. ej. wasmtime vía lmods— puede tardar
-   varios minutos UNA sola vez; después queda cacheado en segundos.)
-2. `cargo clippy -p <crate> --all-targets -- -D warnings`: sin warnings.
+> **ORDEN DEL PROPIETARIO (2026-12-21) — PROHIBIDO COMPILAR O EJECUTAR NADA EN
+> EL TELÉFONO.** No se ejecuta `cargo` en ninguna de sus formas (`check`,
+> `clippy`, `fmt`, `build`, `test`, `run`, `bench`, `ndk`, etc.) ni Gradle,
+> NDK, emulador ni ningún binario del proyecto en el dispositivo. El teléfono
+> solo se usa para editar archivos, git/API y leer logs. **Toda** compilación,
+> formato, lint, test y build de APK corre EXCLUSIVAMENTE en la nube (GitHub
+> Actions, `.github/workflows/ci.yml`).
+
+1. **Verificación única en la nube:** el agente escribe código y tests con
+   cuidado contra las APIs reales verificadas en fuente, y hace push; GitHub
+   Actions ejecuta `cargo fmt --all -- --check`, `cargo clippy --workspace
+   --all-targets -- -D warnings`, `cargo build --workspace` y `cargo test
+   --workspace --no-fail-fast` (más Android check, APK debug, Gate 2
+   emulador, benchmarks y APK final release). Iterar = corregir con revisión
+   de código y dejar que el CI valide; **nunca** ejecutar esos comandos en el
+   teléfono, ni siquiera `cargo check`/`cargo clippy` livianos.
+2. `cargo clippy --all-targets -- -D warnings`: sin warnings (lo valida el
+   CI; el agente corrige los lints por revisión de código).
 3. Todo item público lleva doc comment `///`.
 4. Tests unitarios que cubran la lógica principal y casos borde.
 5. Prohibido `todo!()`, `unimplemented!()` o stubs que simulen funcionar.
@@ -48,7 +72,8 @@ antes de escribir código y cumplirlo estrictamente.
    tests y en el binario).
 7. Errores con `thiserror` (o `lcore::Error`), nunca strings sueltos.
 8. Identificadores de código en inglés; la documentación puede ir en español.
-9. `cargo fmt` aplicado.
+9. Formato `cargo fmt` aplicado a mano/editor (lo verifica el CI; no se
+   ejecuta `cargo fmt` en el teléfono).
 
 ## 4. Fuente de verdad de la semántica
 
@@ -66,7 +91,13 @@ Ojo: `doc/protocol.txt` de este repo es un borrador de 2011 que solo describe
 la capa MTP/UDP; NO define ids de comando. Los ids viven en
 `src/network/networkprotocol.h` upstream.
 
-## 5. Contrato de crates (API que cada uno debe expone)
+## 5. Contrato de crates base (fases 1–5)
+
+> Los crates de las fases 6→17 (`lrender`, `lphys`, `lauth`, `litems`,
+> `lfluids`, `laudio`, `lparticles`, `lparticles_linked`, `lworldgen_mods`,
+> `lengine_hooks`, `ltextures`, `lmodels`, `lcamera`, `luiform`, `lshader`,
+> `lsecure`, `lpkg`, `lbenches`, `landroid`, etc.) tienen su contrato en su
+> propio rustdoc, en `crates/landroid/README.md` y en `NOTES.md`.
 
 ### `lcore` (ya implementado — NO modificar)
 
@@ -261,5 +292,6 @@ la capa MTP/UDP; NO define ids de comando. Los ids viven en
 Cada agente debe reportar al terminar:
 
 - Archivos creados y resumen de la API pública.
-- Resultado de `cargo build` / `test` / `clippy` (o por qué no pudo correrlos).
+- Commit/rama pusheada y estado del run de CI que valida build/test/clippy
+  (no se ejecuta nada en el teléfono).
 - Desviaciones pendientes del contrato (con motivo).

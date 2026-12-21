@@ -1,6 +1,6 @@
 [package]
 name = "landroid"
-description = "Frontend Android jugable del motor Luanti en Rust: GameActivity (AGDK) + winit 0.30 + wgpu 31 (vía lrender), cliente de red (lclient), controles táctiles, día/noche y APK arm64"
+description = "Frontend Android jugable del motor Luanti en Rust: GameActivity (AGDK) + winit 0.30 + wgpu 31 (vía lrender), modo solo con mods Luau, física (lphys), HUD táctil, día/noche, capa visual 2 y APK arm64"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

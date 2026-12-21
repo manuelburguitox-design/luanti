@@ -4,6 +4,14 @@
 > comparar con los documentos del repo.
 > Última actualización: 2026-12-21 (Fases 1→17 hechas; APK final de la Fase 17 publicado).
 
+> **ORDEN DEL PROPIETARIO (2026-12-21) — PROHIBIDO COMPILAR O EJECUTAR NADA
+> EN EL TELÉFONO.** Ni `cargo` (`check`, `clippy`, `fmt`, `build`, `test`,
+> `run`, `bench`, `doc`, `ndk`), ni Gradle, NDK, emulador ni binarios del
+> proyecto en el dispositivo. El teléfono solo se usa para editar archivos,
+> git/API y leer logs. **Toda** verificación corre EXCLUSIVAMENTE en la nube
+> (GitHub Actions). Aplica a cualquier agente o persona que trabaje en el
+> proyecto.
+
 ---
 
 ## LO QUE YA ESTÁ HECHO
@@ -20,13 +28,13 @@
 | 8 | Contenido y mods en Android | Nodos desde mods, biomas, cuevas, árboles, hooks de generación y mods en modo solo (olas A1, A2a, A2b, A2c). |
 | 9 | Física, entidades y bases | Física del jugador, entidades, hooks de motor, WASM con límite de memoria y bases de shaders, login seguro y tienda de mods (ola A3). Último APK publicado: `apk-2026-12-20-a3`. |
 | 10 | Capa visual 2 | Texturas, modelos 3D con animaciones, partículas, UI/formspecs y cámaras, cableadas al render/UI/cámara en `lserver` y al modo solo Android (ola A4). Merge `4c75d167c`, CI verde + Gate 2 emulador. Último APK publicado: `apk-2026-12-20-a4`. |
-| 11 | Conectar shaders, tienda y login seguro | Shaders capa 3, tienda `lpkg`, login `lsecure` SRP-6a+TLS. Push a `wip/fase-11-shaders`. |
-| 12 | Pulido final | Dead zone del joystick (evitar tembleque en reposo), feedback de botones HUD, paleta de colores por bloque. Push a `wip/fase-12-pulido`. |
+| 11 | Conectar shaders, tienda y login seguro | Shaders capa 3, tienda `lpkg`, login `lsecure` SRP-6a+TLS. En su rama `wip/fase-11-shaders` (sin mergear a `master`; los crates `lshader`, `lpkg` y `lsecure` sí están en `master` desde A3). |
+| 12 | Pulido final | Dead zone del joystick (evitar tembleque en reposo), feedback de botones HUD, paleta de colores por bloque. En su rama `wip/fase-12-pulido` (sin mergear a `master`; el feedback de botones y la paleta por bloque ya estaban en fases previas). |
 | 13 | Mundo completo para mods | Metadatos de nodo (SetNodeMetadata/RemoveNodeMetadata/GetNodeMetadata, evento NodeMetadataChange, capacidad NodeMetadata), clima (SetWeather/GetWeather, evento WeatherChange), campo weather en Inner. Push a `wip/fase-13-mundo-mods`. |
 | 14 | Ítems, herramientas y máquinas | Registro de ítems (item_defs con nombre, stack_max, grupo, herramienta, comida, combustible), herramientas con daño y durabilidad, armaduras, comida, recetas, hornos, máquinas, líquidos y drops (ola A5). Push a `wip/fase-14-items-herramientas-maquinas`. |
 | 15 | Audio | Crate `laudio` con `SoundDef`, `SoundType`, `SoundRegistry`, `SoundInstance`, `AudioEngine`. Sonidos 2D/3D, música de fondo (una pista a la vez), ambiente con bucle, atenuación 3D por distancia desde el oyente, limpieza de instancias terminadas. Push a `wip/fase-15-audio`. |
 | 16 | Rendimiento, API version y evolución segura | Optimización máxima (LTO, codegen-units=1, strip, panic=abort). `api_version` negociada en handshake. Tests de contrato con mods. Migraciones/backups del guardado (LRS1) y rollback. Benchmarks en CI. Código pusheado a `wip/fase-16-rendimiento-apk-final` y mergeado a `master`. |
-| 17 | Fluidos, partículas vinculadas y generación por mod | **Fluidos con flujo real** (`lfluids`): agua, lava, magma con propagación, source vs flowing, daño por contacto e interacción agua-lava (obsidiana). **Partículas vinculadas** (`lparticles_linked`): emisores anclados a entidades y nodos (humo, fuego, burbujas, chispas, polvo, magia). **Generación de mundo por mod** (`lworldgen_mods`): registro de biomas, decoraciones, árboles, minerales y estructuras. **Engine hooks profundos** (`lengine_hooks`): physics_step, render_frame, chunk_generated, node_changed, world_tick, entity_damage, day_night. **Materiales y post-proceso por mod**: texturas translúcidas/emisivas (`ltextures`), efectos curados con color grading (`lshader`) y WGSL crudo solo con consentimiento (`raw_shaders`). CI verde (run `50896137187`, 6/6 jobs, 1160 tests OK, Gate 2 emulador OK), merge a `master` y release **`apk-2026-12-21-final`**. |
+| 17 | Fluidos, partículas vinculadas y generación por mod | **Fluidos con flujo real** (`lfluids`): agua, lava, magma con propagación, source vs flowing, daño por contacto e interacción agua-lava (obsidiana). **Partículas vinculadas** (`lparticles_linked`): emisores anclados a entidades y nodos (humo, fuego, burbujas, chispas, polvo, magia). **Generación de mundo por mod** (`lworldgen_mods`): registro de biomas, decoraciones, árboles, minerales y estructuras. **Engine hooks profundos** (`lengine_hooks`): physics_step, render_frame, chunk_generated, node_changed, world_tick, entity_damage, day_night. **Materiales y post-proceso por mod**: texturas translúcidas/emisivas (`ltextures`), efectos curados con color grading (`lshader`) y WGSL crudo solo con consentimiento (`raw_shaders`). Los crates nuevos son lógica pura con tests (aislados del runtime, como otras fases). CI verde (run `50896137187`, 6/6 jobs, 1160 tests OK, Gate 2 emulador OK), merge a `master` y release **`apk-2026-12-21-final`**. |
 
 ---
 
@@ -36,6 +44,15 @@ No hay ninguna fase en curso: **1 → 17 están hechas** y el APK final está
 publicado en la release `apk-2026-12-21-final`. Lo siguiente es contenido y
 juegos por defecto mediante mods (Adenda 4), sin tocar la ruta crítica del
 motor.
+
+> **Alcance del cierre (2026-12-21):** la Fase 17 se cierra con los crates
+> nuevos (`lfluids`, `lparticles_linked`, `lworldgen_mods`, `lengine_hooks`)
+> y los añadidos de materiales/post-proceso en `ltextures`/`lshader` como
+> lógica pura + tests, sin cablearlos a `lserver`/`landroid` (mismo criterio
+> que otras fases con crates aislados). Las ramas `wip/fase-11-shaders` y
+> `wip/fase-12-pulido` siguen sin mergear a `master`; lo que sí está en
+> `master` de esas fases son los crates `lshader`, `lpkg` y `lsecure`. El
+> resto de ramas `wip/fase-*` (13→17) están mergeadas en `master`.
 
 ---
 
@@ -49,7 +66,7 @@ motor.
 
 1. Rama `wip/<nombre>` desde `origin/master` (nunca trabajar en `master` directamente).
 2. Código + tests.
-3. `cargo fmt --all --check`, clippy y tests (lo pesado corre en CI).
+3. **Prohibido compilar/ejecutar en el teléfono**: nada de `cargo` (`check`, `clippy`, `fmt`, `build`, `test`, `run`, `bench`, `doc`, `ndk`) ni Gradle/NDK/emulador ni binarios del proyecto en el dispositivo. `fmt`, clippy, build, tests y APK se validan únicamente en CI (GitHub Actions). El teléfono solo edita archivos, usa git/API y lee logs.
 4. Push a la rama `wip/...`.
 5. CI verde: fmt + clippy + build + test + Android + APK + Gate 2 (emulador).
 6. Gate 1 vs APK oficial.

@@ -30,10 +30,12 @@
 //!
 //! [`ServerSettings`] (`bind_addr`), [`WorldSettings`] (`seed`,
 //! `gen_radius`, `save_enabled`, `world_dir`), [`LightingSettings`]
-//! (`enabled`), [`ChatSettings`] (`enabled`) y [`ModsSettings`] (`dir`).
-//! Todas las secciones y campos son opcionales en el TOML
-//! (`#[serde(default)]` a nivel de struct Y de campo): los archivos
-//! parciales parsean y lo ausente queda en su default documentado.
+//! (`enabled`), [`ChatSettings`] (`enabled`), [`AuthSettings`] (`enabled`),
+//! [`DayNightSettings`] (`enabled`, `time_speed`) y [`ModsSettings`] (`dir`,
+//! `runtime`, `dangerous_capabilities`). Todas las secciones y campos son
+//! opcionales en el TOML (`#[serde(default)]` a nivel de struct Y de
+//! campo): los archivos parciales parsean y lo ausente queda en su default
+//! documentado.
 
 mod error;
 mod settings;

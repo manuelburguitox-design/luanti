@@ -54,7 +54,8 @@
 //!     `SERVER_ACCESSDENIED_WRONG_PASSWORD` + cierre; éxito →
 //!     [`TOCLIENT_LOGIN_OK`]). Antes del login las acciones
 //!     (edición/chat) se descartan con log. **La password viaja EN CLARO por
-//!     TCP hasta la fase 7 (SRP-6a/TLS)**; en reposo `lauth` hashea con
+//!     TCP** (el crate `lsecure` implementa SRP-6a+TLS pero su cableado al
+//!     servidor dedicado no está en `master`); en reposo `lauth` hashea con
 //!     `sha256(salt||password)`.
 //!   * `daynight_enabled`: el loop de tick ([`crate::timers`]) avanza un
 //!     [`DayNightCycle`] con `dtime * (time_speed / 72.0)` y la hora se
