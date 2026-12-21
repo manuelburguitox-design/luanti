@@ -98,11 +98,15 @@ pub enum Capability {
     Ui,
     /// Crear y controlar cámaras y secuencias cinemáticas (ola A4, capa visual 2).
     Camera,
+    /// Leer/escribir metadatos de nodo (dueños, infotexts, inventarios
+    /// serializados) y consultar el clima del mundo (Fase 13). Lo consumen
+    /// `lserver` contra [`lmap::Map`] y el registro de metadatos de nodos.
+    NodeMetadata,
 }
 
 impl Capability {
     /// Todas las capacidades en orden canónico.
-    pub const ALL: [Capability; 18] = [
+    pub const ALL: [Capability; 19] = [
         Capability::NodeRead,
         Capability::NodeEdit,
         Capability::Chat,
@@ -121,6 +125,7 @@ impl Capability {
         Capability::Particles,
         Capability::Ui,
         Capability::Camera,
+        Capability::NodeMetadata,
     ];
 
     /// Nombre en el cable (manifiestos TOML y errores), en `snake_case`.
@@ -144,6 +149,7 @@ impl Capability {
             Self::Particles => "particles",
             Self::Ui => "ui",
             Self::Camera => "camera",
+            Self::NodeMetadata => "node_metadata",
         }
     }
 
@@ -168,6 +174,7 @@ impl Capability {
             "particles" => Ok(Self::Particles),
             "ui" => Ok(Self::Ui),
             "camera" => Ok(Self::Camera),
+            "node_metadata" => Ok(Self::NodeMetadata),
             other => Err(format!("unknown capability '{other}'")),
         }
     }

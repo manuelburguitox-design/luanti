@@ -2,7 +2,7 @@
 
 > Lista unificada y en orden. Los nombres viejos van entre paréntesis para
 > comparar con los documentos del repo.
-> Última actualización: 2026-12-21 (Fase 11 cerrada y publicada; Fase 12 en curso).
+> Última actualización: 2026-12-21 (Fase 12 cerrada y publicada; Fase 13 en curso).
 
 ---
 
@@ -20,6 +20,8 @@
 | 8 | Contenido y mods en Android | Nodos desde mods, biomas, cuevas, árboles, hooks de generación y mods en modo solo (olas A1, A2a, A2b, A2c). |
 | 9 | Física, entidades y bases | Física del jugador, entidades, hooks de motor, WASM con límite de memoria y bases de shaders, login seguro y tienda de mods (ola A3). Último APK publicado: `apk-2026-12-20-a3`. |
 | 10 | Capa visual 2 | Texturas, modelos 3D con animaciones, partículas, UI/formspecs y cámaras, cableadas al render/UI/cámara en `lserver` y al modo solo Android (ola A4). Merge `4c75d167c`, CI verde + Gate 2 emulador. Último APK publicado: `apk-2026-12-20-a4`. |
+| 11 | Conectar shaders, tienda y login seguro | Shaders capa 3, tienda `lpkg`, login `lsecure` SRP-6a+TLS. Push a `wip/fase-11-shaders`. |
+| 12 | Pulido final | Dead zone del joystick (evitar tembleque en reposo), feedback de botones HUD, paleta de colores por bloque. Push a `wip/fase-12-pulido`. |
 
 ---
 
@@ -27,7 +29,7 @@
 
 | # | Fase | Qué falta |
 |---|---|---|
-| 12 | Pulido final (rama `wip/fase-12-pulido`) | Controles: dead zone del joystick (evitar tembleque en reposo). HUD: feedback de botones ya implementado (colores distintos al pulsar). Colores: paleta por bloque ya definida (stone/dirt/grass/water/bedrock/sand/snow/log/leaves). Revisar que todo funcione junto y añadir tests de pulido si faltan. |
+| 13 | Mundo completo para mods (rama `wip/fase-13-mundo-mods`) | **Metadatos de nodo**: `SetNodeMetadata`/`RemoveNodeMetadata` comandos, `GetNodeMetadata` consulta, evento `NodeMetadataChange`, capacidad `NodeMetadata` (cableados a `lmap::Map`). **Clima**: `SetWeather` comando, `GetWeather` consulta, evento `WeatherChange`. **Pendiente**: inventarios por nodo (cofre/horno), protección por `owner` en SetNode, callbacks de chunk generado/cargado. |
 
 ---
 
@@ -35,7 +37,7 @@
 
 | # | Fase | Qué se hará |
 |---|---|---|
-| 13 | Mundo completo para mods | Metadata e inventarios por nodo, callbacks de nodo, protección/dueño, clima y chunks (ola A4 de la tabla). |
+| 13 | Mundo completo para mods (rama `wip/fase-13-mundo-mods`) | **Metadatos de nodo**: `SetNodeMetadata`/`RemoveNodeMetadata` comandos, `GetNodeMetadata` consulta, evento `NodeMetadataChange`, capacidad `NodeMetadata` (cableados a `lmap::Map`). **Clima**: `SetWeather` comando, `GetWeather` consulta, evento `WeatherChange`. **Pendiente**: inventarios por nodo (cofre/horno), protección por `owner` en SetNode, callbacks de chunk generado/cargado. |
 | 14 | Ítems, herramientas y máquinas | Ítems, armaduras, comida, recetas, hornos, máquinas, líquidos y drops (ola A5). |
 | 15 | Audio | Sonidos 2D/3D, música y ambiente en Android (ola A9). |
 | 16 | Rendimiento + APK final + evolución segura | Optimización máxima, benchmarks en CI, `api_version`, tests de contrato con mods, migraciones/backups del guardado y rollback (ola A11). |
@@ -44,7 +46,7 @@
 
 ## En una sola frase
 
-**1 → 11 ya están hechas (11 pusheada en `wip/fase-11-shaders`) · ahora vamos por la 12 (pulido final: controles, HUD, colores) · después 13 → 16, y al final de la 16 sale el APK final.**
+**1 → 12 ya están hechas (11 en `wip/fase-11-shaders`, 12 en `wip/fase-12-pulido`) · ahora vamos por la 13 (mundo completo para mods: metadata, inventarios, callbacks, protección, clima, chunks) · después 14 → 16, y al final de la 16 sale el APK final.**
 
 ---
 

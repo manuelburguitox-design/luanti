@@ -290,6 +290,10 @@ pub(crate) struct Inner {
     /// los mods lo controlan por comandos/consultas validados, nunca tocan
     /// los `Body` directamente.
     pub(crate) entities: Mutex<EntityRegistry>,
+    /// Clima del mundo (Fase 13): lo establecen los mods con `SetWeather` y
+    /// lo leen con `GetWeather`; lo difunden por cable a los clientes. Valor
+    /// por defecto `"clear"`.
+    pub(crate) weather: Mutex<String>,
     /// Estado visual de los mods (ola A4, capa visual 2): los cinco
     /// registros (texturas, modelos, partículas, UI y cámaras) más la
     /// simulación de partículas/secuencias. Lo mutan los comandos visuales
@@ -413,6 +417,8 @@ impl Inner {
             // Ola A3: registro de entidades vacío (lo pueblan los mods por
             // comandos; el tick de mundo lo simula con lphys).
             entities: Mutex::new(EntityRegistry::default()),
+            // Fase 13: clima por defecto "clear".
+            weather: Mutex::new("clear".to_string()),
             // Ola A4: estado visual de mods vacío (los comandos visuales lo
             // pueblan; el tick de mundo avanza partículas y cámaras).
             visual: Mutex::new(lmods::visual::VisualState::new()),
