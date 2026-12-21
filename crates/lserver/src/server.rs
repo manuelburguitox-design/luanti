@@ -220,6 +220,11 @@ pub(crate) struct Inner {
     /// Contenidos de mundo registrados (`lworldgen::register_contents`
     /// más el contenido declarado por mods; ola A1).
     pub(crate) contents: Arc<ContentDefinitions>,
+    /// Registro de ítems (Fase 14, ola A5): ítems, herramientas, armaduras,
+    /// comida, combustible, líquidos y drops. Lo usan recetas, drops de
+    /// nodos y consultas de mods. Detrás de Mutex para permitir registro
+    /// dinámico en runtime.
+    pub(crate) item_registry: Mutex<litems::ItemRegistry>,
     /// Ola A1: `true` cuando los mods declararon contenido nuevo. El sync
     /// `TOCLIENT_CONTENTS_SYNC` solo se envía en ese caso: sin contenido de
     /// mods el registro del cliente ( Generado con el mismo `lworldgen`) ya
@@ -390,6 +395,7 @@ impl Inner {
             map: Mutex::new(Map::new()),
             gen,
             contents: Arc::new(contents),
+            item_registry: Mutex::new(litems::ItemRegistry::new()),
             has_mod_contents,
             shutdown: Arc::new(Notify::new()),
             shutting_down: AtomicBool::new(false),

@@ -287,7 +287,21 @@ pub enum ModCommand {
         /// Nombre del jugador.
         player: String,
     },
+    // -- Fase 14: ítems, herramientas, armaduras, comida --
+    /// Registra un ítem en el registro del servidor (nombre, tipo, stack_max,
+    /// grupo, definición dedicada). Capability: [`Capability::NodeEdit`]
+    /// (reusa la puerta de edición de mundo: registrar ítems afecta al mundo).
+    RegisterItem {
+        /// Definición del ítem a registrar.
+        def: litems::ItemDef,
+    },
+    /// Consulta la definición de un ítem por nombre (vía consulta GetItem).
+    /// No es un comando; se usa como consulta.
+    /// Placeholder para mantener el enum exhaustivo en hosts que no usan
+    /// ítems directamente.
+    _ItemPlaceholder,
 }
+
 
 /// Consulta síncrona de solo lectura sobre el mundo.
 impl ModCommand {
@@ -325,6 +339,9 @@ impl ModCommand {
             Self::RemoveEmitter { .. } => Capability::Particles,
             Self::OpenForm { .. } => Capability::Ui,
             Self::CloseForm { .. } => Capability::Ui,
+            // Fase 14: ítems
+            Self::RegisterItem { .. } => Capability::NodeEdit,
+            Self::_ItemPlaceholder => Capability::NodeEdit,
         }
     }
 }
@@ -362,6 +379,12 @@ pub enum ModQuery {
         /// Nombre de la entidad.
         name: String,
     },
+    // -- Fase 14: ítems --
+    /// Lee la definición de un ítem por nombre. No requiere capacidad.
+    GetItem {
+        /// Nombre del ítem consultado.
+        name: String,
+    },
 }
 
 impl ModQuery {
@@ -369,13 +392,15 @@ impl ModQuery {
     ///
     /// `GetNode` requiere [`Capability::NodeRead`]; `GetTime` es información
     /// pública del reloj y no requiere capacidad; `GetInventory` requiere
-    /// [`Capability::Inventory`]; `GetEntity` requiere [`Capability::Entities`].
+    /// [`Capability::Inventory`]; `GetEntity` requiere [`Capability::Entities`];
+    /// `GetItem` es pública (información de definición de ítem).
     pub fn capability(&self) -> Option<Capability> {
         match self {
             Self::GetNode { .. } => Some(Capability::NodeRead),
             Self::GetTime => None,
             Self::GetInventory { .. } => Some(Capability::Inventory),
             Self::GetEntity { .. } => Some(Capability::Entities),
+            Self::GetItem { .. } => None,
         }
     }
 }
@@ -418,6 +443,11 @@ pub enum ModQueryResult {
     /// Estado de una entidad (resultado de [`ModQuery::GetEntity`], ola A3):
     /// posición, velocidad, vida y contacto con el suelo.
     Entity(Box<EntityState>),
+    /// Definición de un ítem (resultado de [`ModQuery::GetItem`], Fase 14).
+    Item(Box<litems::ItemDef>),
+    /// Drop de un nodo (resultado de consulta de drop, Fase 14): `None` si el
+    /// nodo no suelta nada.
+    ItemDrop(Option<litems::NodeDrop>),
     /// El mod no tiene la capacidad requerida por la consulta.
     ///
     /// Se loguea; el script que consultó vía `host.query` recibe `nil`.
