@@ -23,7 +23,9 @@ pub enum WorldGenType {
 }
 
 /// Definición de un elemento de generación de mundo.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// No deriva Eq porque contiene f32 (chance), que no implementa Eq.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorldGenDef {
     /// Tipo de generación.
     pub gen_type: WorldGenType,

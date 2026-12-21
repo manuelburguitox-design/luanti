@@ -20,7 +20,9 @@ pub enum FluidType {
 }
 
 /// Definición de un tipo de fluido: propiedades compartidas.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// No deriva Eq porque contiene f32 (viscosidad), que no implementa Eq.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FluidDef {
     /// Tipo de fluido.
     pub fluid_type: FluidType,
@@ -247,23 +249,21 @@ impl FluidSystem {
             // o viceversa, formar obsidiana.
             for neighbor in neighbors {
                 if let Some(neighbor_state) = self.fluids.get(&neighbor) {
-                    if (state.is_water() && neighbor_state.is_lava())
-                        || (state.is_lava() && neighbor_state.is_water())
+                    if let Some(neighbor_def) = self.definitions.get(&neighbor_state.fluid_type)
                     {
-                        result.obsidian_formed.push(*pos);
-                        result.obsidian_formed.push(neighbor);
+                        if (def.is_water() && neighbor_def.is_lava())
+                            || (def.is_lava() && neighbor_def.is_water())
+                        {
+                            result.obsidian_formed.push(*pos);
+                            result.obsidian_formed.push(neighbor);
+                        }
                     }
                 }
             }
 
             // Daño por contacto: si el fluido daña, registrar daño.
-            if state.damages() {
-                result.total_damage = result.total_damage.saturating_add(
-                    self.definitions
-                        .get(&state.fluid_type)
-                        .map(|d| d.contact_damage)
-                        .unwrap_or(0),
-                );
+            if def.damages() {
+                result.total_damage = result.total_damage.saturating_add(def.contact_damage);
             }
 
             new_states.insert(*pos, *state);

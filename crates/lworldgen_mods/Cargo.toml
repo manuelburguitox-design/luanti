@@ -11,4 +11,5 @@ lcore = { path = "../lcore" }
 lmap = { path = "../lmap" }
 lworldgen = { path = "../lworldgen" }
 serde = { workspace = true }
+serde_json = "1.0"
 thiserror = { workspace = true }

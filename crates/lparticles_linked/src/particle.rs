@@ -25,7 +25,9 @@ pub enum ParticleType {
 }
 
 /// Definición de un tipo de partícula: propiedades compartidas.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// No deriva Eq porque contiene f32 (gravity, velocity_variance), que no implementa Eq.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ParticleDef {
     /// Tipo de partícula.
     pub particle_type: ParticleType,
@@ -333,7 +335,7 @@ impl ParticleSystem {
 
             // Marcar como expirada si superó la vida máxima.
             if state.age >= state.max_life {
-                expired.push(id);
+                expired.push(*id);
             }
         }
 

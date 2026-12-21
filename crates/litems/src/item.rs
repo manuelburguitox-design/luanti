@@ -19,6 +19,12 @@ use crate::tool::ToolDef;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ItemId(pub u16);
 
+impl std::fmt::Display for ItemId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 impl ItemId {
     /// Nuevo id desde un numero.
     #[must_use]
@@ -34,7 +40,7 @@ impl ItemId {
 }
 
 /// Tipo de item: determina que definicion dedicada lleva.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ItemType {
     /// Item generico (piedra, tierra, madera cruda).
     Raw,
@@ -53,6 +59,12 @@ pub enum ItemType {
     Liquid,
 }
 
+impl Default for ItemType {
+    fn default() -> Self {
+        ItemType::Raw
+    }
+}
+
 /// Definicion de un item: propiedades compartidas por todos los tipos.
 ///
 /// No deriva Eq porque contiene f32 (velocidad de cavado de herramientas,
@@ -65,7 +77,7 @@ pub struct ItemDef {
     #[serde(default)]
     pub description: String,
     /// Stack maximo (1..=65535; default 99 como upstream).
-    #[serde(default = "default_stack_max")]
+    #[serde(default)]
     pub stack_max: u16,
     /// Grupo del item (p. ej. stone, wood, metal). Usado por recetas y
     /// herramientas para determinar que nodos puede cavar.
@@ -265,7 +277,7 @@ impl ItemRegistry {
     /// Lista todas las definiciones en orden de registro.
     #[must_use]
     pub fn defs(&self) -> Vec<&ItemDef> {
-        self.ids().iter().filter_map(|id| self.by_id.get(*id)).collect()
+        self.ids().iter().filter_map(|id| self.by_id.get(id)).collect()
     }
 }
 
