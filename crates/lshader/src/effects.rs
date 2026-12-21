@@ -2,10 +2,22 @@
 //!
 //! Cada efecto es un struct tipado con campos en rangos documentados,
 //! autovalidación (`validate`) y generación de WGSL seguro mediante
-//! plantillas (`to_wgsl`). El WGSL generado es un *fragment shader* que
-//! recibe el color de entrada (`color: vec4<f32>`) y devuelve el color
-//! modulado; los uniformes se declaran en un bloque `@group(0) @binding(0)`
-//! que el host (`lrender`) rellena.
+//! plantillas (`to_wgsl`). El WGSL generado es un *fragment shader* de
+//! **post-proceso**: el host (`lrender`) dibuja la escena en una textura
+//! fuera de pantalla y este shader la muestrea (`scene_texture`, UV por
+//! `@location(0)`) para devolver el color modulado. Los uniformes del efecto
+//! se declaran en `@group(0) @binding(0)`; la textura de escena en
+//! `@group(0) @binding(1)` y su sampler en `@group(0) @binding(2)`.
+//!
+//! # Por qué post-proceso (ola A4 / fase 11)
+//!
+//! Antes el fragment esperaba el color como interpolante (`@location(0)
+//! color: vec4<f32>`), lo que sólo sirve si el vértice ya porta el color
+//! final —imposible de hacer píxel a píxel sobre una escena ya dibujada—.
+//! Muestrear la textura de escena en el fragment es lo único correcto para
+//! aplicar un efecto a la imagen completa (corrección de color, niebla,
+//! brillo). La niebla además necesita la profundidad de la escena, que el
+//! host puede proporcionar como textura de profundidad adicional.
 //!
 //! ## Plantillas y determinismo
 //!
@@ -500,7 +512,6 @@ impl ColorGradingEffect {
     }
 
     pub fn to_wgsl(&self) -> String {
-        let t = rgb_literal(self.tint);
         format!(
             r#"struct Uniforms {{
     contrast: f32,
@@ -511,13 +522,16 @@ impl ColorGradingEffect {
     temperature: f32,
 }};
 @group(0) @binding(0) var<uniform> uni: Uniforms;
+@group(0) @binding(1) var scene_texture: texture_2d<f32>;
+@group(0) @binding(2) var scene_sampler: sampler;
 
 @fragment
-fn fs_main(@location(0) color: vec4<f32>) -> @location(0) vec4<f32> {{
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
+    let color = textureSample(scene_texture, scene_sampler, uv);
     let c0 = (color.rgb - 0.5) * uni.contrast + 0.5 + uni.brightness;
     let lum = dot(c0, vec3<f32>(0.2126, 0.7152, 0.0722));
     let c1 = mix(vec3<f32>(lum), c0, uni.saturation);
-    let c2 = c1 * {t};
+    let c2 = c1 * uni.tint;
     let inv_gamma = vec3<f32>(1.0 / uni.gamma);
     let c3 = pow(c2, inv_gamma);
     let c4 = c3 + vec3<f32>(uni.temperature, 0.0, -uni.temperature) * 0.1;
