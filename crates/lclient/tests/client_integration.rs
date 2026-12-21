@@ -95,6 +95,7 @@ async fn mock_handshake(
         proto_version,
         auth_methods: 0, // AUTH_MECHANISM_NONE
         legacy_player_name_casing: init.player_name.clone(),
+        api_version: lcore::API_VERSION,
     };
     let frame = encode_frame(TOCLIENT_HELLO, &hello).expect("mock: codificar HELLO");
     write_frame(stream, &frame)
@@ -463,6 +464,7 @@ async fn hello_out_of_protocol_range_is_rejected_and_closed() {
             proto_version: PROTOCOL_VERSION_MAX + 1,
             auth_methods: 0,
             legacy_player_name_casing: String::new(),
+            api_version: lcore::API_VERSION,
         };
         let frame = encode_frame(TOCLIENT_HELLO, &hello).expect("codificar HELLO");
         write_frame(&mut stream, &frame)

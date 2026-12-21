@@ -29,6 +29,6 @@ pub use armor::{ArmorDef, ArmorType};
 pub use drop::NodeDrop;
 pub use food::FoodDef;
 pub use fuel::FuelDef;
-pub use item::{ItemDef, ItemType, ItemRegistry};
+pub use item::{ItemDef, ItemRegistry, ItemType};
 pub use liquid::{LiquidDef, LiquidType};
 pub use tool::{ToolDef, ToolType};

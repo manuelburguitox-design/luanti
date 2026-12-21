@@ -79,6 +79,12 @@ impl ModHostAccess for TestHost {
             ModQuery::GetInventory { .. } => ModQueryResult::NotFound,
             // Ola A3: este host de test no simula entidades.
             ModQuery::GetEntity { .. } => ModQueryResult::NotFound,
+            // Fases 13/14: metadatos, clima e ítems no simulados aquí.
+            ModQuery::GetNodeMetadata { .. } | ModQuery::GetWeather | ModQuery::GetItem { .. } => {
+                ModQueryResult::NotFound
+            }
+            // Fase 16: versión de API del motor.
+            ModQuery::GetApiVersion => ModQueryResult::ApiVersion(lcore::API_VERSION),
         }
     }
 }
@@ -1144,6 +1150,12 @@ impl ModInstance for EchoInstance {
             ModQuery::GetInventory { .. } => Ok(ModQueryResult::NotFound),
             // Ola A3: el runtime echo no simula entidades.
             ModQuery::GetEntity { .. } => Ok(ModQueryResult::NotFound),
+            // Fases 13/14: metadatos, clima e ítems no simulados aquí.
+            ModQuery::GetNodeMetadata { .. } | ModQuery::GetWeather | ModQuery::GetItem { .. } => {
+                Ok(ModQueryResult::NotFound)
+            }
+            // Fase 16: versión de API del motor.
+            ModQuery::GetApiVersion => Ok(ModQueryResult::ApiVersion(lcore::API_VERSION)),
         }
     }
 

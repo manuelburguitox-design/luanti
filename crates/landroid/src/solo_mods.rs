@@ -879,6 +879,46 @@ impl SoloMods {
                         "landroid: engine hook registrado (modo solo)"
                     );
                 }
+                // Fase 13: metadatos de nodo y clima. Los metadatos se
+                // guardan en la réplica local (`Map` con mutabilidad
+                // interior, igual que en `lserver`); el clima todavía no
+                // tiene efecto visual en el modo solo (subset documentado).
+                ModCommand::SetNodeMetadata { pos, key, value } => {
+                    world.map().set_metadata(pos, &key, value);
+                    tracing::debug!(
+                        mod = %mod_name,
+                        %pos,
+                        %key,
+                        "landroid: metadato de nodo fijado (modo solo)"
+                    );
+                }
+                ModCommand::RemoveNodeMetadata { pos, key } => {
+                    if world.map().remove_metadata(pos, &key) {
+                        tracing::debug!(
+                            mod = %mod_name,
+                            %pos,
+                            %key,
+                            "landroid: metadato de nodo eliminado (modo solo)"
+                        );
+                    }
+                }
+                ModCommand::SetWeather { weather } => {
+                    tracing::warn!(
+                        mod = %mod_name,
+                        %weather,
+                        "landroid: SetWeather sin efecto visual en modo solo (subset documentado)"
+                    );
+                }
+                // Fase 14: registro de ítems. El puente de ítems vive en
+                // `lserver`; en el modo solo no está disponible (subset).
+                ModCommand::RegisterItem { def } => {
+                    tracing::warn!(
+                        mod = %mod_name,
+                        item = %def.name,
+                        "landroid: RegisterItem no disponible en modo solo (subset documentado)"
+                    );
+                }
+                ModCommand::_ItemPlaceholder => {}
                 // Ola A4: Capa visual 2. Todos los comandos visuales ya se
                 // aplicaron arriba con `VisualState::apply`; estas variantes
                 // existen aquí solo para que el match sea exhaustivo.

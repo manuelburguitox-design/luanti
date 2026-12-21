@@ -40,9 +40,10 @@ impl ItemId {
 }
 
 /// Tipo de item: determina que definicion dedicada lleva.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ItemType {
     /// Item generico (piedra, tierra, madera cruda).
+    #[default]
     Raw,
     /// Herramienta (pico, pala, hacha, espada). Ver ToolDef.
     Tool,
@@ -57,12 +58,6 @@ pub enum ItemType {
     Machine,
     /// Liquid (agua, lava). Ver LiquidDef.
     Liquid,
-}
-
-impl Default for ItemType {
-    fn default() -> Self {
-        ItemType::Raw
-    }
 }
 
 /// Definicion de un item: propiedades compartidas por todos los tipos.
@@ -277,7 +272,10 @@ impl ItemRegistry {
     /// Lista todas las definiciones en orden de registro.
     #[must_use]
     pub fn defs(&self) -> Vec<&ItemDef> {
-        self.ids().iter().filter_map(|id| self.by_id.get(id)).collect()
+        self.ids()
+            .iter()
+            .filter_map(|id| self.by_id.get(id))
+            .collect()
     }
 }
 
@@ -312,7 +310,9 @@ mod tests {
     #[test]
     fn empty_name_is_rejected() {
         let mut reg = ItemRegistry::new();
-        let err = reg.register(ItemDef::new("", "vacio")).expect_err("empty name");
+        let err = reg
+            .register(ItemDef::new("", "vacio"))
+            .expect_err("empty name");
         assert!(matches!(err, ItemRegistryError::EmptyName));
     }
 
@@ -343,11 +343,17 @@ mod tests {
         let mut tool = ItemDef::new("default:pick_wood", "Pico de madera");
         tool.item_type = ItemType::Tool;
         reg.register(tool).expect("tool");
-        assert!(reg.get_by_name("default:pick_wood").expect("found").is_tool());
+        assert!(reg
+            .get_by_name("default:pick_wood")
+            .expect("found")
+            .is_tool());
 
         let mut armor = ItemDef::new("default:armor_steel", "Armadura de acero");
         armor.item_type = ItemType::Armor;
         reg.register(armor).expect("armor");
-        assert!(reg.get_by_name("default:armor_steel").expect("found").is_armor());
+        assert!(reg
+            .get_by_name("default:armor_steel")
+            .expect("found")
+            .is_armor());
     }
 }

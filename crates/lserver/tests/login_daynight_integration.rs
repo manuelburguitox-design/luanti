@@ -66,6 +66,7 @@ fn sample_init(player: &str) -> ToServerInit {
         min_proto_version: 1,
         max_proto_version: 7,
         player_name: player.to_owned(),
+        api_version: lcore::API_VERSION,
     }
 }
 

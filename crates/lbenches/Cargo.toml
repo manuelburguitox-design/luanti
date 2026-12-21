@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 lcore = { path = "../lcore" }
 lmap = { path = "../lmap" }
+lworldgen = { path = "../lworldgen" }
 lserver = { path = "../lserver" }
 lmods = { path = "../lmods" }
 criterion = "0.5"

@@ -3,7 +3,6 @@
 //! Los mods pueden registrar biomas, decoraciones, árboles, minerales y
 //! reglas de generación que se aplican durante la generación de chunks.
 
-use lcore::V3S;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -103,7 +102,7 @@ impl WorldGenDef {
 }
 
 /// Definición de bioma: región climática con superficie y vegetación.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BiomeDef {
     /// Nombre del bioma.
     pub name: String,
@@ -139,7 +138,7 @@ impl Default for BiomeDef {
 }
 
 /// Definición de decoración: elemento decorativo (roca, flor, hongo).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DecorationDef {
     /// Nombre de la decoración.
     pub name: String,
@@ -152,7 +151,7 @@ pub struct DecorationDef {
 }
 
 /// Definición de árbol: tronco + copa.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TreeDef {
     /// Nombre del árbol.
     pub name: String,
@@ -294,14 +293,8 @@ mod tests {
     #[test]
     fn world_gen_system_register_and_get() {
         let mut system = WorldGenSystem::new();
-        system.register_def(WorldGenDef::new(
-            WorldGenType::Biome,
-            "desert".into(),
-        ));
-        system.register_def(WorldGenDef::new(
-            WorldGenType::Tree,
-            "oak".into(),
-        ));
+        system.register_def(WorldGenDef::new(WorldGenType::Biome, "desert".into()));
+        system.register_def(WorldGenDef::new(WorldGenType::Tree, "oak".into()));
 
         assert_eq!(system.len(), 2);
         assert!(system.get_def("desert").is_some());

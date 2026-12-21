@@ -5,7 +5,6 @@
 //! Los hooks son server-authoritative: el host los dispara y los mods
 //! responden con comandos válidos.
 
-use lcore::V3S;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -32,6 +31,50 @@ pub enum HookType {
     EntityDamage,
     /// Inicio de día/noche: se dispara cuando cambia el ciclo día/noche.
     DayNightCycle,
+}
+
+impl HookType {
+    /// ¿Es un hook de paso de física?
+    #[must_use]
+    pub fn is_physics(self) -> bool {
+        self == Self::PhysicsStep
+    }
+
+    /// ¿Es un hook de frame de render?
+    #[must_use]
+    pub fn is_render(self) -> bool {
+        self == Self::RenderFrame
+    }
+
+    /// ¿Es un hook de generación de chunk?
+    #[must_use]
+    pub fn is_chunk_generated(self) -> bool {
+        self == Self::ChunkGenerated
+    }
+
+    /// ¿Es un hook de cambio de nodo?
+    #[must_use]
+    pub fn is_node_changed(self) -> bool {
+        self == Self::NodeChanged
+    }
+
+    /// ¿Es un hook de tick de mundo?
+    #[must_use]
+    pub fn is_world_tick(self) -> bool {
+        self == Self::WorldTick
+    }
+
+    /// ¿Es un hook de daño a entidad?
+    #[must_use]
+    pub fn is_entity_damage(self) -> bool {
+        self == Self::EntityDamage
+    }
+
+    /// ¿Es un hook de ciclo día/noche?
+    #[must_use]
+    pub fn is_day_night(self) -> bool {
+        self == Self::DayNightCycle
+    }
 }
 
 /// Definición de un engine hook: qué subsistema y tipo de hook.
@@ -170,10 +213,7 @@ impl EngineHookSystem {
 
     /// Registra un engine hook.
     pub fn register_hook(&mut self, def: EngineHookDef) {
-        self.hooks
-            .entry(def.hook_type)
-            .or_insert_with(Vec::new)
-            .push(def);
+        self.hooks.entry(def.hook_type).or_default().push(def);
     }
 
     /// Elimina todos los hooks de un tipo de hook.
@@ -288,24 +328,14 @@ mod tests {
     fn hook_system_register_and_dispatch() {
         let mut system = EngineHookSystem::new();
 
-        system.register_hook(EngineHookDef::new(
-            HookType::WorldTick,
-            "gameplay".into(),
-        ));
-        system.register_hook(EngineHookDef::new(
-            HookType::PhysicsStep,
-            "physics".into(),
-        ));
+        system.register_hook(EngineHookDef::new(HookType::WorldTick, "gameplay".into()));
+        system.register_hook(EngineHookDef::new(HookType::PhysicsStep, "physics".into()));
 
         assert_eq!(system.len(), 2);
         assert_eq!(system.hooks_for(HookType::WorldTick).len(), 1);
         assert_eq!(system.hooks_for(HookType::PhysicsStep).len(), 1);
 
-        let result = system.dispatch_hook(
-            HookType::WorldTick,
-            "gameplay".into(),
-            None,
-        );
+        let result = system.dispatch_hook(HookType::WorldTick, "gameplay".into(), None);
         assert!(result.handled);
         assert_eq!(system.pending_events().len(), 1);
 
@@ -316,10 +346,7 @@ mod tests {
     #[test]
     fn hook_system_unregister() {
         let mut system = EngineHookSystem::new();
-        system.register_hook(EngineHookDef::new(
-            HookType::WorldTick,
-            "gameplay".into(),
-        ));
+        system.register_hook(EngineHookDef::new(HookType::WorldTick, "gameplay".into()));
 
         system.unregister_hook(HookType::WorldTick);
         assert_eq!(system.len(), 0);

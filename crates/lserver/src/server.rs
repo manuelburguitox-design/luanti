@@ -2489,6 +2489,7 @@ mod tests {
             min_proto_version: min,
             max_proto_version: max,
             player_name: "alice".to_owned(),
+            api_version: lcore::API_VERSION,
         }
     }
 

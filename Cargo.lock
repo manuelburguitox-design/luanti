@@ -1867,6 +1867,7 @@ dependencies = [
  "lmap",
  "lmods",
  "lserver",
+ "lworldgen",
 ]
 
 [[package]]

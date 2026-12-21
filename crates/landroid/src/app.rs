@@ -219,9 +219,6 @@ pub struct App {
     /// versión posterior).
     player_physics: PhysicsConfig,
     controls: TouchControls,
-    /// Ajuste por datos de los controles (ola A2c): `controls.toml` opcional
-    /// en [`MODS_DIR`]; defaults = constantes históricas de `controls`.
-    controls_config: ControlsConfig,
     world: WorldState,
     /// Mods del modo solo (ola A2c): registro Luau + contenido de mods +
     /// hooks on_generate/on_node_change/on_timer + hot reload. Vive en el
@@ -344,7 +341,6 @@ impl App {
             player_body,
             player_physics,
             controls,
-            controls_config,
             world,
             mods,
             settings: RenderSettings::default(),

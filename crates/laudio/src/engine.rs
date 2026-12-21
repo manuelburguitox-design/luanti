@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::sound::{SoundDef, SoundInstance, SoundInstanceId, SoundRegistry, SoundType};
+use crate::sound::{SoundInstance, SoundInstanceId, SoundRegistry, SoundType};
 
 /// Errores del motor de audio.
 #[derive(Debug, thiserror::Error)]
@@ -66,6 +66,12 @@ pub struct AudioEngine {
     reference_distance: f32,
     /// Distancia máxima de audibilidad para sonidos 3D.
     max_distance: f32,
+}
+
+impl Default for AudioEngine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AudioEngine {
@@ -137,11 +143,11 @@ impl AudioEngine {
         sound_name: &str,
         position: Option<[f32; 3]>,
     ) -> Result<SoundInstanceId, AudioEngineError> {
-        let def = registry
-            .get_by_name(sound_name)
-            .ok_or_else(|| AudioEngineError::SoundNotRegistered {
+        let def = registry.get_by_name(sound_name).ok_or_else(|| {
+            AudioEngineError::SoundNotRegistered {
                 name: sound_name.to_owned(),
-            })?;
+            }
+        })?;
 
         // Música: solo una a la vez.
         if def.is_music() {
@@ -283,8 +289,8 @@ impl AudioEngine {
         }
 
         // Atenuación lineal inversa entre reference_distance y max_distance.
-        let t = (distance - self.reference_distance)
-            / (self.max_distance - self.reference_distance);
+        let t =
+            (distance - self.reference_distance) / (self.max_distance - self.reference_distance);
         let attenuation = 1.0 - t.clamp(0.0, 1.0);
 
         inst.gain * attenuation
@@ -307,6 +313,7 @@ impl AudioEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sound::SoundDef;
 
     #[test]
     fn play_and_stop_effect() {
@@ -316,9 +323,7 @@ mod tests {
             .register(SoundDef::new("test:hit", "sounds/hit.ogg"))
             .expect("register");
 
-        let inst_id = engine
-            .play(&registry, "test:hit", None)
-            .expect("play");
+        let inst_id = engine.play(&registry, "test:hit", None).expect("play");
         assert_eq!(engine.len(), 1);
         assert!(engine.instance(inst_id).expect("instance").playing);
 
@@ -352,7 +357,9 @@ mod tests {
         let id1 = engine.play(&registry, "music:day", None).expect("play day");
         assert_eq!(engine.current_music().expect("music").id, id1);
 
-        let id2 = engine.play(&registry, "music:night", None).expect("play night");
+        let id2 = engine
+            .play(&registry, "music:night", None)
+            .expect("play night");
         assert_ne!(id1, id2);
         assert_eq!(engine.current_music().expect("music").id, id2);
         assert!(!engine.instance(id1).expect("old music").playing);
@@ -362,13 +369,21 @@ mod tests {
     fn max_instances_limit() {
         let mut engine = AudioEngine::with_limits(2, 16.0, 64.0);
         let mut registry = SoundRegistry::new();
-        registry.register(SoundDef::new("a", "sounds/a.ogg")).expect("a");
-        registry.register(SoundDef::new("b", "sounds/b.ogg")).expect("b");
-        registry.register(SoundDef::new("c", "sounds/c.ogg")).expect("c");
+        registry
+            .register(SoundDef::new("a", "sounds/a.ogg"))
+            .expect("a");
+        registry
+            .register(SoundDef::new("b", "sounds/b.ogg"))
+            .expect("b");
+        registry
+            .register(SoundDef::new("c", "sounds/c.ogg"))
+            .expect("c");
 
         engine.play(&registry, "a", None).expect("play a");
         engine.play(&registry, "b", None).expect("play b");
-        let err = engine.play(&registry, "c", None).expect_err("play c: limit");
+        let err = engine
+            .play(&registry, "c", None)
+            .expect_err("play c: limit");
         assert!(matches!(err, AudioEngineError::MaxInstancesReached { .. }));
     }
 
@@ -425,8 +440,9 @@ mod tests {
         let near = engine
             .play(&registry, "env:step", Some([1.0, 0.0, 0.0]))
             .expect("play near");
-        assert!((engine.effective_volume(engine.instance(near).unwrap()) - 1.0).abs()
-            < f32::EPSILON);
+        assert!(
+            (engine.effective_volume(engine.instance(near).unwrap()) - 1.0).abs() < f32::EPSILON
+        );
 
         // Lejos: volumen atenuado.
         let far = engine
@@ -440,7 +456,10 @@ mod tests {
         let very_far = engine
             .play(&registry, "env:step", Some([200.0, 0.0, 0.0]))
             .expect("play very far");
-        assert_eq!(engine.effective_volume(engine.instance(very_far).unwrap()), 0.0);
+        assert_eq!(
+            engine.effective_volume(engine.instance(very_far).unwrap()),
+            0.0
+        );
     }
 
     #[test]
@@ -471,9 +490,7 @@ mod tests {
             })
             .expect("register");
 
-        let id = engine
-            .play(&registry, "ambient:wind", None)
-            .expect("play");
+        let id = engine.play(&registry, "ambient:wind", None).expect("play");
         let finished = engine.tick(0.016);
         assert!(finished.is_empty(), "looped sound should not finish");
         assert!(engine.instance(id).expect("instance").playing);
@@ -484,9 +501,11 @@ mod tests {
     fn cleanup_removes_finished() {
         let mut engine = AudioEngine::new();
         let mut registry = SoundRegistry::new();
-        registry.register(SoundDef::new("fx:pop", "sounds/pop.ogg")).expect("register");
+        registry
+            .register(SoundDef::new("fx:pop", "sounds/pop.ogg"))
+            .expect("register");
 
-        let id = engine.play(&registry, "fx:pop", None).expect("play");
+        let _id = engine.play(&registry, "fx:pop", None).expect("play");
         engine.tick(0.016);
         assert_eq!(engine.len(), 1);
         engine.cleanup_finished();

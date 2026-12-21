@@ -203,7 +203,7 @@ impl FluidSystem {
 
             // Gravedad: el fluido cae hacia abajo si hay aire debajo.
             let below = V3S::new(pos.x, pos.y - 1, pos.z);
-            if self.fluids.get(&below).is_none() {
+            if !self.fluids.contains_key(&below) {
                 // Caer hacia abajo.
                 new_states.insert(
                     below,
@@ -213,11 +213,14 @@ impl FluidSystem {
                         flow_direction: Some(FlowDirection::Down),
                     },
                 );
-                new_states.insert(*pos, FluidState {
-                    fluid_type: state.fluid_type,
-                    level: 0,
-                    flow_direction: None,
-                });
+                new_states.insert(
+                    *pos,
+                    FluidState {
+                        fluid_type: state.fluid_type,
+                        level: 0,
+                        flow_direction: None,
+                    },
+                );
                 continue;
             }
 
@@ -230,10 +233,7 @@ impl FluidSystem {
             ];
 
             for neighbor in neighbors {
-                if self.fluids.get(&neighbor).is_none()
-                    && state.level > 0
-                    && state.level < 8
-                {
+                if !self.fluids.contains_key(&neighbor) && state.level > 0 && state.level < 8 {
                     new_states.insert(
                         neighbor,
                         FluidState {
@@ -249,8 +249,7 @@ impl FluidSystem {
             // o viceversa, formar obsidiana.
             for neighbor in neighbors {
                 if let Some(neighbor_state) = self.fluids.get(&neighbor) {
-                    if let Some(neighbor_def) = self.definitions.get(&neighbor_state.fluid_type)
-                    {
+                    if let Some(neighbor_def) = self.definitions.get(&neighbor_state.fluid_type) {
                         if (def.is_water() && neighbor_def.is_lava())
                             || (def.is_lava() && neighbor_def.is_water())
                         {

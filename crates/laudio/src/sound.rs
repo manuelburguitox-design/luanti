@@ -1,14 +1,16 @@
 //! Definicion de sonido y registro de sonidos.
 //! Subset de la definicion de sonido de motores de voxeles.
 
-use lcore::V3S;
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Tipo de sonido: determina como se reproduce y como se atenuara.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SoundType {
     /// Sonido 2D (sin posicion en el mundo).
+    #[default]
     Effect2D,
     /// Sonido 3D (posicionado en el mundo).
     Effect3D,
@@ -30,13 +32,13 @@ pub struct SoundDef {
     #[serde(default)]
     pub sound_type: SoundType,
     /// Volumen (0.0 = silencio, 1.0 = normal).
-    #[serde(default = "default_volume")]
+    #[serde(default = "SoundDef::default_volume")]
     pub volume: f32,
     /// Pitch (1.0 = normal).
-    #[serde(default = "default_pitch")]
+    #[serde(default = "SoundDef::default_pitch")]
     pub pitch: f32,
     /// Se repite en bucle.
-    #[serde(default = "default_false")]
+    #[serde(default = "SoundDef::default_false")]
     pub loop_: bool,
 }
 
@@ -54,8 +56,8 @@ impl SoundDef {
             name: name.into(),
             source: source.into(),
             sound_type: SoundType::Effect2D,
-            volume: default_volume(),
-            pitch: default_pitch(),
+            volume: Self::default_volume(),
+            pitch: Self::default_pitch(),
             loop_: false,
         }
     }
@@ -106,6 +108,30 @@ impl SoundDef {
     }
 }
 
+/// Identificador de un sonido registrado.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SoundId(pub u16);
+
+impl SoundId {
+    /// Nuevo id desde un numero.
+    #[must_use]
+    pub fn new(id: u16) -> Self {
+        Self(id)
+    }
+
+    /// Valor numerico del id.
+    #[must_use]
+    pub fn get(self) -> u16 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for SoundId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 /// Identificador de una instancia de sonido activa.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SoundInstanceId(pub u32);
@@ -124,6 +150,12 @@ impl SoundInstanceId {
     }
 }
 
+impl std::fmt::Display for SoundInstanceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 /// Instancia de sonido activa.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SoundInstance {
@@ -136,7 +168,6 @@ pub struct SoundInstance {
     /// Posicion en el mundo (solo para sonidos 3D).
     pub position: Option<[f32; 3]>,
     /// Ganancia de instancia.
-    #[serde(default = "default_volume")]
     pub gain: f32,
     /// Esta reproduciendose?
     pub playing: bool,
@@ -175,7 +206,7 @@ pub enum SoundRegistryError {
 }
 
 /// Registro de sonidos: nombre -> SoundDef e id -> SoundDef.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SoundRegistry {
     /// Nombre -> id.
     by_name: BTreeMap<String, SoundId>,
@@ -252,7 +283,10 @@ impl SoundRegistry {
     /// Lista todas las definiciones en orden de registro.
     #[must_use]
     pub fn defs(&self) -> Vec<&SoundDef> {
-        self.ids().iter().filter_map(|id| self.by_id.get(*id)).collect()
+        self.ids()
+            .iter()
+            .filter_map(|id| self.by_id.get(id))
+            .collect()
     }
 }
 
@@ -287,7 +321,9 @@ mod tests {
     #[test]
     fn empty_name_is_rejected() {
         let mut reg = SoundRegistry::new();
-        let err = reg.register(SoundDef::new("", "sounds/x.ogg")).expect_err("empty name");
+        let err = reg
+            .register(SoundDef::new("", "sounds/x.ogg"))
+            .expect_err("empty name");
         assert!(matches!(err, SoundRegistryError::EmptyName));
     }
 

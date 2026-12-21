@@ -51,7 +51,6 @@ impl NodeDrop {
     pub fn is_valid(&self) -> bool {
         !self.item.is_empty() && self.count >= 1
     }
-
 }
 
 #[cfg(test)]

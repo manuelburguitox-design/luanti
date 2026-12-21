@@ -692,8 +692,7 @@ impl ModHostAccess for ServerHost {
                     new_value: Some(value),
                     player: mod_name.to_owned(),
                 };
-                lock_shared("eventos pendientes", &self.pending_events)
-                    .push(event);
+                lock_shared("eventos pendientes", &self.pending_events).push(event);
             }
             ModCommand::RemoveNodeMetadata { pos, key } => {
                 let map = lock_map(&self.inner.map);
@@ -708,8 +707,7 @@ impl ModHostAccess for ServerHost {
                         new_value: None,
                         player: mod_name.to_owned(),
                     };
-                    lock_shared("eventos pendientes", &self.pending_events)
-                        .push(event);
+                    lock_shared("eventos pendientes", &self.pending_events).push(event);
                 }
             }
             // Fase 13: clima del mundo.
@@ -722,13 +720,16 @@ impl ModHostAccess for ServerHost {
                 };
                 if old != weather {
                     let event = lmods::ModEvent::WeatherChange { weather };
-                    lock_shared("eventos pendientes", &self.pending_events)
-                        .push(event);
+                    lock_shared("eventos pendientes", &self.pending_events).push(event);
                 }
             }
             // Fase 14: ítems — registrar un ítem.
             ModCommand::RegisterItem { def } => {
-                let mut reg = self.inner.item_registry.lock().unwrap_or_else(|e| e.into_inner());
+                let mut reg = self
+                    .inner
+                    .item_registry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let name = def.name.clone();
                 match reg.register(def) {
                     Ok(id) => debug!(
@@ -789,24 +790,27 @@ impl ModHostAccess for ServerHost {
             // Fase 13: metadatos de nodo y clima.
             ModQuery::GetNodeMetadata { pos, key } => {
                 let map = lock_map(&self.inner.map);
-                ModQueryResult::NodeMetadata(map.get_metadata(*pos, &key))
+                ModQueryResult::NodeMetadata(map.get_metadata(*pos, key))
             }
-            ModQuery::GetWeather => {
-                ModQueryResult::Weather(self.inner.weather.lock().unwrap_or_else(|e| e.into_inner()).clone())
-            }
+            ModQuery::GetWeather => ModQueryResult::Weather(
+                self.inner
+                    .weather
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+            ),
             // Fase 14: ítems — consulta de definición.
-            ModQuery::GetItem { name } => {
-                ModQueryResult::Item(Box::new(
-                    self.inner.item_registry.lock().unwrap_or_else(|e| e.into_inner())
-                        .get_by_name(name.as_str())
-                        .cloned()
-                        .unwrap_or_else(|| litems::ItemDef::new(name, "ítem desconocido")),
-                ))
-            }
+            ModQuery::GetItem { name } => ModQueryResult::Item(Box::new(
+                self.inner
+                    .item_registry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_by_name(name.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| litems::ItemDef::new(name, "ítem desconocido")),
+            )),
             // Fase 16: versión de API.
-            ModQuery::GetApiVersion => {
-                ModQueryResult::ApiVersion(lcore::API_VERSION)
-            }
+            ModQuery::GetApiVersion => ModQueryResult::ApiVersion(lcore::API_VERSION),
         };
         // Traza de auditoría de las consultas síncronas de los mods.
         debug!(mod = mod_name, ?result, "consulta de mod resuelta");

@@ -192,7 +192,7 @@ impl ParticleSystem {
         let def = self
             .definitions
             .get(&particle_type)
-            .ok_or_else(|| ParticleSystemError::ParticleNotFound(0))?;
+            .ok_or(ParticleSystemError::ParticleNotFound(0))?;
 
         let id = self.next_id;
         self.next_id += 1;
@@ -225,12 +225,12 @@ impl ParticleSystem {
         &mut self,
         particle_type: ParticleType,
         entity_name: String,
-        offset: [f32; 3],
+        _offset: [f32; 3],
     ) -> Result<u64, ParticleSystemError> {
         let def = self
             .definitions
             .get(&particle_type)
-            .ok_or_else(|| ParticleSystemError::ParticleNotFound(0))?;
+            .ok_or(ParticleSystemError::ParticleNotFound(0))?;
 
         let id = self.next_id;
         self.next_id += 1;
@@ -278,11 +278,7 @@ impl ParticleSystem {
     pub fn update_entity_position(&mut self, entity_name: &str, position: [f32; 3]) {
         for state in self.particles.values_mut() {
             if state.attached_to_entity.as_deref() == Some(entity_name) {
-                state.position = [
-                    position[0] + 0.5,
-                    position[1] + 1.0,
-                    position[2] + 0.5,
-                ];
+                state.position = [position[0] + 0.5, position[1] + 1.0, position[2] + 0.5];
             }
         }
     }
@@ -295,17 +291,16 @@ impl ParticleSystem {
     pub fn tick(&mut self) -> Vec<u64> {
         let mut expired: Vec<u64> = Vec::new();
 
+        let default_def = ParticleDef::default();
         for (id, state) in self.particles.iter_mut() {
             let def = self
                 .definitions
                 .get(&state.particle_type)
-                .unwrap_or(&ParticleDef::default());
+                .unwrap_or(&default_def);
 
             // Aplicar gravedad según el tipo de partícula.
             match state.particle_type {
-                ParticleType::Smoke
-                | ParticleType::Bubbles
-                | ParticleType::Magic => {
+                ParticleType::Smoke | ParticleType::Bubbles | ParticleType::Magic => {
                     state.velocity[1] += def.gravity; // Subir
                 }
                 ParticleType::Fire => {
@@ -393,10 +388,7 @@ mod tests {
     #[test]
     fn particle_system_spawn_and_remove() {
         let mut system = ParticleSystem::new();
-        system.register_definition(ParticleDef::new(
-            ParticleType::Smoke,
-            [200, 200, 200],
-        ));
+        system.register_definition(ParticleDef::new(ParticleType::Smoke, [200, 200, 200]));
 
         let id = system
             .spawn_particle_at_node(ParticleType::Smoke, V3S::new(0, 0, 0), [0.0, 0.0, 0.0])
@@ -413,10 +405,7 @@ mod tests {
     #[test]
     fn particle_tick_ages_and_expires() {
         let mut system = ParticleSystem::new();
-        system.register_definition(ParticleDef::new(
-            ParticleType::Dust,
-            [150, 150, 150],
-        ));
+        system.register_definition(ParticleDef::new(ParticleType::Dust, [150, 150, 150]));
 
         let id = system
             .spawn_particle_at_node(ParticleType::Dust, V3S::new(0, 0, 0), [0.0, 0.0, 0.0])
@@ -430,16 +419,13 @@ mod tests {
             }
         }
 
-        assert!(!system.particle(id).is_some() || system.len() == 0);
+        assert!(system.particle(id).is_none() || system.is_empty());
     }
 
     #[test]
     fn particle_follows_entity() {
         let mut system = ParticleSystem::new();
-        system.register_definition(ParticleDef::new(
-            ParticleType::Magic,
-            [255, 0, 255],
-        ));
+        system.register_definition(ParticleDef::new(ParticleType::Magic, [255, 0, 255]));
 
         let id = system
             .spawn_particle_at_entity(ParticleType::Magic, "player".into(), [0.0, 1.0, 0.0])

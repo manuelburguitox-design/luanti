@@ -5,7 +5,8 @@
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use lcore::V3S;
-use lmap::{MapBlock, MapNode, TerrainGenerator, WorldGenSettings};
+use lmap::{MapBlock, MapNode};
+use lworldgen::{TerrainGenerator, WorldGenSettings};
 
 // ---------------------------------------------------------------------------
 // Benchmark: generación de mundo (lworldgen / lmap)
@@ -92,7 +93,7 @@ fn bench_mod_command_drain(c: &mut Criterion) {
         fn execute_command(&self, _mod_name: &str, _cmd: ModCommand) -> lmods::Result<()> {
             Ok(())
         }
-        fn query(&self, _mod_name: &str, _q: lmods::api::ModQuery) -> lmods::api::ModQueryResult {
+        fn query(&self, _mod_name: &str, _q: &lmods::api::ModQuery) -> lmods::api::ModQueryResult {
             lmods::api::ModQueryResult::NotFound
         }
     }
@@ -106,5 +107,10 @@ fn bench_mod_command_drain(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_terrain_generation, bench_block_serialization, bench_mod_command_drain);
+criterion_group!(
+    benches,
+    bench_terrain_generation,
+    bench_block_serialization,
+    bench_mod_command_drain
+);
 criterion_main!(benches);

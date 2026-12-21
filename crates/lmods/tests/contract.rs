@@ -7,14 +7,15 @@
 
 use lcore::V3S;
 use litems::ItemDef;
-use lmods::api::{Capability, ModCommand, ModQuery, ModQueryResult};
-use lmods::manifest::ModManifest;
+use lmods::api::{ModCommand, ModQuery, ModQueryResult};
+use lmods::manifest::{Capability, ModManifest};
 
 #[test]
 fn contract_api_version_is_nonzero() {
-    assert!(lcore::API_VERSION > 0, "API_VERSION debe estar definida");
+    let api = lcore::API_VERSION;
+    assert!(api > 0, "API_VERSION debe estar definida");
     // Formato MAJOR.MINOR.PATCH: MAJOR en los 16 bits altos.
-    assert_eq!((lcore::API_VERSION >> 16) & 0xFFFF, 1, "MAJOR = 1");
+    assert_eq!((api >> 16) & 0xFFFF, 1, "MAJOR = 1");
 }
 
 #[test]
@@ -188,7 +189,7 @@ fn contract_query_result_variants_exist() {
 
 #[test]
 fn contract_mod_manifest_round_trip() {
-    let toml = r#"
+    let toml = r##"
 name = "contract_test"
 title = "Test de contrato"
 description = "Valida la API de mods"
@@ -200,7 +201,7 @@ description = "Ítem de prueba"
 color = "#ff0000"
 hardness = 2.0
 light_source = 0
-"#;
+"##;
 
     let manifest = ModManifest::from_toml(toml).expect("manifest válido");
     assert_eq!(manifest.name, "contract_test");
@@ -220,5 +221,3 @@ light_source = 0
     let reparsed = ModManifest::from_toml(&back).expect("re-parsear");
     assert_eq!(reparsed, manifest);
 }
-
-

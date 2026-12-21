@@ -98,7 +98,7 @@ mod tests {
     fn lava_properties() {
         let lava = LiquidDef::new(LiquidType::Lava, 0.5).with_damage(4);
         assert!(lava.is_lava());
-        assert!(!water_check(lava));
+        assert!(!water_check(&lava));
         assert!(lava.damages());
         assert_eq!(lava.damage_per_sec, 4);
     }
@@ -110,7 +110,7 @@ mod tests {
         assert!((flowing.flow_speed - 2.0).abs() < f32::EPSILON);
     }
 
-    fn water_check(_: LiquidDef) -> bool {
+    fn water_check(_: &LiquidDef) -> bool {
         false
     }
 

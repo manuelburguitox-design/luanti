@@ -38,5 +38,7 @@
 pub mod engine;
 pub mod sound;
 
-pub use engine::{AudioEngine, SoundInstance, SoundInstanceId};
-pub use sound::{SoundDef, SoundRegistry, SoundType};
+pub use engine::AudioEngine;
+pub use sound::{
+    SoundDef, SoundId, SoundInstance, SoundInstanceId, SoundRegistry, SoundRegistryError, SoundType,
+};

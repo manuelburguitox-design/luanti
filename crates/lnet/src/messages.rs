@@ -675,6 +675,7 @@ mod tests {
             min_proto_version: 1,
             max_proto_version: 2,
             player_name: "alice".to_owned(),
+            api_version: lcore::API_VERSION,
         }
     }
 
@@ -685,6 +686,7 @@ mod tests {
             proto_version: 2,
             auth_methods: 0b101,
             legacy_player_name_casing: "Alice".to_owned(),
+            api_version: lcore::API_VERSION,
         }
     }
 

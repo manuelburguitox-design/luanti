@@ -48,6 +48,7 @@ fn sample_init() -> ToServerInit {
         min_proto_version: 1,
         max_proto_version: 7,
         player_name: "alice".to_owned(),
+        api_version: lcore::API_VERSION,
     }
 }
 
@@ -60,6 +61,7 @@ fn out_of_range_init() -> ToServerInit {
         min_proto_version: 9,
         max_proto_version: 10,
         player_name: "bob".to_owned(),
+        api_version: lcore::API_VERSION,
     }
 }
 
