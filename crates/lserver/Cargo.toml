@@ -28,6 +28,10 @@ lpersist = { path = "../lpersist" }
 # credenciales con lauth::AuthManager (hash salteado en reposo; la password
 # viaja EN CLARO por TCP hasta la fase 7, SRP-6a/TLS — ver ServerConfig).
 lauth = { path = "../lauth" }
+# Login seguro (Fase 11, capa 3): SRP-6a (RFC 5054) + TLS real (rustls/ring)
+# para que la contraseña no viaje en claro. Se integra sobre el handshake
+# existente sin romper la ola anterior.
+lsecure = { path = "../lsecure" }
 # Física de vóxeles (crate hermano de la ola A3; ver NOTES.md): el servidor
 # simula las entidades (gravedad + colisión + caída) con lphys en el tick de
 # mundo y expone su control a los mods por comandos/consultas/eventos.

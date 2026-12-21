@@ -72,3 +72,9 @@ raw-window-handle = { workspace = true }
 paranoid-android = { workspace = true }
 # Capa fmt del subscriber de logcat (el workspace trae solo env-filter).
 tracing-subscriber = { workspace = true, features = ["fmt"] }
+# Tienda de mods dentro del APK (Fase 11, capa 3): catálogo, transporte HTTPS
+# e instalación segura de paquetes .lpak. Solo target Android.
+lpkg = { path = "../lpkg" }
+# Login seguro del cliente (Fase 11, capa 3): SRP-6a + TLS (rustls/ring) para
+# conectar al servidor sin enviar la contraseña en claro. Solo target Android.
+lsecure = { path = "../lsecure" }
