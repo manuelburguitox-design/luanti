@@ -287,6 +287,73 @@ pub enum ModCommand {
         /// Nombre del jugador.
         player: String,
     },
+    // -- Fase 13: metadatos de nodo y clima --
+    /// Escribe un campo de metadatos de nodo (dueño, infotexto, inventario
+    /// serializado…). El valor viaja como String; el host lo guarda en
+    /// [`lmap::Map::set_metadata`]. Capability: [`Capability::NodeMetadata`].
+    SetNodeMetadata {
+        /// Posición del nodo.
+        pos: V3S,
+        /// Clave del metadato (p. ej. `"owner"`, `"infotext"`).
+        key: String,
+        /// Valor del metadato.
+        value: String,
+    },
+    /// Elimina un campo de metadatos de nodo. Capability:
+    /// [`Capability::NodeMetadata`].
+    RemoveNodeMetadata {
+        /// Posición del nodo.
+        pos: V3S,
+        /// Clave del metadato a eliminar.
+        key: String,
+    },
+    /// Fija el clima del mundo (p. ej. `"clear"`, `"rain"`, `"snow"`).
+    /// Capability: [`Capability::NodeMetadata`] (reusa la misma puerta: es
+    /// estado global del mundo, no de un nodo concreto).
+    SetWeather {
+        /// Nombre del clima.
+        weather: String,
+    },
+}
+
+/// Consulta síncrona de solo lectura sobre el mundo.
+impl ModCommand {
+    /// Capacidad que el mod necesita para ejecutar este comando.
+    pub fn capability(&self) -> Capability {
+        match self {
+            Self::SetNode { .. } => Capability::NodeEdit,
+            Self::Chat { .. } => Capability::Chat,
+            Self::Log { .. } => Capability::ServerLog,
+            Self::ScheduleTimer { .. } => Capability::Timers,
+            Self::InventoryAdd { .. } | Self::InventoryRemove { .. } => Capability::Inventory,
+            Self::Craft { .. } => Capability::Craft,
+            Self::SetPhysics { .. } => Capability::Physics,
+            Self::SpawnEntity { .. }
+            | Self::RemoveEntity { .. }
+            | Self::TeleportEntity { .. }
+            | Self::SetEntityVelocity { .. }
+            | Self::DamageEntity { .. } => Capability::Entities,
+            Self::RegisterEngineHook { .. } => Capability::EngineHooks,
+            // Ola A4: capa visual 2
+            Self::SetTexturePack { .. } => Capability::TexturePacks,
+            Self::SetModel { .. } => Capability::Models,
+            Self::SetParticlePack { .. } => Capability::Particles,
+            Self::SetUiForm { .. } => Capability::Ui,
+            Self::CreateCamera { .. } => Capability::Camera,
+            Self::UpdateCamera { .. } => Capability::Camera,
+            Self::BindCameraToEntity { .. } => Capability::Camera,
+            Self::RegisterCameraSequence { .. } => Capability::Camera,
+            Self::StartCameraSequence { .. } => Capability::Camera,
+            Self::SpawnEmitter { .. } => Capability::Particles,
+            Self::RemoveEmitter { .. } => Capability::Particles,
+            Self::OpenForm { .. } => Capability::Ui,
+            Self::CloseForm { .. } => Capability::Ui,
+            // Fase 13: metadatos y clima
+            Self::SetNodeMetadata { .. }
+            | Self::RemoveNodeMetadata { .. }
+            | Self::SetWeather { .. } => Capability::NodeMetadata,
+        }
+    }
 }
 
 /// Consulta síncrona de solo lectura sobre el mundo.
@@ -362,6 +429,18 @@ pub enum ModQuery {
         /// Nombre de la entidad.
         name: String,
     },
+    // -- Fase 13: metadatos de nodo y clima --
+    /// Lee un campo de metadatos de nodo (dueño, infotexto…). Capability:
+    /// [`Capability::NodeMetadata`].
+    GetNodeMetadata {
+        /// Posición del nodo.
+        pos: V3S,
+        /// Clave del metadato.
+        key: String,
+    },
+    /// Lee el clima actual del mundo. No requiere capacidad (información
+    /// pública).
+    GetWeather,
 }
 
 impl ModQuery {
@@ -369,13 +448,17 @@ impl ModQuery {
     ///
     /// `GetNode` requiere [`Capability::NodeRead`]; `GetTime` es información
     /// pública del reloj y no requiere capacidad; `GetInventory` requiere
-    /// [`Capability::Inventory`]; `GetEntity` requiere [`Capability::Entities`].
+    /// [`Capability::Inventory`]; `GetEntity` requiere [`Capability::Entities`];
+    /// `GetNodeMetadata` requiere [`Capability::NodeMetadata`]; `GetWeather`
+    /// es pública.
     pub fn capability(&self) -> Option<Capability> {
         match self {
             Self::GetNode { .. } => Some(Capability::NodeRead),
             Self::GetTime => None,
             Self::GetInventory { .. } => Some(Capability::Inventory),
             Self::GetEntity { .. } => Some(Capability::Entities),
+            Self::GetNodeMetadata { .. } => Some(Capability::NodeMetadata),
+            Self::GetWeather => None,
         }
     }
 }
@@ -418,6 +501,11 @@ pub enum ModQueryResult {
     /// Estado de una entidad (resultado de [`ModQuery::GetEntity`], ola A3):
     /// posición, velocidad, vida y contacto con el suelo.
     Entity(Box<EntityState>),
+    /// Valor de un campo de metadatos de nodo (resultado de
+    /// [`ModQuery::GetNodeMetadata`], Fase 13): `None` si la clave no existe.
+    NodeMetadata(Option<String>),
+    /// Clima actual del mundo (resultado de [`ModQuery::GetWeather`], Fase 13).
+    Weather(String),
     /// El mod no tiene la capacidad requerida por la consulta.
     ///
     /// Se loguea; el script que consultó vía `host.query` recibe `nil`.
@@ -532,6 +620,28 @@ pub enum ModEvent {
         /// ID de la cámara.
         id: CameraId,
     },
+    // -- Fase 13: metadatos de nodo y clima --
+    /// Un campo de metadatos de nodo cambió (dueño, infotexto…). Handler Luau:
+    /// `on_node_metadata_change(pos, key, old_value, new_value, player)`.
+    /// Capability: [`Capability::NodeMetadata`].
+    NodeMetadataChange {
+        /// Posición del nodo.
+        pos: V3S,
+        /// Clave del metadato cambiado.
+        key: String,
+        /// Valor anterior (None si no existía).
+        old_value: Option<String>,
+        /// Valor nuevo (None si se eliminó).
+        new_value: Option<String>,
+        /// Nombre del jugador autor del cambio.
+        player: String,
+    },
+    /// El clima del mundo cambió. Handler Luau: `on_weather_change(weather)`.
+    /// No requiere capacidad (evento público).
+    WeatherChange {
+        /// Nuevo nombre del clima (p. ej. `"clear"`, `"rain"`).
+        weather: String,
+    },
 }
 
 impl ModEvent {
@@ -553,6 +663,9 @@ impl ModEvent {
             Self::ParticleEmitted { .. } => "ParticleEmitted",
             Self::FormEvent { .. } => "FormEvent",
             Self::CameraMoved { .. } => "CameraMoved",
+            // Fase 13: metadatos y clima
+            Self::NodeMetadataChange { .. } => "NodeMetadataChange",
+            Self::WeatherChange { .. } => "WeatherChange",
         }
     }
 
@@ -579,6 +692,9 @@ impl ModEvent {
             Self::ParticleEmitted { .. } => Some(Capability::Particles),
             Self::FormEvent { .. } => Some(Capability::Ui),
             Self::CameraMoved { .. } => Some(Capability::Camera),
+            // Fase 13: metadatos y clima
+            Self::NodeMetadataChange { .. } => Some(Capability::NodeMetadata),
+            Self::WeatherChange { .. } => None,
             Self::Init | Self::Shutdown | Self::Reload | Self::Timer { .. } => None,
         }
     }
@@ -713,6 +829,31 @@ mod tests {
             .capability(),
             Capability::EngineHooks
         );
+        // Fase 13: metadatos de nodo y clima.
+        assert_eq!(
+            ModCommand::SetNodeMetadata {
+                pos: V3S::ZERO,
+                key: "owner".into(),
+                value: "alice".into()
+            }
+            .capability(),
+            Capability::NodeMetadata
+        );
+        assert_eq!(
+            ModCommand::RemoveNodeMetadata {
+                pos: V3S::ZERO,
+                key: "owner".into()
+            }
+            .capability(),
+            Capability::NodeMetadata
+        );
+        assert_eq!(
+            ModCommand::SetWeather {
+                weather: "rain".into()
+            }
+            .capability(),
+            Capability::NodeMetadata
+        );
     }
 
     #[test]
@@ -737,6 +878,16 @@ mod tests {
             .capability(),
             Some(Capability::Entities)
         );
+        // Fase 13: metadatos y clima.
+        assert_eq!(
+            ModQuery::GetNodeMetadata {
+                pos: V3S::ZERO,
+                key: "owner".into()
+            }
+            .capability(),
+            Some(Capability::NodeMetadata)
+        );
+        assert_eq!(ModQuery::GetWeather.capability(), None);
     }
 
     #[test]
@@ -785,6 +936,25 @@ mod tests {
             }
             .name(),
             "EngineHook"
+        );
+        // Fase 13: metadatos y clima.
+        assert_eq!(
+            ModEvent::NodeMetadataChange {
+                pos: V3S::ZERO,
+                key: "owner".into(),
+                old_value: None,
+                new_value: Some("alice".into()),
+                player: "bob".into(),
+            }
+            .name(),
+            "NodeMetadataChange"
+        );
+        assert_eq!(
+            ModEvent::WeatherChange {
+                weather: "rain".into()
+            }
+            .name(),
+            "WeatherChange"
         );
     }
 
@@ -843,6 +1013,25 @@ mod tests {
             ModEvent::Timer { pos: V3S::ZERO }.required_capability(),
             None
         );
+        // Fase 13: metadatos y clima.
+        assert_eq!(
+            ModEvent::NodeMetadataChange {
+                pos: V3S::ZERO,
+                key: "owner".into(),
+                old_value: None,
+                new_value: Some("alice".into()),
+                player: "bob".into(),
+            }
+            .required_capability(),
+            Some(Capability::NodeMetadata)
+        );
+        assert_eq!(
+            ModEvent::WeatherChange {
+                weather: "rain".into()
+            }
+            .required_capability(),
+            None
+        );
     }
 
     #[test]
@@ -856,6 +1045,8 @@ mod tests {
             Capability::Entities,
             Capability::EngineHooks,
             Capability::RawShaders,
+            // Fase 13: metadatos de nodo y clima.
+            Capability::NodeMetadata,
         ] {
             assert_eq!(
                 Capability::parse(capability.as_str()),
@@ -863,7 +1054,7 @@ mod tests {
                 "round-trip de {capability}"
             );
         }
-        assert_eq!(Capability::ALL.len(), 18);
+        assert_eq!(Capability::ALL.len(), 19);
         // Todas las de ALL parsean desde su nombre de cable.
         for capability in Capability::ALL {
             assert_eq!(Capability::parse(capability.as_str()), Ok(capability));
