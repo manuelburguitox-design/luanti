@@ -40,13 +40,13 @@
 
 ## AHORA MISMO ESTAMOS AQUÍ
 
-Fase 17 **integrada en el runtime/Android** en `wip/fase-17-integracion`
-(fluidos, partículas vinculadas, worldgen por mods, engine hooks,
-materiales y post-proceso validado con naga), con las ramas
-`wip/fase-11-shaders` y `wip/fase-12-pulido` ya mergeadas en ella. Pendiente
-de la tanda: CI verde en la rama, merge a `master` y release del APK final
-con la integración. Lo siguiente después es contenido y juegos por defecto
-mediante mods (Adenda 4), sin tocar la ruta crítica del motor.
+Fase 17 **integrada en el runtime/Android** y mergeada a `master`
+(`5bd5c108b`, CI run `50928456452` 6/6 jobs con Gate 2 emulador OK); release
+pública **`apk-2026-12-21-fase17-integrada`** (`app-debug.apk`, 7.440.415
+bytes, md5 `0f905e088a8955660079d234c2ba00ec`). Las ramas
+`wip/fase-11-shaders` y `wip/fase-12-pulido` quedaron integradas. Lo
+siguiente es contenido y juegos por defecto mediante mods (Adenda 4), sin
+tocar la ruta crítica del motor.
 
 > **Alcance del cierre original (2026-12-21, superado por la integración):**
 > la Fase 17 se cerró como lógica pura + tests sin cablear a

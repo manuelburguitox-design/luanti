@@ -1824,3 +1824,26 @@ compilar en el teléfono).
 - `rustfmt --check` local SOLO como chequeo de sintaxis/formato (no es
   compilación); toda la verificación pesada (fmt/clippy/build/tests/android/
   Gate 2/APK) corre en GitHub Actions en `wip/fase-17-integracion`.
+
+## 2026-12-21 (noche) — Release final con la Fase 17 integrada
+
+- **CI de `wip/fase-17-integracion`** run `50926463652` sobre `5bd5c108b`:
+  6/6 jobs success, **Gate 2 emulador con logcat limpio**. Causa raíz del
+  `Validation Error` por frame localizada con el log diagnóstico del handler
+  de errores no capturados (mensaje `Debug` completo): el vertex shader de
+  post-proceso usaba `i32 & 1u` (mezcla Sint/Uint que naga rechaza con
+  `InvalidBinaryOperandTypes`); corregido a `& 1` y añadido el test de host
+  `internal_postprocess_wgsl_passes_naga_validation` (validador completo de
+  naga sobre el WGSL interno) para que este tipo de bug no llegue al
+  emulador.
+- **Merge a `master`** (fast-forward a `5bd5c108b`); run de `master`
+  `50928456452`: **6/6 jobs success**.
+- **Release pública `apk-2026-12-21-fase17-integrada`**
+  (https://github.com/manuelburguitox-design/luanti/releases/tag/apk-2026-12-21-fase17-integrada):
+  asset instalable `app-debug.apk` — arm64-v8a, firmado debug,
+  **7.440.415 bytes**, **md5 `0f905e088a8955660079d234c2ba00ec`**, sha256
+  `549a74f58ff8feb39316a9f520f339fb593b0e5016e1543191935ded2865f370`.
+- Documentación (`README.md`, `RESUME.md`, `PLAN_ORDENADO.md`,
+  `crates/landroid/README.md`) actualizada al release y a los subsets
+  honestos (tienda/login sin flujo interactivo; agua generada estática no
+  fluye; materiales = color base sin atlas GPU).

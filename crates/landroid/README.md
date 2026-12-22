@@ -33,10 +33,13 @@ servidor).
 - **Paquete Java**: `dev.luanti.landroid` (`MainActivity` es una shell mínima
   de ~60 líneas del ejemplo known-good `rust-mobile/rust-android-examples` →
   `agdk-winit-wgpu`).
-- **Release pública actual**: `apk-2026-12-21-final`
-  (https://github.com/manuelburguitox-design/luanti/releases/tag/apk-2026-12-21-final)
-  — asset `app-debug.apk`, arm64-v8a, firmado debug, 7.178.051 bytes,
-  md5 `65ada142959021802eea7b0bd327da62`.
+- **Release pública actual**: `apk-2026-12-21-fase17-integrada`
+  (https://github.com/manuelburguitox-design/luanti/releases/tag/apk-2026-12-21-fase17-integrada)
+  — asset `app-debug.apk`, arm64-v8a, firmado debug, 7.440.415 bytes,
+  md5 `0f905e088a8955660079d234c2ba00ec`, sha256
+  `549a74f58ff8feb39316a9f520f339fb593b0e5016e1543191935ded2865f370`;
+  CI de `master` run `50928456452` sobre `5bd5c108b` (6/6 jobs, Gate 2 OK).
+  Release anterior (Fase 17 sin integrar al runtime): `apk-2026-12-21-final`.
 
 ## Modo solo (el arranque)
 

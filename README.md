@@ -35,8 +35,10 @@ motor reescrito en Rust.
 > del contenido homónimo. Subsets honestos y tienda/login sin flujo
 > interactivo: ver [`NOTES.md`](NOTES.md).
 >
-> Último APK publicado: **`apk-2026-12-21-final`** (Fase 17 cerrada; ver
-> [Releases](https://github.com/manuelburguitox-design/luanti/releases/tag/apk-2026-12-21-final)).
+> Último APK publicado: **`apk-2026-12-21-fase17-integrada`** (Fase 17
+> integrada al runtime/Android; ver
+> [Releases](https://github.com/manuelburguitox-design/luanti/releases/tag/apk-2026-12-21-fase17-integrada);
+> el anterior, sin integrar al runtime, es `apk-2026-12-21-final`).
 >
 > La Fase 17 añade cuatro crates de lógica pura con tests (`lfluids`,
 > `lparticles_linked`, `lworldgen_mods`, `lengine_hooks`) y completa
@@ -163,9 +165,13 @@ cd android && ./gradlew assembleDebug
 ```
 
 Release pública actual:
-[`apk-2026-12-21-final`](https://github.com/manuelburguitox-design/luanti/releases/tag/apk-2026-12-21-final)
-— asset instalable `app-debug.apk` (arm64-v8a, `libmain.so` Deflated, firmado
-con clave debug), 7.178.051 bytes, md5 `65ada142959021802eea7b0bd327da62`.
+[`apk-2026-12-21-fase17-integrada`](https://github.com/manuelburguitox-design/luanti/releases/tag/apk-2026-12-21-fase17-integrada)
+— asset instalable `app-debug.apk` (arm64-v8a, firmado con clave debug),
+7.440.415 bytes, md5 `0f905e088a8955660079d234c2ba00ec`, sha256
+`549a74f58ff8feb39316a9f520f339fb593b0e5016e1543191935ded2865f370`.
+Release anterior (Fase 17 sin integrar al runtime):
+[`apk-2026-12-21-final`](https://github.com/manuelburguitox-design/luanti/releases/tag/apk-2026-12-21-final),
+7.178.051 bytes, md5 `65ada142959021802eea7b0bd327da62`.
 El artefacto `luanti-android-release` del CI produce además
 `app-release-unsigned.apk` (release con LTO/codegen-units=1/strip/panic=abort,
 sin firmar). Ver [`crates/landroid/README.md`](crates/landroid/README.md).

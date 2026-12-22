@@ -1,10 +1,10 @@
 # RESUME.md — Estado del proyecto Luanti→Rust
 
-Actualizado: 2026-12-21 (tarde): Fase 17 INTEGRADA en el runtime/Android en
-`wip/fase-17-integracion` (fluidos, partículas vinculadas, worldgen por
-mods, engine hooks, materiales y post-proceso validado con naga); ramas
-`wip/fase-11-shaders` y `wip/fase-12-pulido` mergeadas en ella. Pendiente:
-CI de la rama, merge a `master` y release del APK final. Detalle honesto de
+Actualizado: 2026-12-21 (noche): Fase 17 INTEGRADA al runtime/Android y
+mergeada a `master` (run `50928456452`, 6/6 jobs, Gate 2 emulador OK);
+release pública **`apk-2026-12-21-fase17-integrada`** con `app-debug.apk`
+(7.440.415 bytes, md5 `0f905e088a8955660079d234c2ba00ec`). Ramas
+`wip/fase-11-shaders` y `wip/fase-12-pulido` integradas. Detalle honesto de
 qué quedó cableado y qué subsets quedan en NOTES.md.
 
 > **ORDEN DEL PROPIETARIO (2026-12-21) — PROHIBIDO COMPILAR O EJECUTAR NADA
@@ -30,7 +30,17 @@ qué quedó cableado y qué subsets quedan en NOTES.md.
     success.
   - El push de este cierre documental dispara un run nuevo en `master`
     (solo docs/comentarios; debe salir verde igual).
-- **Release pública `apk-2026-12-21-final`**:
+- **Release pública `apk-2026-12-21-fase17-integrada`** (Fase 17 integrada
+  al runtime/Android; ramas 11 y 12 mergeadas):
+  https://github.com/manuelburguitox-design/luanti/releases/tag/apk-2026-12-21-fase17-integrada
+  - Asset instalable: `app-debug.apk` — arm64-v8a, firmado con clave debug,
+    **7.440.415 bytes**, **md5 `0f905e088a8955660079d234c2ba00ec`**, sha256
+    `549a74f58ff8feb39316a9f520f339fb593b0e5016e1543191935ded2865f370`.
+  - CI de `master` run `50928456452` sobre `5bd5c108b`: **6/6 jobs success**
+    (fmt + clippy `-D warnings` + build + tests, android check, APK debug,
+    **Gate 2 emulador** con logcat limpio, benchmarks, APK final).
+- **Release anterior `apk-2026-12-21-final`** (Fase 17 sin integrar al
+  runtime):
   https://github.com/manuelburguitox-design/luanti/releases/tag/apk-2026-12-21-final
   - Asset instalable: `app-debug.apk` — arm64-v8a, `libmain.so` Deflated,
     firmado con clave debug (mismo formato que a3/a4), **7.178.051 bytes**,
@@ -100,5 +110,6 @@ qué quedó cableado y qué subsets quedan en NOTES.md.
 - **2026-12-21**: fases 13→17 (metadatos/clima, ítems/herramientas, audio,
   rendimiento/`api_version`/tests de contrato/LRS1, fluidos/partículas
   vinculadas/worldgen por mod/engine hooks), arreglo integral del CI,
-  merge a `master` y release `apk-2026-12-21-final`. Detalle completo en
-  `NOTES.md`.
+  merge a `master` y release `apk-2026-12-21-final`; después, integración
+  de la Fase 17 al runtime/Android (y merge de las ramas 11/12), release
+  `apk-2026-12-21-fase17-integrada`. Detalle completo en `NOTES.md`.
